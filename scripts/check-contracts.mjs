@@ -240,6 +240,67 @@ for (const [folder, version] of [
   console.log(`Expense-patch candidate ${version} manifest, canonical digests, and bundle checks passed.`);
 }
 
+{
+  const snapDir = path.join(root, "contracts", "expense-snapshot-candidate");
+  const expectedSnapFiles = [
+    "SPEC.md",
+    "canonical-digests.json",
+    "normative-vectors.json",
+    "result-mapping.json",
+  ];
+  assert(existsSync(snapDir), "Registered contract directory missing: contracts/expense-snapshot-candidate");
+  const snapManifest = JSON.parse(readFileSync(path.join(snapDir, "manifest.json"), "utf8"));
+  assert.equal(snapManifest.contract_id, "travelflow.expense-snapshot-candidate");
+  assert.equal(snapManifest.contract_version, "0.1.0-candidate.1");
+  assert.equal(snapManifest.status, "candidate");
+  assert.equal(snapManifest.shared_contract_version, null);
+  assert.deepEqual(Object.keys(snapManifest.files).sort(), expectedSnapFiles);
+  const actualSnapEntries = readdirSync(snapDir, { withFileTypes: true }).map((entry) => {
+    assert(!entry.isSymbolicLink(), `Contract cannot contain symlink: contracts/expense-snapshot-candidate/${entry.name}`);
+    assert(!entry.isDirectory(), `Contract cannot contain unexpected subdir: contracts/expense-snapshot-candidate/${entry.name}`);
+    return entry.name;
+  }).sort();
+  assert.deepEqual(actualSnapEntries, [...expectedSnapFiles, "manifest.json"].sort());
+  for (const [name, expectedSha] of Object.entries(snapManifest.files)) {
+    const actualSha = createHash("sha256").update(readFileSync(path.join(snapDir, name))).digest("hex");
+    assert.equal(actualSha, expectedSha, `Contract digest mismatch: contracts/expense-snapshot-candidate/${name}`);
+  }
+  const snapDigests = JSON.parse(readFileSync(path.join(snapDir, "canonical-digests.json"), "utf8"));
+  const snapNormative = JSON.parse(readFileSync(path.join(snapDir, "normative-vectors.json"), "utf8"));
+  const snapMapping = JSON.parse(readFileSync(path.join(snapDir, "result-mapping.json"), "utf8"));
+  assert.equal(snapDigests.contract_id, snapManifest.contract_id);
+  assert.equal(snapNormative.contract_id, snapManifest.contract_id);
+  assert.equal(snapMapping.contract_id, snapManifest.contract_id);
+  const snapComputed = new Map();
+  for (const item of snapDigests.cases) {
+    const wrapped = {
+      canonical_profile: snapDigests.canonical_profile,
+      channel: item.channel,
+      intent: sortUtf16(JSON.parse(item.raw_json)),
+    };
+    const encoded = Buffer.from(JSON.stringify(wrapped), "utf8");
+    const actualSha = createHash("sha256").update(encoded).digest("hex");
+    assert.equal(encoded.toString("utf8"), item.canonical_json, `Snapshot canonical JSON mismatch: ${item.id}`);
+    assert.equal(encoded.toString("hex"), item.canonical_utf8_hex, `Snapshot canonical hex mismatch: ${item.id}`);
+    assert.equal(actualSha, item.sha256, `Snapshot canonical SHA-256 mismatch: ${item.id}`);
+    snapComputed.set(item.id, actualSha);
+  }
+  for (const rel of snapDigests.relations) {
+    const unique = new Set(rel.ids.map((id) => snapComputed.get(id)));
+    if (rel.relation === "same") assert.equal(unique.size, 1);
+    else assert.equal(unique.size, rel.ids.length);
+  }
+  assert(snapNormative.scenarios.length >= 5);
+  for (const sc of snapNormative.scenarios) {
+    assert(sc.expected.business_outcome in snapMapping.outcomes, `Unmapped snapshot outcome: ${sc.id}`);
+    assert.equal(sc.expected.response.access_mode, "read_only", `Snapshot must stay read_only: ${sc.id}`);
+    for (const exp of sc.expected.response.snapshot.expenses) {
+      assert.equal(exp.mobile_editable, false, `Expense must stay non-editable: ${sc.id}/${exp.id}`);
+    }
+  }
+  console.log("Expense-snapshot candidate 0.1.0-candidate.1 manifest, canonical digests, and bundle checks passed.");
+}
+
 // 摘要一致不代表版本不可改：同时更新内容与摘要也必须被基线比较拒绝。
 if (baseline && !/^0{40}$/.test(baseline)) {
   const git = (...parameters) => execFileSync("git", parameters, { cwd: root, maxBuffer: 4 * 1024 * 1024 });

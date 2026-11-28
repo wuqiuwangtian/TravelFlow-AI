@@ -1,0 +1,23 @@
+{
+  "contract_id": "travelflow.expense-snapshot-candidate",
+  "contract_version": "0.1.0-candidate.1",
+  "status": "candidate",
+  "shared_contract_version": null,
+  "base_commit": "0054852",
+  "frozen_dependencies": [
+    {
+      "contract_id": "travelflow.ledger-projection",
+      "contract_version": "0.1.0"
+    },
+    {
+      "contract_id": "travelflow.expense-create",
+      "contract_version": "0.1.0"
+    }
+  ],
+  "files": {
+    "SPEC.md": "e7d82b24d9d6a69c365a7adebe1d2a8eede57008167747bbf6462cb746cc9f96",
+    "canonical-digests.json": "3cdda8dffbd10e206cf6f70141e1b7613a1b724165e3947e3a8066ec2f4874c0",
+    "normative-vectors.json": "5a0198e2817300345590c6f8c334a7e1d8c0bca68b02e29a3ace48410013b3f9",
+    "result-mapping.json": "2a16f1797b5dc918272cd56276eee593b7096c9d8494ce5cf55c9d69ef5984ba"
+  }
+}

@@ -221,6 +221,19 @@ Content-Type: application/json; charset=utf-8
 - 桌面核对归属（数据集、旅行、分支、原记账设备）及完整回执字段后，原子保存 `confirmed_mobile_revision_id` 并标记 `confirmed`（`200 OK`）；重复提交返回 `200 OK`（`already_confirmed: true`）且不重复写账；重启桌面后待发队列为 0。
 - 错配回执保持 `verification_pending` 返回 `400 receipt_mismatch`；其他设备、未绑定授权或已撤销设备返回 `403`。
 
+### 2.9 已配对且已绑定作用域：只读消费账本快照（候选 `0.1.0-candidate.1`）
+
+详见 [contracts/expense-snapshot-candidate/SPEC.md](../../../contracts/expense-snapshot-candidate/SPEC.md)。已获旅行授权的手机在固定证书 TLS 上调用 `GET /exchange/expense-snapshot`（严格按当前活跃凭据绑定的 `(dataset_id, travel_id, branch_id, source_device_id)` 一致读取，不接受 URL 查询参数切换分支）：
+
+```http
+GET /exchange/expense-snapshot HTTP/1.1
+Authorization: Bearer <device_token>
+X-Device-Id: android-paired-1
+```
+
+- 已授权：`200 OK`，返回 `access_mode: "read_only"`、当前分支头 `revision_id` / `revision_seq`、消费明细（每条均 `mobile_editable: false`）、`ledger_summary`（含 `is_complete_trip_total` 与 `included_cny_paid_cents`）、`coverage` 覆盖边界说明与 `snapshot_sha256`。
+- 未配对：`401 {"ok":false,"error":"unauthorized"}`；已配对未授权旅行：`403 {"ok":false,"error":"exchange_not_authorized"}`；已撤销：`403 {"ok":false,"error":"device_revoked"}`。
+
 ## 3. 复跑命令
 
 ### Linux / WSL

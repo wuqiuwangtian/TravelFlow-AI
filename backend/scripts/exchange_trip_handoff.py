@@ -64,6 +64,7 @@ from app.services.exchange_receive import (  # noqa: E402
     lookup_exchange_receipt,
     receive_expense_create,
 )
+from app.services.exchange_snapshot import read_authorized_expense_snapshot  # noqa: E402
 from app.storage.database import create_connection  # noqa: E402
 from app.storage.session_store import SessionStore  # noqa: E402
 
@@ -732,6 +733,38 @@ async def _edit_expense_amount(
         await conn.close()
 
 
+async def _run_expense_snapshot(
+    db_path: Path,
+    scope_path: Path,
+    *,
+    travel_id: str,
+    branch_id: str,
+    source_device_id: str,
+) -> dict[str, Any]:
+    """Read an authorized read-only expense snapshot from an isolated handoff DB."""
+    resolved_db = _validate_handoff_database(db_path)
+    scope = _load_scope(scope_path)
+    if (
+        not scope.can_lookup_receipt
+        or source_device_id not in scope.authorized_devices
+        or (travel_id, branch_id) not in scope.authorized_targets
+    ):
+        return {"ok": False, "error": "unauthorized"}
+
+    conn = await create_connection(resolved_db)
+    try:
+        store = SessionStore(conn)
+        return await read_authorized_expense_snapshot(
+            store,
+            dataset_id=scope.dataset_id,
+            travel_id=travel_id,
+            branch_id=branch_id,
+            requesting_source_device_id=source_device_id,
+        )
+    finally:
+        await conn.close()
+
+
 async def _outbound_status(db_path: Path, *, branch_id: str | None = None) -> dict[str, Any]:
     """Read persisted outbound operations (pending vs confirmed) on an isolated handoff DB."""
     resolved_db = _validate_handoff_database(db_path)
@@ -837,6 +870,16 @@ def main(argv: list[str] | None = None) -> int:
     edit_p.add_argument("--expense-id", required=True)
     edit_p.add_argument("--amount", required=True, help="New CNY decimal amount, e.g. 21.50")
 
+    snap_p = sub.add_parser(
+        "expense-snapshot",
+        help="Read an authorized read-only expense snapshot for one branch on a handoff DB.",
+    )
+    snap_p.add_argument("--database", type=Path, required=True)
+    snap_p.add_argument("--scope", type=Path, required=True)
+    snap_p.add_argument("--travel-id", required=True)
+    snap_p.add_argument("--branch-id", required=True)
+    snap_p.add_argument("--source-device-id", required=True)
+
     args = parser.parse_args(argv)
     try:
         if args.action == "init-trip":
@@ -901,6 +944,19 @@ def main(argv: list[str] | None = None) -> int:
                     version_id=args.version_id,
                     expense_id=args.expense_id,
                     amount=args.amount,
+                )
+            )
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+
+        if args.action == "expense-snapshot":
+            result = asyncio.run(
+                _run_expense_snapshot(
+                    args.database,
+                    args.scope,
+                    travel_id=args.travel_id,
+                    branch_id=args.branch_id,
+                    source_device_id=args.source_device_id,
                 )
             )
             print(json.dumps(result, ensure_ascii=False))

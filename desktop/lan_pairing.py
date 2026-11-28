@@ -442,6 +442,21 @@ class _TripExchangeBridge:
         coro = lookup_exchange_receipt(self._store, raw_bytes, scope=scope)
         return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=30.0)
 
+    def read_expense_snapshot(self, grant: dict[str, Any]) -> dict[str, Any]:
+        """Read a consistent point-in-time read-only expense snapshot for this grant's branch."""
+        from app.services.exchange_snapshot import (  # type: ignore[import-not-found]
+            read_authorized_expense_snapshot,
+        )
+
+        coro = read_authorized_expense_snapshot(
+            self._store,
+            dataset_id=str(grant["dataset_id"]),
+            travel_id=str(grant["travel_id"]),
+            branch_id=str(grant["branch_id"]),
+            requesting_source_device_id=str(grant["source_device_id"]),
+        )
+        return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=30.0)
+
     def pull_outbound_patches(self, grant: dict[str, Any]) -> dict[str, Any]:
         """Prepare & return pending expense.patch raw commands owned by this grant's device."""
         fault = self._consume_fault()
@@ -824,7 +839,9 @@ def _exchange_http_status(result: dict[str, Any]) -> int:
     err = str(result.get("error", ""))
     if err == "unauthorized":
         return 403
-    if err in ("intent_conflict", "baseline_conflict", "entity_exists"):
+    if err == "target_not_found":
+        return 404
+    if err in ("intent_conflict", "baseline_conflict", "entity_exists", "invalid_target_state"):
         return 409
     return 400
 
@@ -871,6 +888,25 @@ def _make_lan_handler(
                 if self._authenticate_paired_device() is None:
                     return
                 _send_json(self, 200, {"ok": True, "trip": coordinator.fictional_trip})
+                return
+            if self.path == "/exchange/expense-snapshot":
+                device_id = self._authenticate_paired_device()
+                if device_id is None:
+                    return
+                if exchange_bridge is None:
+                    _send_json(self, 503, {"ok": False, "error": "exchange_not_enabled"})
+                    return
+                grant = coordinator.store.get_exchange_grant(
+                    device_id, self.headers["Authorization"][len("Bearer ") :]
+                )
+                if grant is None:
+                    _send_json(self, 403, {"ok": False, "error": "exchange_not_authorized"})
+                    return
+                if not bool(grant["can_lookup_receipt"]):
+                    _send_json(self, 403, {"ok": False, "error": "unauthorized"})
+                    return
+                result = exchange_bridge.read_expense_snapshot(grant)
+                _send_json(self, _exchange_http_status(result), result)
                 return
             _send_json(self, 404, {"ok": False, "error": "not_found"})
 
