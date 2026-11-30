@@ -33,6 +33,11 @@ function fixture() {
     path.join(folder, "contracts/expense-patch-candidate.2"),
     { recursive: true },
   );
+  cpSync(
+    path.join(root, "contracts/expense-snapshot-candidate"),
+    path.join(folder, "contracts/expense-snapshot-candidate"),
+    { recursive: true },
+  );
   const git = (...args) => execFileSync("git", args, { cwd: folder, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   git("init", "-q");
   git("config", "user.name", "Contract test");
@@ -199,5 +204,41 @@ test("semantic drift between formal 0.1.0 and candidate 2 is rejected even if ma
     const result = spawnSync(process.execPath, ["scripts/check-contracts.mjs"], { cwd: f.folder, encoding: "utf8" });
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /Formal 0\.1\.0 defaults drift from candidate 2/);
+  } finally { f.close(); }
+});
+
+test("corrupting expense-snapshot-candidate read-only invariant or digest is rejected even if manifest updated", () => {
+  const f = fixture();
+  try {
+    const normPath = path.join(f.folder, "contracts/expense-snapshot-candidate/normative-vectors.json");
+    const manifestPath = path.join(f.folder, "contracts/expense-snapshot-candidate/manifest.json");
+    const norm = JSON.parse(readFileSync(normPath, "utf8"));
+    norm.scenarios[1].expected.response.snapshot.expenses[0].mobile_editable = true;
+    writeFileSync(normPath, JSON.stringify(norm, null, 2) + "\n");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    manifest.files["normative-vectors.json"] = createHash("sha256").update(readFileSync(normPath)).digest("hex");
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    const result = spawnSync(process.execPath, ["scripts/check-contracts.mjs"], { cwd: f.folder, encoding: "utf8" });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Expense must stay non-editable/);
+  } finally { f.close(); }
+});
+
+test("corrupting expense-snapshot-candidate mixed-currency adjustment nulling is rejected even if manifest updated", () => {
+  const f = fixture();
+  try {
+    const normPath = path.join(f.folder, "contracts/expense-snapshot-candidate/normative-vectors.json");
+    const manifestPath = path.join(f.folder, "contracts/expense-snapshot-candidate/manifest.json");
+    const norm = JSON.parse(readFileSync(normPath, "utf8"));
+    const es06 = norm.scenarios.find((s) => s.id === "ES06");
+    assert(es06, "ES06 scenario missing");
+    es06.expected.response.snapshot.ledger_summary.refunded_cents = 1000;
+    writeFileSync(normPath, JSON.stringify(norm, null, 2) + "\n");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    manifest.files["normative-vectors.json"] = createHash("sha256").update(readFileSync(normPath)).digest("hex");
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    const result = spawnSync(process.execPath, ["scripts/check-contracts.mjs"], { cwd: f.folder, encoding: "utf8" });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Excluded adjustments must null refunded_cents/);
   } finally { f.close(); }
 });

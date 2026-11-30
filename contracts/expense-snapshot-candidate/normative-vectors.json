@@ -1,0 +1,1260 @@
+{
+  "contract_id": "travelflow.expense-snapshot-candidate",
+  "contract_version": "0.1.0-candidate.1",
+  "shared_contract_version": null,
+  "defaults": {
+    "dataset_id": "p3-d1-handoff-dataset",
+    "travel_id": "92ba6a148a17",
+    "main_branch_id": "f4f921d01f4e",
+    "fork_branch_id": "80a581ac74f9",
+    "requesting_source_device_id": "android-business-A"
+  },
+  "scenarios": [
+    {
+      "id": "ES01",
+      "title": "empty_branch_ledger",
+      "description": "Empty authorized branch returns 0 expenses, 0 cents, and complete coverage.",
+      "input": {
+        "dataset_id": "p3-d1-handoff-dataset",
+        "travel_id": "92ba6a148a17",
+        "travel_title": "北京三日游",
+        "branch_id": "80a581ac74f9",
+        "branch_title": "虚构备选",
+        "requesting_source_device_id": "android-business-A",
+        "versions": [
+          {
+            "id": "ce99e5ec7352",
+            "seq": 1,
+            "itinerary": {
+              "expenses": [],
+              "adjustments": []
+            }
+          }
+        ],
+        "receipts": []
+      },
+      "expected": {
+        "business_outcome": "snapshot_complete",
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.expense-snapshot-candidate",
+          "contract_version": "0.1.0-candidate.1",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "snapshot": {
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "92ba6a148a17",
+            "travel_title": "北京三日游",
+            "branch_id": "80a581ac74f9",
+            "branch_title": "虚构备选",
+            "revision_id": "ce99e5ec7352",
+            "revision_seq": 1,
+            "expenses": [],
+            "ledger_summary": {
+              "currency": "CNY",
+              "total_expense_count": 0,
+              "included_expense_count": 0,
+              "excluded_expense_count": 0,
+              "excluded_adjustment_count": 0,
+              "included_cny_paid_cents": 0,
+              "paid_cents": 0,
+              "refunded_cents": 0,
+              "reimbursed_cents": 0,
+              "pending_refund_cents": 0,
+              "pending_reimbursement_cents": 0,
+              "net_expense_cents": 0,
+              "net_outlay_cents": 0,
+              "over_recovered_cents": 0,
+              "is_complete_trip_total": true
+            },
+            "coverage": {
+              "status": "complete",
+              "is_complete_expense_set": true,
+              "is_complete_adjustment_set": true,
+              "is_complete_trip_ledger": true,
+              "supported_display_fields": [
+                "id",
+                "title",
+                "amount_cents",
+                "currency",
+                "paid_on",
+                "category",
+                "notes",
+                "created_at",
+                "updated_at"
+              ],
+              "omitted_expense_fields": [],
+              "excluded_expenses": [],
+              "excluded_adjustments": [],
+              "has_adjustments": false,
+              "adjustment_count": 0,
+              "adjustments_included": false,
+              "warnings": []
+            },
+            "snapshot_sha256": "2cbfb170958d932c2bde9f61a0f75f13677bfb1bc42bea41a316a6998044ccae"
+          }
+        }
+      }
+    },
+    {
+      "id": "ES02",
+      "title": "d1_fictional_lunch_with_receipt_ids",
+      "description": "D1 primary branch with 8635-cent desktop lunch carrying omitted receipt_ids.",
+      "input": {
+        "dataset_id": "p3-d1-handoff-dataset",
+        "travel_id": "92ba6a148a17",
+        "travel_title": "北京三日游",
+        "branch_id": "f4f921d01f4e",
+        "branch_title": "主方案",
+        "requesting_source_device_id": "android-business-A",
+        "versions": [
+          {
+            "id": "409854fb9585",
+            "seq": 1,
+            "itinerary": {
+              "expenses": [],
+              "adjustments": []
+            }
+          },
+          {
+            "id": "9639db1eb3b8",
+            "seq": 2,
+            "itinerary": {
+              "expenses": [
+                {
+                  "id": "d1-fictional-lunch",
+                  "title": "虚构午餐",
+                  "amount_cents": 8635,
+                  "category": "other",
+                  "day": null,
+                  "activity_id": null,
+                  "notes": "",
+                  "created_at": "2026-11-21T14:12:21.841213",
+                  "updated_at": "2026-11-21T14:12:21.841213",
+                  "receipt_ids": [
+                    "8898c02834b8"
+                  ],
+                  "budget_item_id": null,
+                  "settles_budget": false
+                }
+              ],
+              "adjustments": []
+            }
+          }
+        ],
+        "receipts": []
+      },
+      "expected": {
+        "business_outcome": "snapshot_partial_fields",
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.expense-snapshot-candidate",
+          "contract_version": "0.1.0-candidate.1",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "snapshot": {
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "92ba6a148a17",
+            "travel_title": "北京三日游",
+            "branch_id": "f4f921d01f4e",
+            "branch_title": "主方案",
+            "revision_id": "9639db1eb3b8",
+            "revision_seq": 2,
+            "expenses": [
+              {
+                "id": "d1-fictional-lunch",
+                "title": "虚构午餐",
+                "amount_cents": 8635,
+                "currency": "CNY",
+                "paid_on": null,
+                "category": "other",
+                "notes": "",
+                "created_at": "2026-11-21T14:12:21.841213",
+                "updated_at": "2026-11-21T14:12:21.841213",
+                "origin": {
+                  "source_kind": "desktop_local",
+                  "origin_operation": null
+                },
+                "mobile_editable": false,
+                "unsupported_fields": [
+                  "receipt_ids"
+                ]
+              }
+            ],
+            "ledger_summary": {
+              "currency": "CNY",
+              "total_expense_count": 1,
+              "included_expense_count": 1,
+              "excluded_expense_count": 0,
+              "excluded_adjustment_count": 0,
+              "included_cny_paid_cents": 8635,
+              "paid_cents": 8635,
+              "refunded_cents": 0,
+              "reimbursed_cents": 0,
+              "pending_refund_cents": 0,
+              "pending_reimbursement_cents": 0,
+              "net_expense_cents": 8635,
+              "net_outlay_cents": 8635,
+              "over_recovered_cents": 0,
+              "is_complete_trip_total": true
+            },
+            "coverage": {
+              "status": "partial_fields",
+              "is_complete_expense_set": true,
+              "is_complete_adjustment_set": true,
+              "is_complete_trip_ledger": true,
+              "supported_display_fields": [
+                "id",
+                "title",
+                "amount_cents",
+                "currency",
+                "paid_on",
+                "category",
+                "notes",
+                "created_at",
+                "updated_at"
+              ],
+              "omitted_expense_fields": [
+                "receipt_ids"
+              ],
+              "excluded_expenses": [],
+              "excluded_adjustments": [],
+              "has_adjustments": false,
+              "adjustment_count": 0,
+              "adjustments_included": false,
+              "warnings": [
+                "expense_fields_omitted:receipt_ids"
+              ]
+            },
+            "snapshot_sha256": "3fb0eec92884e8bd2164e801396316d98429024e81fbf62325fc1795348197c4"
+          }
+        }
+      }
+    },
+    {
+      "id": "ES03",
+      "title": "multi_origin_expenses_all_read_only",
+      "description": "Desktop local + requesting mobile + another mobile expenses stay read-only; only mobile_self exposes origin_operation.",
+      "input": {
+        "dataset_id": "p3-d1-handoff-dataset",
+        "travel_id": "92ba6a148a17",
+        "travel_title": "北京三日游",
+        "branch_id": "f4f921d01f4e",
+        "branch_title": "主方案",
+        "requesting_source_device_id": "android-business-A",
+        "versions": [
+          {
+            "id": "rev-v1-local",
+            "seq": 1,
+            "itinerary": {
+              "expenses": [
+                {
+                  "id": "exp-desktop-1",
+                  "title": "酒店押金",
+                  "amount_cents": 8635,
+                  "category": "lodging",
+                  "notes": "桌面本地记账",
+                  "created_at": "2026-11-21T14:12:00",
+                  "updated_at": "2026-11-21T14:12:00",
+                  "receipt_ids": []
+                }
+              ],
+              "adjustments": []
+            }
+          },
+          {
+            "id": "rev-v2-self",
+            "seq": 2,
+            "itinerary": {
+              "expenses": [
+                {
+                  "id": "exp-desktop-1",
+                  "title": "酒店押金",
+                  "amount_cents": 8635,
+                  "category": "lodging",
+                  "notes": "桌面本地记账",
+                  "created_at": "2026-11-21T14:12:00",
+                  "updated_at": "2026-11-21T14:12:00",
+                  "receipt_ids": []
+                },
+                {
+                  "id": "exp-mobile-self-1",
+                  "title": "机场快轨",
+                  "amount_cents": 1723,
+                  "category": "transport",
+                  "notes": "本人手机记账",
+                  "created_at": "2026-11-21T15:00:00",
+                  "updated_at": "2026-11-21T15:00:00",
+                  "receipt_ids": []
+                }
+              ],
+              "adjustments": []
+            }
+          },
+          {
+            "id": "rev-v3-other",
+            "seq": 3,
+            "itinerary": {
+              "expenses": [
+                {
+                  "id": "exp-desktop-1",
+                  "title": "酒店押金",
+                  "amount_cents": 8635,
+                  "category": "lodging",
+                  "notes": "桌面本地记账",
+                  "created_at": "2026-11-21T14:12:00",
+                  "updated_at": "2026-11-21T14:12:00",
+                  "receipt_ids": []
+                },
+                {
+                  "id": "exp-mobile-self-1",
+                  "title": "机场快轨",
+                  "amount_cents": 1723,
+                  "category": "transport",
+                  "notes": "本人手机记账",
+                  "created_at": "2026-11-21T15:00:00",
+                  "updated_at": "2026-11-21T15:00:00",
+                  "receipt_ids": []
+                },
+                {
+                  "id": "exp-mobile-other-1",
+                  "title": "故宫门票",
+                  "amount_cents": 6000,
+                  "category": "ticket",
+                  "notes": "同伴手机记账",
+                  "created_at": "2026-11-21T16:00:00",
+                  "updated_at": "2026-11-21T16:00:00",
+                  "receipt_ids": []
+                }
+              ],
+              "adjustments": []
+            }
+          }
+        ],
+        "receipts": [
+          {
+            "source_device_id": "android-business-A",
+            "operation_id": "op-self-create-1",
+            "result_version_id": "rev-v2-self",
+            "entity_id": "exp-mobile-self-1"
+          },
+          {
+            "source_device_id": "android-business-B",
+            "operation_id": "op-other-create-1",
+            "result_version_id": "rev-v3-other",
+            "entity_id": "exp-mobile-other-1"
+          }
+        ]
+      },
+      "expected": {
+        "business_outcome": "snapshot_complete",
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.expense-snapshot-candidate",
+          "contract_version": "0.1.0-candidate.1",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "snapshot": {
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "92ba6a148a17",
+            "travel_title": "北京三日游",
+            "branch_id": "f4f921d01f4e",
+            "branch_title": "主方案",
+            "revision_id": "rev-v3-other",
+            "revision_seq": 3,
+            "expenses": [
+              {
+                "id": "exp-desktop-1",
+                "title": "酒店押金",
+                "amount_cents": 8635,
+                "currency": "CNY",
+                "paid_on": null,
+                "category": "lodging",
+                "notes": "桌面本地记账",
+                "created_at": "2026-11-21T14:12:00",
+                "updated_at": "2026-11-21T14:12:00",
+                "origin": {
+                  "source_kind": "desktop_local",
+                  "origin_operation": null
+                },
+                "mobile_editable": false,
+                "unsupported_fields": []
+              },
+              {
+                "id": "exp-mobile-self-1",
+                "title": "机场快轨",
+                "amount_cents": 1723,
+                "currency": "CNY",
+                "paid_on": null,
+                "category": "transport",
+                "notes": "本人手机记账",
+                "created_at": "2026-11-21T15:00:00",
+                "updated_at": "2026-11-21T15:00:00",
+                "origin": {
+                  "source_kind": "mobile_self",
+                  "origin_operation": {
+                    "dataset_id": "p3-d1-handoff-dataset",
+                    "source_device_id": "android-business-A",
+                    "operation_id": "op-self-create-1"
+                  }
+                },
+                "mobile_editable": false,
+                "unsupported_fields": []
+              },
+              {
+                "id": "exp-mobile-other-1",
+                "title": "故宫门票",
+                "amount_cents": 6000,
+                "currency": "CNY",
+                "paid_on": null,
+                "category": "ticket",
+                "notes": "同伴手机记账",
+                "created_at": "2026-11-21T16:00:00",
+                "updated_at": "2026-11-21T16:00:00",
+                "origin": {
+                  "source_kind": "mobile_other",
+                  "origin_operation": null
+                },
+                "mobile_editable": false,
+                "unsupported_fields": []
+              }
+            ],
+            "ledger_summary": {
+              "currency": "CNY",
+              "total_expense_count": 3,
+              "included_expense_count": 3,
+              "excluded_expense_count": 0,
+              "excluded_adjustment_count": 0,
+              "included_cny_paid_cents": 16358,
+              "paid_cents": 16358,
+              "refunded_cents": 0,
+              "reimbursed_cents": 0,
+              "pending_refund_cents": 0,
+              "pending_reimbursement_cents": 0,
+              "net_expense_cents": 16358,
+              "net_outlay_cents": 16358,
+              "over_recovered_cents": 0,
+              "is_complete_trip_total": true
+            },
+            "coverage": {
+              "status": "complete",
+              "is_complete_expense_set": true,
+              "is_complete_adjustment_set": true,
+              "is_complete_trip_ledger": true,
+              "supported_display_fields": [
+                "id",
+                "title",
+                "amount_cents",
+                "currency",
+                "paid_on",
+                "category",
+                "notes",
+                "created_at",
+                "updated_at"
+              ],
+              "omitted_expense_fields": [],
+              "excluded_expenses": [],
+              "excluded_adjustments": [],
+              "has_adjustments": false,
+              "adjustment_count": 0,
+              "adjustments_included": false,
+              "warnings": []
+            },
+            "snapshot_sha256": "d4a6223e6aeabb346bf0c5af42174095b1144a28df407a0dae94474acaacef9d"
+          }
+        }
+      }
+    },
+    {
+      "id": "ES04",
+      "title": "expenses_with_refund_and_reimbursement_adjustments",
+      "description": "Pure-CNY adjustments are summarized per ledger-v1 while marking partial_ledger because adjustment rows are not included.",
+      "input": {
+        "dataset_id": "p3-d1-handoff-dataset",
+        "travel_id": "92ba6a148a17",
+        "travel_title": "北京三日游",
+        "branch_id": "f4f921d01f4e",
+        "branch_title": "主方案",
+        "requesting_source_device_id": "android-business-A",
+        "versions": [
+          {
+            "id": "rev-adj-1",
+            "seq": 1,
+            "itinerary": {
+              "expenses": [
+                {
+                  "id": "exp-flight-1",
+                  "title": "往返机票",
+                  "amount_cents": 120000,
+                  "category": "transport",
+                  "notes": "",
+                  "created_at": "2026-11-21T10:00:00",
+                  "updated_at": "2026-11-21T10:00:00"
+                }
+              ],
+              "adjustments": [
+                {
+                  "id": "adj-refund-1",
+                  "expense_id": "exp-flight-1",
+                  "kind": "refund",
+                  "amount_cents": 15000,
+                  "status": "received"
+                },
+                {
+                  "id": "adj-reimb-1",
+                  "expense_id": "exp-flight-1",
+                  "kind": "reimbursement",
+                  "amount_cents": 20000,
+                  "status": "pending"
+                }
+              ]
+            }
+          }
+        ],
+        "receipts": []
+      },
+      "expected": {
+        "business_outcome": "snapshot_partial_ledger",
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.expense-snapshot-candidate",
+          "contract_version": "0.1.0-candidate.1",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "snapshot": {
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "92ba6a148a17",
+            "travel_title": "北京三日游",
+            "branch_id": "f4f921d01f4e",
+            "branch_title": "主方案",
+            "revision_id": "rev-adj-1",
+            "revision_seq": 1,
+            "expenses": [
+              {
+                "id": "exp-flight-1",
+                "title": "往返机票",
+                "amount_cents": 120000,
+                "currency": "CNY",
+                "paid_on": null,
+                "category": "transport",
+                "notes": "",
+                "created_at": "2026-11-21T10:00:00",
+                "updated_at": "2026-11-21T10:00:00",
+                "origin": {
+                  "source_kind": "desktop_local",
+                  "origin_operation": null
+                },
+                "mobile_editable": false,
+                "unsupported_fields": []
+              }
+            ],
+            "ledger_summary": {
+              "currency": "CNY",
+              "total_expense_count": 1,
+              "included_expense_count": 1,
+              "excluded_expense_count": 0,
+              "excluded_adjustment_count": 0,
+              "included_cny_paid_cents": 120000,
+              "paid_cents": 120000,
+              "refunded_cents": 15000,
+              "reimbursed_cents": 0,
+              "pending_refund_cents": 0,
+              "pending_reimbursement_cents": 20000,
+              "net_expense_cents": 105000,
+              "net_outlay_cents": 105000,
+              "over_recovered_cents": 0,
+              "is_complete_trip_total": true
+            },
+            "coverage": {
+              "status": "partial_ledger",
+              "is_complete_expense_set": true,
+              "is_complete_adjustment_set": true,
+              "is_complete_trip_ledger": false,
+              "supported_display_fields": [
+                "id",
+                "title",
+                "amount_cents",
+                "currency",
+                "paid_on",
+                "category",
+                "notes",
+                "created_at",
+                "updated_at"
+              ],
+              "omitted_expense_fields": [],
+              "excluded_expenses": [],
+              "excluded_adjustments": [],
+              "has_adjustments": true,
+              "adjustment_count": 2,
+              "adjustments_included": false,
+              "warnings": [
+                "adjustments_not_included"
+              ]
+            },
+            "snapshot_sha256": "3204295956857b9b90d1a0b1b6ca2c2ab7ccf63e52bd93cc8ec4fbe34f1fe994"
+          }
+        }
+      }
+    },
+    {
+      "id": "ES05",
+      "title": "mixed_cny_and_unsupported_usd_expense",
+      "description": "Non-CNY expense is excluded; paid_cents becomes null so partial CNY subtotal never masquerades as complete trip total.",
+      "input": {
+        "dataset_id": "p3-d1-handoff-dataset",
+        "travel_id": "92ba6a148a17",
+        "travel_title": "北京三日游",
+        "branch_id": "f4f921d01f4e",
+        "branch_title": "主方案",
+        "requesting_source_device_id": "android-business-A",
+        "versions": [
+          {
+            "id": "rev-usd-1",
+            "seq": 1,
+            "itinerary": {
+              "expenses": [
+                {
+                  "id": "exp-cny-1",
+                  "title": "机场快轨",
+                  "amount_cents": 8635,
+                  "currency": "CNY",
+                  "category": "transport",
+                  "notes": "",
+                  "created_at": "2026-11-21T10:00:00",
+                  "updated_at": "2026-11-21T10:00:00"
+                },
+                {
+                  "id": "exp-usd-1",
+                  "title": "Duty Free Coffee",
+                  "amount_cents": 650,
+                  "currency": "USD",
+                  "category": "meal",
+                  "notes": "",
+                  "created_at": "2026-11-21T11:00:00",
+                  "updated_at": "2026-11-21T11:00:00"
+                }
+              ],
+              "adjustments": []
+            }
+          }
+        ],
+        "receipts": []
+      },
+      "expected": {
+        "business_outcome": "snapshot_partial_expenses",
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.expense-snapshot-candidate",
+          "contract_version": "0.1.0-candidate.1",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "snapshot": {
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "92ba6a148a17",
+            "travel_title": "北京三日游",
+            "branch_id": "f4f921d01f4e",
+            "branch_title": "主方案",
+            "revision_id": "rev-usd-1",
+            "revision_seq": 1,
+            "expenses": [
+              {
+                "id": "exp-cny-1",
+                "title": "机场快轨",
+                "amount_cents": 8635,
+                "currency": "CNY",
+                "paid_on": null,
+                "category": "transport",
+                "notes": "",
+                "created_at": "2026-11-21T10:00:00",
+                "updated_at": "2026-11-21T10:00:00",
+                "origin": {
+                  "source_kind": "desktop_local",
+                  "origin_operation": null
+                },
+                "mobile_editable": false,
+                "unsupported_fields": []
+              }
+            ],
+            "ledger_summary": {
+              "currency": "CNY",
+              "total_expense_count": 2,
+              "included_expense_count": 1,
+              "excluded_expense_count": 1,
+              "excluded_adjustment_count": 0,
+              "included_cny_paid_cents": 8635,
+              "paid_cents": null,
+              "refunded_cents": 0,
+              "reimbursed_cents": 0,
+              "pending_refund_cents": 0,
+              "pending_reimbursement_cents": 0,
+              "net_expense_cents": null,
+              "net_outlay_cents": null,
+              "over_recovered_cents": null,
+              "is_complete_trip_total": false
+            },
+            "coverage": {
+              "status": "partial_expenses",
+              "is_complete_expense_set": false,
+              "is_complete_adjustment_set": true,
+              "is_complete_trip_ledger": false,
+              "supported_display_fields": [
+                "id",
+                "title",
+                "amount_cents",
+                "currency",
+                "paid_on",
+                "category",
+                "notes",
+                "created_at",
+                "updated_at"
+              ],
+              "omitted_expense_fields": [],
+              "excluded_expenses": [
+                {
+                  "id": "exp-usd-1",
+                  "reason": "unsupported_currency",
+                  "currency": "USD"
+                }
+              ],
+              "excluded_adjustments": [],
+              "has_adjustments": false,
+              "adjustment_count": 0,
+              "adjustments_included": false,
+              "warnings": [
+                "excluded_expenses_present"
+              ]
+            },
+            "snapshot_sha256": "ae43269f782c30349e773c081f9a6d865f88903f938d89fc17963eda79a5fb81"
+          }
+        }
+      }
+    },
+    {
+      "id": "ES06",
+      "title": "mixed_currency_foreign_and_unknown_adjustments_never_counted_as_cny",
+      "description": "Mixed CNY+USD branch with CNY refund, USD-linked refund (omits currency), explicit EUR reimbursement, and mixed-branch orphan adjustment: foreign/unknown adjustments are excluded and all refund/reimbursement/net totals become null.",
+      "input": {
+        "dataset_id": "p3-d1-handoff-dataset",
+        "travel_id": "92ba6a148a17",
+        "travel_title": "北京三日游",
+        "branch_id": "f4f921d01f4e",
+        "branch_title": "主方案",
+        "requesting_source_device_id": "android-business-A",
+        "versions": [
+          {
+            "id": "rev-mixed-adj-1",
+            "seq": 1,
+            "itinerary": {
+              "expenses": [
+                {
+                  "id": "exp-cny-1",
+                  "title": "机场快轨",
+                  "amount_cents": 10000,
+                  "currency": "CNY",
+                  "category": "transport",
+                  "notes": "",
+                  "created_at": "2026-11-21T10:00:00",
+                  "updated_at": "2026-11-21T10:00:00"
+                },
+                {
+                  "id": "exp-usd-1",
+                  "title": "Airport Hotel",
+                  "amount_cents": 12000,
+                  "currency": "USD",
+                  "category": "lodging",
+                  "notes": "",
+                  "created_at": "2026-11-21T11:00:00",
+                  "updated_at": "2026-11-21T11:00:00"
+                }
+              ],
+              "adjustments": [
+                {
+                  "id": "adj-cny-ok",
+                  "expense_id": "exp-cny-1",
+                  "kind": "refund",
+                  "amount_cents": 1000,
+                  "status": "received"
+                },
+                {
+                  "id": "adj-usd-inherited",
+                  "expense_id": "exp-usd-1",
+                  "kind": "refund",
+                  "amount_cents": 2000,
+                  "status": "received"
+                },
+                {
+                  "id": "adj-eur-explicit",
+                  "expense_id": "exp-cny-1",
+                  "kind": "reimbursement",
+                  "amount_cents": 500,
+                  "status": "pending",
+                  "currency": "EUR"
+                },
+                {
+                  "id": "adj-orphan-mixed",
+                  "expense_id": "exp-deleted-99",
+                  "kind": "reimbursement",
+                  "amount_cents": 300,
+                  "status": "received"
+                }
+              ]
+            }
+          }
+        ],
+        "receipts": []
+      },
+      "expected": {
+        "business_outcome": "snapshot_partial_expenses",
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.expense-snapshot-candidate",
+          "contract_version": "0.1.0-candidate.1",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "snapshot": {
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "92ba6a148a17",
+            "travel_title": "北京三日游",
+            "branch_id": "f4f921d01f4e",
+            "branch_title": "主方案",
+            "revision_id": "rev-mixed-adj-1",
+            "revision_seq": 1,
+            "expenses": [
+              {
+                "id": "exp-cny-1",
+                "title": "机场快轨",
+                "amount_cents": 10000,
+                "currency": "CNY",
+                "paid_on": null,
+                "category": "transport",
+                "notes": "",
+                "created_at": "2026-11-21T10:00:00",
+                "updated_at": "2026-11-21T10:00:00",
+                "origin": {
+                  "source_kind": "desktop_local",
+                  "origin_operation": null
+                },
+                "mobile_editable": false,
+                "unsupported_fields": []
+              }
+            ],
+            "ledger_summary": {
+              "currency": "CNY",
+              "total_expense_count": 2,
+              "included_expense_count": 1,
+              "excluded_expense_count": 1,
+              "excluded_adjustment_count": 3,
+              "included_cny_paid_cents": 10000,
+              "paid_cents": null,
+              "refunded_cents": null,
+              "reimbursed_cents": null,
+              "pending_refund_cents": null,
+              "pending_reimbursement_cents": null,
+              "net_expense_cents": null,
+              "net_outlay_cents": null,
+              "over_recovered_cents": null,
+              "is_complete_trip_total": false
+            },
+            "coverage": {
+              "status": "partial_expenses",
+              "is_complete_expense_set": false,
+              "is_complete_adjustment_set": false,
+              "is_complete_trip_ledger": false,
+              "supported_display_fields": [
+                "id",
+                "title",
+                "amount_cents",
+                "currency",
+                "paid_on",
+                "category",
+                "notes",
+                "created_at",
+                "updated_at"
+              ],
+              "omitted_expense_fields": [],
+              "excluded_expenses": [
+                {
+                  "id": "exp-usd-1",
+                  "reason": "unsupported_currency",
+                  "currency": "USD"
+                }
+              ],
+              "excluded_adjustments": [
+                {
+                  "id": "adj-usd-inherited",
+                  "expense_id": "exp-usd-1",
+                  "kind": "refund",
+                  "status": "received",
+                  "reason": "unsupported_currency",
+                  "currency": "USD"
+                },
+                {
+                  "id": "adj-eur-explicit",
+                  "expense_id": "exp-cny-1",
+                  "kind": "reimbursement",
+                  "status": "pending",
+                  "reason": "unsupported_currency",
+                  "currency": "EUR"
+                },
+                {
+                  "id": "adj-orphan-mixed",
+                  "expense_id": "exp-deleted-99",
+                  "kind": "reimbursement",
+                  "status": "received",
+                  "reason": "unknown_currency",
+                  "currency": null
+                }
+              ],
+              "has_adjustments": true,
+              "adjustment_count": 4,
+              "adjustments_included": false,
+              "warnings": [
+                "excluded_expenses_present",
+                "excluded_adjustments_present",
+                "adjustments_not_included"
+              ]
+            },
+            "snapshot_sha256": "5b037d67faff67eff6bc594da992a2e9a5d34d9e6c6cc6fffa7098e89af8ab64"
+          }
+        }
+      }
+    },
+    {
+      "id": "ES07",
+      "title": "cny_expenses_with_explicit_unknown_currency_adjustment",
+      "description": "All expenses are valid CNY so paid_cents remains exact, while an adjustment with explicit unknown currency is excluded and nulls all adjustment and net totals.",
+      "input": {
+        "dataset_id": "p3-d1-handoff-dataset",
+        "travel_id": "92ba6a148a17",
+        "travel_title": "北京三日游",
+        "branch_id": "f4f921d01f4e",
+        "branch_title": "主方案",
+        "requesting_source_device_id": "android-business-A",
+        "versions": [
+          {
+            "id": "rev-unk-adj-1",
+            "seq": 1,
+            "itinerary": {
+              "expenses": [
+                {
+                  "id": "exp-cny-1",
+                  "title": "高铁票",
+                  "amount_cents": 55300,
+                  "currency": "CNY",
+                  "category": "transport",
+                  "notes": "",
+                  "created_at": "2026-11-21T10:00:00",
+                  "updated_at": "2026-11-21T10:00:00"
+                }
+              ],
+              "adjustments": [
+                {
+                  "id": "adj-cny-1",
+                  "expense_id": "exp-cny-1",
+                  "kind": "refund",
+                  "amount_cents": 5000,
+                  "status": "received",
+                  "currency": "CNY"
+                },
+                {
+                  "id": "adj-unknown-cur",
+                  "expense_id": "exp-cny-1",
+                  "kind": "reimbursement",
+                  "amount_cents": 8000,
+                  "status": "received",
+                  "currency": "unknown"
+                }
+              ]
+            }
+          }
+        ],
+        "receipts": []
+      },
+      "expected": {
+        "business_outcome": "snapshot_partial_ledger",
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.expense-snapshot-candidate",
+          "contract_version": "0.1.0-candidate.1",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "snapshot": {
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "92ba6a148a17",
+            "travel_title": "北京三日游",
+            "branch_id": "f4f921d01f4e",
+            "branch_title": "主方案",
+            "revision_id": "rev-unk-adj-1",
+            "revision_seq": 1,
+            "expenses": [
+              {
+                "id": "exp-cny-1",
+                "title": "高铁票",
+                "amount_cents": 55300,
+                "currency": "CNY",
+                "paid_on": null,
+                "category": "transport",
+                "notes": "",
+                "created_at": "2026-11-21T10:00:00",
+                "updated_at": "2026-11-21T10:00:00",
+                "origin": {
+                  "source_kind": "desktop_local",
+                  "origin_operation": null
+                },
+                "mobile_editable": false,
+                "unsupported_fields": []
+              }
+            ],
+            "ledger_summary": {
+              "currency": "CNY",
+              "total_expense_count": 1,
+              "included_expense_count": 1,
+              "excluded_expense_count": 0,
+              "excluded_adjustment_count": 1,
+              "included_cny_paid_cents": 55300,
+              "paid_cents": 55300,
+              "refunded_cents": null,
+              "reimbursed_cents": null,
+              "pending_refund_cents": null,
+              "pending_reimbursement_cents": null,
+              "net_expense_cents": null,
+              "net_outlay_cents": null,
+              "over_recovered_cents": null,
+              "is_complete_trip_total": false
+            },
+            "coverage": {
+              "status": "partial_ledger",
+              "is_complete_expense_set": true,
+              "is_complete_adjustment_set": false,
+              "is_complete_trip_ledger": false,
+              "supported_display_fields": [
+                "id",
+                "title",
+                "amount_cents",
+                "currency",
+                "paid_on",
+                "category",
+                "notes",
+                "created_at",
+                "updated_at"
+              ],
+              "omitted_expense_fields": [],
+              "excluded_expenses": [],
+              "excluded_adjustments": [
+                {
+                  "id": "adj-unknown-cur",
+                  "expense_id": "exp-cny-1",
+                  "kind": "reimbursement",
+                  "status": "received",
+                  "reason": "unknown_currency",
+                  "currency": "unknown"
+                }
+              ],
+              "has_adjustments": true,
+              "adjustment_count": 2,
+              "adjustments_included": false,
+              "warnings": [
+                "excluded_adjustments_present",
+                "adjustments_not_included"
+              ]
+            },
+            "snapshot_sha256": "dfa844a064c0d105607bedbcda146b8385816e93d3752cad076a4abc2f998034"
+          }
+        }
+      }
+    },
+    {
+      "id": "ES08",
+      "title": "net_outlay_at_exact_js_min_safe_integer_boundary",
+      "description": "Final net_outlay_cents equal to -(2^53 - 1) (-9007199254740991) succeeds cleanly within JS safe-integer bounds.",
+      "input": {
+        "dataset_id": "p3-d1-handoff-dataset",
+        "travel_id": "92ba6a148a17",
+        "travel_title": "北京三日游",
+        "branch_id": "f4f921d01f4e",
+        "branch_title": "主方案",
+        "requesting_source_device_id": "android-business-A",
+        "versions": [
+          {
+            "id": "rev-safe-min-ok",
+            "seq": 1,
+            "itinerary": {
+              "expenses": [
+                {
+                  "id": "exp-safe-1",
+                  "title": "测试样本",
+                  "amount_cents": 1,
+                  "currency": "CNY",
+                  "category": "other",
+                  "notes": "",
+                  "created_at": "2026-11-21T10:00:00",
+                  "updated_at": "2026-11-21T10:00:00"
+                }
+              ],
+              "adjustments": [
+                {
+                  "id": "adj-safe-refund",
+                  "expense_id": "exp-safe-1",
+                  "kind": "refund",
+                  "amount_cents": 9007199254740991,
+                  "status": "received",
+                  "currency": "CNY"
+                },
+                {
+                  "id": "adj-safe-reimb",
+                  "expense_id": "legacy-deleted-1",
+                  "kind": "reimbursement",
+                  "amount_cents": 1,
+                  "status": "received",
+                  "currency": "CNY"
+                }
+              ]
+            }
+          }
+        ],
+        "receipts": []
+      },
+      "expected": {
+        "business_outcome": "snapshot_partial_ledger",
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.expense-snapshot-candidate",
+          "contract_version": "0.1.0-candidate.1",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "snapshot": {
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "92ba6a148a17",
+            "travel_title": "北京三日游",
+            "branch_id": "f4f921d01f4e",
+            "branch_title": "主方案",
+            "revision_id": "rev-safe-min-ok",
+            "revision_seq": 1,
+            "expenses": [
+              {
+                "id": "exp-safe-1",
+                "title": "测试样本",
+                "amount_cents": 1,
+                "currency": "CNY",
+                "paid_on": null,
+                "category": "other",
+                "notes": "",
+                "created_at": "2026-11-21T10:00:00",
+                "updated_at": "2026-11-21T10:00:00",
+                "origin": {
+                  "source_kind": "desktop_local",
+                  "origin_operation": null
+                },
+                "mobile_editable": false,
+                "unsupported_fields": []
+              }
+            ],
+            "ledger_summary": {
+              "currency": "CNY",
+              "total_expense_count": 1,
+              "included_expense_count": 1,
+              "excluded_expense_count": 0,
+              "excluded_adjustment_count": 0,
+              "included_cny_paid_cents": 1,
+              "paid_cents": 1,
+              "refunded_cents": 9007199254740991,
+              "reimbursed_cents": 1,
+              "pending_refund_cents": 0,
+              "pending_reimbursement_cents": 0,
+              "net_expense_cents": -9007199254740990,
+              "net_outlay_cents": -9007199254740991,
+              "over_recovered_cents": 9007199254740990,
+              "is_complete_trip_total": true
+            },
+            "coverage": {
+              "status": "partial_ledger",
+              "is_complete_expense_set": true,
+              "is_complete_adjustment_set": true,
+              "is_complete_trip_ledger": false,
+              "supported_display_fields": [
+                "id",
+                "title",
+                "amount_cents",
+                "currency",
+                "paid_on",
+                "category",
+                "notes",
+                "created_at",
+                "updated_at"
+              ],
+              "omitted_expense_fields": [],
+              "excluded_expenses": [],
+              "excluded_adjustments": [],
+              "has_adjustments": true,
+              "adjustment_count": 2,
+              "adjustments_included": false,
+              "warnings": [
+                "adjustments_not_included"
+              ]
+            },
+            "snapshot_sha256": "96b7da8985cda115d09775bb65a57323c2f5f64e8ab1b9a482a15926b3c24f6e"
+          }
+        }
+      }
+    },
+    {
+      "id": "ES09",
+      "title": "net_outlay_underflows_js_min_safe_integer_fails_closed",
+      "description": "Every individual sum stays within JS safe integers, but final net_outlay_cents (-9007199254740992) underflows Number.MIN_SAFE_INTEGER and must fail closed with invalid_target_state.",
+      "input": {
+        "dataset_id": "p3-d1-handoff-dataset",
+        "travel_id": "92ba6a148a17",
+        "travel_title": "北京三日游",
+        "branch_id": "f4f921d01f4e",
+        "branch_title": "主方案",
+        "requesting_source_device_id": "android-business-A",
+        "versions": [
+          {
+            "id": "rev-safe-min-underflow",
+            "seq": 1,
+            "itinerary": {
+              "expenses": [
+                {
+                  "id": "exp-safe-1",
+                  "title": "测试样本",
+                  "amount_cents": 1,
+                  "currency": "CNY",
+                  "category": "other",
+                  "notes": "",
+                  "created_at": "2026-11-21T10:00:00",
+                  "updated_at": "2026-11-21T10:00:00"
+                }
+              ],
+              "adjustments": [
+                {
+                  "id": "adj-safe-refund",
+                  "expense_id": "exp-safe-1",
+                  "kind": "refund",
+                  "amount_cents": 9007199254740991,
+                  "status": "received",
+                  "currency": "CNY"
+                },
+                {
+                  "id": "adj-safe-reimb-overflow",
+                  "expense_id": "legacy-deleted-1",
+                  "kind": "reimbursement",
+                  "amount_cents": 2,
+                  "status": "received",
+                  "currency": "CNY"
+                }
+              ]
+            }
+          }
+        ],
+        "receipts": []
+      },
+      "expected": {
+        "business_outcome": "rejected_invalid_target_state",
+        "response": {
+          "ok": false,
+          "error": "invalid_target_state"
+        }
+      }
+    }
+  ]
+}

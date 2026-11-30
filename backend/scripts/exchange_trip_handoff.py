@@ -64,6 +64,7 @@ from app.services.exchange_receive import (  # noqa: E402
     lookup_exchange_receipt,
     receive_expense_create,
 )
+from app.services.exchange_snapshot import read_authorized_expense_snapshot  # noqa: E402
 from app.storage.database import create_connection  # noqa: E402
 from app.storage.session_store import SessionStore  # noqa: E402
 
@@ -88,6 +89,7 @@ SCOPE_REQUIRED_KEYS = frozenset(
         "can_lookup_receipt",
     }
 )
+SCOPE_OPTIONAL_KEYS = frozenset({"can_read_expense_snapshot"})
 DEFAULT_FIXTURE_GZ = (
     REPO_ROOT / "desktop" / "tests" / "fixtures" / "d1" / "fictional-trip.sqlite.gz"
 )
@@ -193,7 +195,10 @@ def _load_scope(scope_path: Path) -> ExchangeReceiveScope:
     except (UnicodeDecodeError, json.JSONDecodeError):
         raise ValueError("invalid_scope_config") from None
 
-    if not isinstance(data, dict) or set(data.keys()) != SCOPE_REQUIRED_KEYS:
+    if not isinstance(data, dict):
+        raise ValueError("invalid_scope_config")
+    keys = set(data.keys())
+    if not (SCOPE_REQUIRED_KEYS <= keys <= (SCOPE_REQUIRED_KEYS | SCOPE_OPTIONAL_KEYS)):
         raise ValueError("invalid_scope_config")
 
     dataset_id = data["dataset_id"]
@@ -226,7 +231,12 @@ def _load_scope(scope_path: Path) -> ExchangeReceiveScope:
 
     can_write = data["can_write"]
     can_lookup_receipt = data["can_lookup_receipt"]
-    if type(can_write) is not bool or type(can_lookup_receipt) is not bool:
+    can_read_expense_snapshot = data.get("can_read_expense_snapshot", False)
+    if (
+        type(can_write) is not bool
+        or type(can_lookup_receipt) is not bool
+        or type(can_read_expense_snapshot) is not bool
+    ):
         raise ValueError("invalid_scope_config")
 
     return ExchangeReceiveScope(
@@ -235,6 +245,7 @@ def _load_scope(scope_path: Path) -> ExchangeReceiveScope:
         authorized_targets=frozenset(parsed_targets),
         can_write=can_write,
         can_lookup_receipt=can_lookup_receipt,
+        can_read_expense_snapshot=can_read_expense_snapshot,
     )
 
 
@@ -246,6 +257,7 @@ async def _init_trip(
     fixture_gz: Path = DEFAULT_FIXTURE_GZ,
     expected_json: Path = DEFAULT_EXPECTED_JSON,
     context_out: Path | None = None,
+    allow_expense_snapshot: bool = False,
 ) -> dict[str, Any]:
     if os.path.islink(work_dir):
         raise ValueError(f"Refusing to use symlink work directory: {work_dir}")
@@ -347,6 +359,7 @@ async def _init_trip(
             ],
             "can_write": True,
             "can_lookup_receipt": True,
+            "can_read_expense_snapshot": allow_expense_snapshot,
         }
         _write_exclusive_bytes(
             scope_path,
@@ -732,6 +745,38 @@ async def _edit_expense_amount(
         await conn.close()
 
 
+async def _run_expense_snapshot(
+    db_path: Path,
+    scope_path: Path,
+    *,
+    travel_id: str,
+    branch_id: str,
+    source_device_id: str,
+) -> dict[str, Any]:
+    """Read an authorized read-only expense snapshot from an isolated handoff DB."""
+    resolved_db = _validate_handoff_database(db_path)
+    scope = _load_scope(scope_path)
+    if (
+        not scope.can_read_expense_snapshot
+        or source_device_id not in scope.authorized_devices
+        or (travel_id, branch_id) not in scope.authorized_targets
+    ):
+        return {"ok": False, "error": "unauthorized"}
+
+    conn = await create_connection(resolved_db)
+    try:
+        store = SessionStore(conn)
+        return await read_authorized_expense_snapshot(
+            store,
+            dataset_id=scope.dataset_id,
+            travel_id=travel_id,
+            branch_id=branch_id,
+            requesting_source_device_id=source_device_id,
+        )
+    finally:
+        await conn.close()
+
+
 async def _outbound_status(db_path: Path, *, branch_id: str | None = None) -> dict[str, Any]:
     """Read persisted outbound operations (pending vs confirmed) on an isolated handoff DB."""
     resolved_db = _validate_handoff_database(db_path)
@@ -773,6 +818,12 @@ def main(argv: list[str] | None = None) -> int:
     init_p.add_argument("--dataset-id", default=DEFAULT_DATASET_ID)
     init_p.add_argument("--device-id", default=DEFAULT_DEVICE_ID)
     init_p.add_argument("--context-out", type=Path, default=None)
+    init_p.add_argument(
+        "--allow-expense-snapshot",
+        action="store_true",
+        default=False,
+        help="Explicitly grant independent full-branch expense snapshot read in scope.json.",
+    )
 
     recv_p = sub.add_parser(
         "receive", help="Deliver raw 0.1.0 command bytes from file or stdin and print raw receipt."
@@ -837,6 +888,16 @@ def main(argv: list[str] | None = None) -> int:
     edit_p.add_argument("--expense-id", required=True)
     edit_p.add_argument("--amount", required=True, help="New CNY decimal amount, e.g. 21.50")
 
+    snap_p = sub.add_parser(
+        "expense-snapshot",
+        help="Read an authorized read-only expense snapshot for one branch on a handoff DB.",
+    )
+    snap_p.add_argument("--database", type=Path, required=True)
+    snap_p.add_argument("--scope", type=Path, required=True)
+    snap_p.add_argument("--travel-id", required=True)
+    snap_p.add_argument("--branch-id", required=True)
+    snap_p.add_argument("--source-device-id", required=True)
+
     args = parser.parse_args(argv)
     try:
         if args.action == "init-trip":
@@ -846,6 +907,7 @@ def main(argv: list[str] | None = None) -> int:
                     dataset_id=args.dataset_id,
                     device_id=args.device_id,
                     context_out=args.context_out,
+                    allow_expense_snapshot=bool(args.allow_expense_snapshot),
                 )
             )
             print(json.dumps(result, ensure_ascii=False))
@@ -901,6 +963,19 @@ def main(argv: list[str] | None = None) -> int:
                     version_id=args.version_id,
                     expense_id=args.expense_id,
                     amount=args.amount,
+                )
+            )
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+
+        if args.action == "expense-snapshot":
+            result = asyncio.run(
+                _run_expense_snapshot(
+                    args.database,
+                    args.scope,
+                    travel_id=args.travel_id,
+                    branch_id=args.branch_id,
+                    source_device_id=args.source_device_id,
                 )
             )
             print(json.dumps(result, ensure_ascii=False))

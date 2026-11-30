@@ -372,6 +372,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn("业务设备标识", snap_empty["error"] or "")
 
         # 3. Separately authorize the isolated test trip using the distinct business source ID.
+        #    Independent full-branch snapshot read MUST default to OFF (0) when omitted!
         console_request(
             record,
             "/api/sync-authorize",
@@ -381,8 +382,21 @@ class ConsoleTests(unittest.TestCase):
         self.assertIsNone(snap["error"])
         self.assertEqual(len(snap["sync"]["exchange_grants"]), 1)
         self.assertEqual(snap["sync"]["exchange_grants"][0]["source_device_id"], biz_id)
+        self.assertEqual(snap["sync"]["exchange_grants"][0]["can_read_expense_snapshot"], 0)
 
-        # AFTER authorization -> expense.create & receipt.lookup succeed!
+        # BEFORE explicit snapshot read grant -> GET /exchange/expense-snapshot returns 403!
+        st_snap_denied, res_snap_denied = pinned_https_request(
+            host,
+            port1,
+            "GET",
+            "/exchange/expense-snapshot",
+            expected_cert_sha256=pin,
+            headers=auth_headers,
+        )
+        self.assertEqual(st_snap_denied, 403)
+        self.assertEqual(res_snap_denied, {"ok": False, "error": "unauthorized"})
+
+        # AFTER trip authorization -> expense.create & receipt.lookup succeed!
         st_c, res_c = pinned_https_request(
             host,
             port1,
@@ -407,6 +421,33 @@ class ConsoleTests(unittest.TestCase):
         )
         self.assertEqual(st_l, 200)
         self.assertEqual(res_l["receipt"]["result_revision_id"], v_created)
+
+        # Explicitly grant independent full-branch snapshot read via console management API.
+        console_request(
+            record,
+            "/api/sync-snapshot-permission",
+            {"device_id": paired_id, "can_read_expense_snapshot": True},
+        )
+        snap = self._wait_idle(record)
+        self.assertIsNone(snap["error"])
+        self.assertEqual(snap["sync"]["exchange_grants"][0]["can_read_expense_snapshot"], 1)
+
+        st_snap_ok, res_snap_ok = pinned_https_request(
+            host,
+            port1,
+            "GET",
+            "/exchange/expense-snapshot",
+            expected_cert_sha256=pin,
+            headers=auth_headers,
+        )
+        self.assertEqual(st_snap_ok, 200)
+        self.assertTrue(res_snap_ok["ok"])
+        self.assertEqual(res_snap_ok["access_mode"], "read_only")
+        self.assertEqual(res_snap_ok["snapshot"]["revision_id"], v_created)
+        self.assertEqual(res_snap_ok["snapshot"]["ledger_summary"]["paid_cents"], 8635 + 1723)
+        self.assertTrue(
+            all(e["mobile_editable"] is False for e in res_snap_ok["snapshot"]["expenses"])
+        )
 
         snap = console_request(record, "/api/state")
         self.assertEqual(snap["sync"]["trip"]["expense_count"], 2)
@@ -480,6 +521,50 @@ class ConsoleTests(unittest.TestCase):
         )
         self.assertEqual(st_l3, 200)
         self.assertEqual(res_l3["receipt"]["result_revision_id"], v_created)
+
+        # Snapshot read permission persists across service restart & full console reopen.
+        st_snap_re, res_snap_re = pinned_https_request(
+            host,
+            port1,
+            "GET",
+            "/exchange/expense-snapshot",
+            expected_cert_sha256=pin,
+            headers=auth_headers,
+        )
+        self.assertEqual(st_snap_re, 200)
+        self.assertEqual(res_snap_re["snapshot"]["ledger_summary"]["paid_cents"], 8635 + 1723)
+
+        # Independently revoke ONLY snapshot read via console -> snapshot 403 unauthorized,
+        # while receipt.lookup remains working (200 OK)!
+        console_request(
+            record_mid,
+            "/api/sync-snapshot-permission",
+            {"device_id": paired_id, "can_read_expense_snapshot": False},
+        )
+        snap_sp_off = self._wait_idle(record_mid)
+        self.assertIsNone(snap_sp_off["error"])
+        self.assertEqual(snap_sp_off["sync"]["exchange_grants"][0]["can_read_expense_snapshot"], 0)
+        st_snap_rev, res_snap_rev = pinned_https_request(
+            host,
+            port1,
+            "GET",
+            "/exchange/expense-snapshot",
+            expected_cert_sha256=pin,
+            headers=auth_headers,
+        )
+        self.assertEqual(st_snap_rev, 403)
+        self.assertEqual(res_snap_rev, {"ok": False, "error": "unauthorized"})
+        st_l4, res_l4 = pinned_https_request(
+            host,
+            port1,
+            "POST",
+            "/exchange/receipt-lookup",
+            expected_cert_sha256=pin,
+            raw_body=lookup_raw,
+            headers=auth_headers,
+        )
+        self.assertEqual(st_l4, 200)
+        self.assertEqual(res_l4["receipt"]["result_revision_id"], v_created)
 
         # 6. Revoke device via console -> immediately rejected with 403 device_revoked.
         console_request(record_mid, "/api/sync-revoke", {"device_id": paired_id})

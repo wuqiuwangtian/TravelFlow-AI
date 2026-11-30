@@ -34,6 +34,7 @@ _PAIRING_ERROR_MESSAGES = {
     "request_not_found": "未找到该待审配对请求，可能已过期或服务已重启。",
     "pairing_session_unavailable": "本次配对会话已失效或超时，请重新生成配对资料。",
     "active_device_not_found": "该设备尚未完成配对或已被撤销，无法授权旅行。",
+    "exchange_grant_not_found": "该设备尚未授权隔离旅行，请先授权旅行后再调整快照读取权限。",
     "invalid_grant": "旅行授权参数无效，请核对业务设备标识。",
     "unauthorized": "本地同步控制凭据校验失败，请重新启动同步服务。",
 }
@@ -178,12 +179,20 @@ def _read_persisted_pairing_db(db_path: Path) -> tuple[list[dict[str, Any]], lis
                     "FROM paired_devices ORDER BY paired_at, device_id"
                 ).fetchall()
             ]
+            grant_cols = {
+                row[1] for row in db.execute("PRAGMA table_info(device_exchange_grants)").fetchall()
+            }
+            snap_col = (
+                "can_read_expense_snapshot"
+                if "can_read_expense_snapshot" in grant_cols
+                else "0 AS can_read_expense_snapshot"
+            )
             grants = [
                 dict(row)
                 for row in db.execute(
-                    "SELECT paired_device_id, dataset_id, source_device_id, travel_id, "
-                    "branch_id, can_write, can_lookup_receipt, granted_at "
-                    "FROM device_exchange_grants ORDER BY granted_at, paired_device_id"
+                    f"SELECT paired_device_id, dataset_id, source_device_id, travel_id, "
+                    f"branch_id, can_write, can_lookup_receipt, {snap_col}, granted_at "
+                    f"FROM device_exchange_grants ORDER BY granted_at, paired_device_id"
                 ).fetchall()
             ]
             return devices, grants
@@ -647,11 +656,19 @@ class LanSyncManager:
             "POST", "/control/pairing/reject", {"request_id": request_id.strip()}
         )
 
-    def authorize_trip(self, *, device_id: Any, source_device_id: Any) -> dict[str, Any]:
+    def authorize_trip(
+        self,
+        *,
+        device_id: Any,
+        source_device_id: Any,
+        can_read_expense_snapshot: Any = False,
+    ) -> dict[str, Any]:
         if not isinstance(device_id, str) or not 1 <= len(device_id.strip()) <= 128:
             raise ValueError("缺少有效的已配对设备标识。")
         if not isinstance(source_device_id, str) or not 1 <= len(source_device_id.strip()) <= 256:
             raise ValueError("请填写业务设备标识（source_device_id）。")
+        if type(can_read_expense_snapshot) is not bool:
+            raise ValueError("整分支快照读取授权参数必须是布尔值。")
         ctx = self._load_context()
         if ctx is None:
             raise RuntimeError("尚未初始化隔离测试旅行，请先启动同步服务。")
@@ -666,6 +683,23 @@ class LanSyncManager:
                 "branch_id": str(ctx["branch_id"]),
                 "can_write": True,
                 "can_lookup_receipt": True,
+                "can_read_expense_snapshot": can_read_expense_snapshot,
+            },
+        )
+
+    def set_snapshot_permission(
+        self, *, device_id: Any, can_read_expense_snapshot: Any
+    ) -> dict[str, Any]:
+        if not isinstance(device_id, str) or not 1 <= len(device_id.strip()) <= 128:
+            raise ValueError("缺少有效的设备标识。")
+        if type(can_read_expense_snapshot) is not bool:
+            raise ValueError("整分支快照读取授权参数必须是布尔值。")
+        return self._require_live_control(
+            "POST",
+            "/control/devices/snapshot-permission",
+            {
+                "device_id": device_id.strip(),
+                "can_read_expense_snapshot": can_read_expense_snapshot,
             },
         )
 

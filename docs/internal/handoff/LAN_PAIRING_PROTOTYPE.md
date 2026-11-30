@@ -221,6 +221,19 @@ Content-Type: application/json; charset=utf-8
 - 桌面核对归属（数据集、旅行、分支、原记账设备）及完整回执字段后，原子保存 `confirmed_mobile_revision_id` 并标记 `confirmed`（`200 OK`）；重复提交返回 `200 OK`（`already_confirmed: true`）且不重复写账；重启桌面后待发队列为 0。
 - 错配回执保持 `verification_pending` 返回 `400 receipt_mismatch`；其他设备、未绑定授权或已撤销设备返回 `403`。
 
+### 2.9 已配对且已获独立快照授权：只读消费账本快照（候选 `0.1.0-candidate.1`）
+
+详见 [contracts/expense-snapshot-candidate/SPEC.md](../../../contracts/expense-snapshot-candidate/SPEC.md)。整分支消费快照读取由独立权限位 `can_read_expense_snapshot` 控制（旧授权与默认 `bind-exchange` 均默认关闭，须通过管理页或 `/control/devices/snapshot-permission`、`bind-exchange --allow-expense-snapshot` 明确授予）。已获快照读取授权的手机在固定证书 TLS 上调用 `GET /exchange/expense-snapshot`（严格按当前活跃凭据绑定的 `(dataset_id, travel_id, branch_id, source_device_id)` 一致读取，不接受 URL 查询参数切换分支）：
+
+```http
+GET /exchange/expense-snapshot HTTP/1.1
+Authorization: Bearer <device_token>
+X-Device-Id: android-paired-1
+```
+
+- 已授予快照读取：`200 OK`，返回 `access_mode: "read_only"`、当前分支头 `revision_id` / `revision_seq`、消费明细（每条均 `mobile_editable: false`）、`ledger_summary`（含 `is_complete_trip_total`、`included_cny_paid_cents` 与 `excluded_adjustment_count`）、`coverage` 覆盖边界说明与 `snapshot_sha256`。
+- 未配对：`401 {"ok":false,"error":"unauthorized"}`；已配对未授权旅行：`403 {"ok":false,"error":"exchange_not_authorized"}`；已授权旅行但未授予独立快照读取权限（含旧授权默认关闭或已单独撤销快照权限）：`403 {"ok":false,"error":"unauthorized"}`；已撤销设备：`403 {"ok":false,"error":"device_revoked"}`。
+
 ## 3. 复跑命令
 
 ### Linux / WSL
@@ -410,12 +423,12 @@ Set-Location "<WIN_REPO>\backend"
 
 ## 6. 桌面可视管理界面接入（2026-11-27）
 
-现有本机可视管理入口（[console.py](../../../desktop/console.py)、[lan_sync.py](../../../desktop/lan_sync.py)、[index.html](../../../desktop/ui/index.html)、[console.js](../../../desktop/ui/console.js)）已接入隔离测试旅行的同步服务管理，管理 API 升级至 `CONSOLE_VERSION = 8`（升级前需先通过原管理页或 `python -m desktop console-stop` 停止旧版管理器）。
+现有本机可视管理入口（[console.py](../../../desktop/console.py)、[lan_sync.py](../../../desktop/lan_sync.py)、[index.html](../../../desktop/ui/index.html)、[console.js](../../../desktop/ui/console.js)）已接入隔离测试旅行的同步服务管理，管理 API 升级至 `CONSOLE_VERSION = 9`（新增独立整分支消费快照读取授权的授予与撤销；升级前需先通过原管理页或 `python -m desktop console-stop` 停止旧版管理器）。
 
 ### 6.1 隔离与安全边界
 
 - **独立隔离目录**：全部同步状态位于 `<管理状态目录>/lan-sync/`，首次启动时复用 `backend/scripts/exchange_trip_handoff.py init-trip` 初始化独立虚构测试旅行副本（`北京三日游`，`trip/travel.sqlite` 与 `context.json`），配对状态保存在 `pairing-state/`（`server.crt`、`server.key`、`pairing.sqlite`），不打开个人数据库或 `.env`。
-- **复用既有控制面**：管理器仅通过 `127.0.0.1` 回环调用 `desktop.lan_pairing` 原有 `/control/*` 接口（`status`、`pairing/open`、`pairing/approve`、`pairing/reject`、`devices/bind-exchange`、`devices/revoke`、`stop`）；`pairing-state/control.json` 中的 `control_token` 与 `control_port` 严禁进入 `/api/state` 或页面配对 JSON。
+- **复用既有控制面**：管理器仅通过 `127.0.0.1` 回环调用 `desktop.lan_pairing` 原有 `/control/*` 接口（`status`、`pairing/open`、`pairing/approve`、`pairing/reject`、`devices/bind-exchange`、`devices/snapshot-permission`、`devices/revoke`、`stop`）；`pairing-state/control.json` 中的 `control_token` 与 `control_port` 严禁进入 `/api/state` 或页面配对 JSON。
 - **后端解释器定位**：优先读取 `TRAVELFLOW_SYNC_PYTHON`，其次依次查找 `backend/.venv-desktop-<mode>` 与 `backend/.venv` 中的后端 Python 3.13+ 解释器。
 
 ### 6.2 界面操作流程（无需手工拼 JSON 或执行配对 CLI）

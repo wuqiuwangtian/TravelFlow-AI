@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS device_exchange_grants (
     branch_id TEXT NOT NULL,
     can_write INTEGER NOT NULL DEFAULT 1,
     can_lookup_receipt INTEGER NOT NULL DEFAULT 1,
+    can_read_expense_snapshot INTEGER NOT NULL DEFAULT 0,
     granted_at TEXT NOT NULL
 );
 """
@@ -179,6 +180,15 @@ class PairingStore:
         with closing(sqlite3.connect(self.db_path, isolation_level=None)) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(PAIRING_SCHEMA)
+            cols = {
+                row[1] for row in db.execute("PRAGMA table_info(device_exchange_grants)").fetchall()
+            }
+            if "can_read_expense_snapshot" not in cols:
+                # Legacy grants default to snapshot-read OFF until explicitly granted.
+                db.execute(
+                    "ALTER TABLE device_exchange_grants "
+                    "ADD COLUMN can_read_expense_snapshot INTEGER NOT NULL DEFAULT 0"
+                )
         _chmod_0600(self.db_path)
 
     def save_paired_device(self, device_id: str, device_name: str, token_sha256: str) -> None:
@@ -249,6 +259,7 @@ class PairingStore:
         branch_id: str,
         can_write: bool = True,
         can_lookup_receipt: bool = True,
+        can_read_expense_snapshot: bool = False,
     ) -> dict[str, Any] | None:
         """Bind an active paired device to its authorized business identity and trip branch."""
         now = datetime.now(UTC).isoformat()
@@ -265,8 +276,8 @@ class PairingStore:
             db.execute(
                 "INSERT INTO device_exchange_grants("
                 "paired_device_id, dataset_id, source_device_id, travel_id, branch_id, "
-                "can_write, can_lookup_receipt, granted_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "can_write, can_lookup_receipt, can_read_expense_snapshot, granted_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(paired_device_id) DO UPDATE SET "
                 "dataset_id = excluded.dataset_id, "
                 "source_device_id = excluded.source_device_id, "
@@ -274,6 +285,7 @@ class PairingStore:
                 "branch_id = excluded.branch_id, "
                 "can_write = excluded.can_write, "
                 "can_lookup_receipt = excluded.can_lookup_receipt, "
+                "can_read_expense_snapshot = excluded.can_read_expense_snapshot, "
                 "granted_at = excluded.granted_at",
                 (
                     paired_device_id,
@@ -283,9 +295,38 @@ class PairingStore:
                     branch_id,
                     1 if can_write else 0,
                     1 if can_lookup_receipt else 0,
+                    1 if can_read_expense_snapshot else 0,
                     now,
                 ),
             )
+            row = db.execute(
+                "SELECT * FROM device_exchange_grants WHERE paired_device_id = ?",
+                (paired_device_id,),
+            ).fetchone()
+            db.execute("COMMIT")
+            return dict(row) if row is not None else None
+
+    def set_snapshot_read_permission(
+        self, paired_device_id: str, *, allow: bool
+    ) -> dict[str, Any] | None:
+        """Explicitly grant or revoke independent full-branch snapshot read on an active grant."""
+        with closing(sqlite3.connect(self.db_path, isolation_level=None)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("BEGIN IMMEDIATE")
+            cur = db.execute(
+                "UPDATE device_exchange_grants "
+                "SET can_read_expense_snapshot = ? "
+                "WHERE paired_device_id = ? "
+                "  AND EXISTS ("
+                "    SELECT 1 FROM paired_devices "
+                "    WHERE device_id = ? AND status = 'active'"
+                "  )",
+                (1 if allow else 0, paired_device_id, paired_device_id),
+            )
+            if cur.rowcount == 0:
+                db.execute("ROLLBACK")
+                return None
             row = db.execute(
                 "SELECT * FROM device_exchange_grants WHERE paired_device_id = ?",
                 (paired_device_id,),
@@ -440,6 +481,21 @@ class _TripExchangeBridge:
             can_lookup_receipt=bool(grant["can_lookup_receipt"]),
         )
         coro = lookup_exchange_receipt(self._store, raw_bytes, scope=scope)
+        return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=30.0)
+
+    def read_expense_snapshot(self, grant: dict[str, Any]) -> dict[str, Any]:
+        """Read a consistent point-in-time read-only expense snapshot for this grant's branch."""
+        from app.services.exchange_snapshot import (  # type: ignore[import-not-found]
+            read_authorized_expense_snapshot,
+        )
+
+        coro = read_authorized_expense_snapshot(
+            self._store,
+            dataset_id=str(grant["dataset_id"]),
+            travel_id=str(grant["travel_id"]),
+            branch_id=str(grant["branch_id"]),
+            requesting_source_device_id=str(grant["source_device_id"]),
+        )
         return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=30.0)
 
     def pull_outbound_patches(self, grant: dict[str, Any]) -> dict[str, Any]:
@@ -824,7 +880,9 @@ def _exchange_http_status(result: dict[str, Any]) -> int:
     err = str(result.get("error", ""))
     if err == "unauthorized":
         return 403
-    if err in ("intent_conflict", "baseline_conflict", "entity_exists"):
+    if err == "target_not_found":
+        return 404
+    if err in ("intent_conflict", "baseline_conflict", "entity_exists", "invalid_target_state"):
         return 409
     return 400
 
@@ -871,6 +929,25 @@ def _make_lan_handler(
                 if self._authenticate_paired_device() is None:
                     return
                 _send_json(self, 200, {"ok": True, "trip": coordinator.fictional_trip})
+                return
+            if self.path == "/exchange/expense-snapshot":
+                device_id = self._authenticate_paired_device()
+                if device_id is None:
+                    return
+                if exchange_bridge is None:
+                    _send_json(self, 503, {"ok": False, "error": "exchange_not_enabled"})
+                    return
+                grant = coordinator.store.get_exchange_grant(
+                    device_id, self.headers["Authorization"][len("Bearer ") :]
+                )
+                if grant is None:
+                    _send_json(self, 403, {"ok": False, "error": "exchange_not_authorized"})
+                    return
+                if not bool(grant.get("can_read_expense_snapshot")):
+                    _send_json(self, 403, {"ok": False, "error": "unauthorized"})
+                    return
+                result = exchange_bridge.read_expense_snapshot(grant)
+                _send_json(self, _exchange_http_status(result), result)
                 return
             _send_json(self, 404, {"ok": False, "error": "not_found"})
 
@@ -1055,7 +1132,12 @@ def _make_control_handler(
                     return
                 can_write = body.get("can_write", True)
                 can_lookup = body.get("can_lookup_receipt", True)
-                if type(can_write) is not bool or type(can_lookup) is not bool:
+                can_read_snapshot = body.get("can_read_expense_snapshot", False)
+                if (
+                    type(can_write) is not bool
+                    or type(can_lookup) is not bool
+                    or type(can_read_snapshot) is not bool
+                ):
                     _send_json(self, 400, {"ok": False, "error": "invalid_grant"})
                     return
                 grant = coordinator.store.bind_exchange_grant(
@@ -1066,9 +1148,26 @@ def _make_control_handler(
                     branch_id=body["branch_id"],
                     can_write=can_write,
                     can_lookup_receipt=can_lookup,
+                    can_read_expense_snapshot=can_read_snapshot,
                 )
                 if grant is None:
                     _send_json(self, 404, {"ok": False, "error": "active_device_not_found"})
+                    return
+                _send_json(self, 200, {"ok": True, "grant": grant})
+                return
+            if self.path == "/control/devices/snapshot-permission":
+                device_id = body.get("device_id")
+                allow = body.get("can_read_expense_snapshot")
+                if (
+                    not isinstance(device_id, str)
+                    or not (1 <= len(device_id) <= 256)
+                    or type(allow) is not bool
+                ):
+                    _send_json(self, 400, {"ok": False, "error": "invalid_grant"})
+                    return
+                grant = coordinator.store.set_snapshot_read_permission(device_id, allow=allow)
+                if grant is None:
+                    _send_json(self, 404, {"ok": False, "error": "exchange_grant_not_found"})
                     return
                 _send_json(self, 200, {"ok": True, "grant": grant})
                 return
@@ -1304,6 +1403,12 @@ def main(argv: list[str] | None = None) -> int:
     bind_p.add_argument("--source-device-id", required=True)
     bind_p.add_argument("--travel-id", required=True)
     bind_p.add_argument("--branch-id", required=True)
+    bind_p.add_argument(
+        "--allow-expense-snapshot",
+        action="store_true",
+        default=False,
+        help="Explicitly grant independent full-branch read-only expense snapshot access.",
+    )
 
     rev_p = sub.add_parser("revoke", help="Revoke a paired device immediately.")
     rev_p.add_argument("--state-dir", type=Path, required=True)
@@ -1366,6 +1471,7 @@ def main(argv: list[str] | None = None) -> int:
                 "branch_id": args.branch_id,
                 "can_write": True,
                 "can_lookup_receipt": True,
+                "can_read_expense_snapshot": bool(args.allow_expense_snapshot),
             },
         )
     elif args.action == "revoke":
