@@ -34,6 +34,7 @@ from app.storage.session_store import SessionStore
 SNAPSHOT_CONTRACT_ID = "travelflow.expense-snapshot-candidate"
 SNAPSHOT_CONTRACT_VERSION = "0.1.0-candidate.1"
 MAX_SAFE_INTEGER = (1 << 53) - 1
+MIN_SAFE_INTEGER = -MAX_SAFE_INTEGER
 MAX_AMOUNT_CENTS = 9_999_999_999
 
 SUPPORTED_DISPLAY_FIELDS = (
@@ -79,6 +80,12 @@ def _is_exact_positive_int(value: Any, *, maximum: int = MAX_AMOUNT_CENTS) -> Ty
     return type(value) is int and 1 <= value <= maximum
 
 
+def _check_safe_int(value: int) -> int:
+    if type(value) is not int or not (MIN_SAFE_INTEGER <= value <= MAX_SAFE_INTEGER):
+        raise ValueError("integer_overflow")
+    return value
+
+
 def _is_non_empty_extra_field(key: str, value: Any) -> bool:
     """True when an out-of-scope expense field carries a meaningful non-default value."""
     if key == "receipt_ids":
@@ -104,14 +111,29 @@ def _compute_snapshot_sha256(snapshot_without_hash: dict[str, Any]) -> str:
 
 
 def _summarize_adjustments(
-    raw_adjustments: list[Any], included_amounts_by_id: dict[str, int]
-) -> dict[str, int]:
-    """Apply contracts/ledger-v1 adjustment summary rules with JS safe-integer bounds."""
-    refunded_cents = 0
-    reimbursed_cents = 0
-    pending_refund_cents = 0
-    pending_reimbursement_cents = 0
-    recovered: dict[str, int] = {}
+    raw_adjustments: list[Any],
+    *,
+    included_amounts_by_id: dict[str, int],
+    excluded_expense_currency_by_id: dict[str, str | None],
+    has_excluded_expenses: bool,
+) -> tuple[dict[str, int], list[dict[str, Any]]]:
+    """Apply contracts/ledger-v1 adjustment summary rules without counting non-CNY/unknown as CNY.
+
+    Currency attribution rules:
+    - Explicit adjustment `currency`:
+      * `"CNY"` is accepted ONLY if it does not reference an excluded non-CNY/invalid expense.
+      * Any other non-empty string (except `"unknown"`) is excluded as `unsupported_currency`.
+      * `null`, empty, `"unknown"`, or non-string is excluded as `unknown_currency`.
+    - Omitted adjustment `currency` (legacy desktop ExpenseAdjustment schema):
+      * References an included CNY expense -> proven CNY.
+      * References an excluded expense -> inherits parent currency (`unsupported_currency`)
+        or `unknown_currency` if parent currency is unavailable/invalid.
+      * Unmatched `expense_id` in a mixed-currency branch (any excluded expense or any
+        non-CNY/unknown adjustment) -> excluded as `unknown_currency`.
+      * Unmatched `expense_id` in a pure-CNY branch -> legacy CNY per contracts/ledger-v1.
+    """
+    validated: list[tuple[dict[str, Any], str, str, int, str]] = []
+    branch_has_non_cny_signal = has_excluded_expenses
 
     for entry in raw_adjustments:
         if not isinstance(entry, dict):
@@ -127,41 +149,106 @@ def _summarize_adjustments(
             or not _is_non_empty_str(expense_id, max_len=256)
         ):
             raise ValueError("invalid_adjustment_entry")
+        if "currency" in entry and entry["currency"] != "CNY":
+            branch_has_non_cny_signal = True
+        validated.append((entry, kind, status, amount, expense_id))
+
+    refunded_cents = 0
+    reimbursed_cents = 0
+    pending_refund_cents = 0
+    pending_reimbursement_cents = 0
+    recovered: dict[str, int] = {}
+    excluded_adjustments: list[dict[str, Any]] = []
+
+    for entry, kind, status, amount, expense_id in validated:
+        raw_id = entry.get("id")
+        adj_id = raw_id if isinstance(raw_id, str) and raw_id else None
+
+        exclude_reason: str | None = None
+        exclude_currency: str | None = None
+
+        if "currency" in entry:
+            raw_cur = entry["currency"]
+            if raw_cur == "CNY":
+                if expense_id in excluded_expense_currency_by_id:
+                    parent_cur = excluded_expense_currency_by_id[expense_id]
+                    if (
+                        isinstance(parent_cur, str)
+                        and parent_cur.strip()
+                        and parent_cur.strip().lower() != "unknown"
+                    ):
+                        exclude_reason = "currency_mismatch"
+                        exclude_currency = parent_cur
+                    else:
+                        exclude_reason = "unknown_currency"
+                        exclude_currency = None
+            elif (
+                isinstance(raw_cur, str)
+                and raw_cur.strip()
+                and raw_cur.strip().lower() != "unknown"
+            ):
+                exclude_reason = "unsupported_currency"
+                exclude_currency = raw_cur
+            else:
+                exclude_reason = "unknown_currency"
+                exclude_currency = raw_cur if isinstance(raw_cur, str) else None
+        elif expense_id in included_amounts_by_id:
+            pass  # Parent is a verified CNY expense.
+        elif expense_id in excluded_expense_currency_by_id:
+            parent_cur = excluded_expense_currency_by_id[expense_id]
+            if (
+                isinstance(parent_cur, str)
+                and parent_cur.strip()
+                and parent_cur.strip().lower() != "unknown"
+            ):
+                exclude_reason = "unsupported_currency"
+                exclude_currency = parent_cur
+            else:
+                exclude_reason = "unknown_currency"
+                exclude_currency = None
+        elif branch_has_non_cny_signal:
+            exclude_reason = "unknown_currency"
+            exclude_currency = None
+
+        if exclude_reason is not None:
+            excluded_adjustments.append(
+                {
+                    "id": adj_id,
+                    "expense_id": expense_id,
+                    "kind": kind,
+                    "status": status,
+                    "reason": exclude_reason,
+                    "currency": exclude_currency,
+                }
+            )
+            continue
+
         if status == "received":
             if kind == "refund":
-                refunded_cents += amount
+                refunded_cents = _check_safe_int(refunded_cents + amount)
             else:
-                reimbursed_cents += amount
-            recovered[expense_id] = recovered.get(expense_id, 0) + amount
-            if (
-                refunded_cents > MAX_SAFE_INTEGER
-                or reimbursed_cents > MAX_SAFE_INTEGER
-                or recovered[expense_id] > MAX_SAFE_INTEGER
-            ):
-                raise ValueError("integer_overflow")
+                reimbursed_cents = _check_safe_int(reimbursed_cents + amount)
+            recovered[expense_id] = _check_safe_int(recovered.get(expense_id, 0) + amount)
         elif kind == "refund":
-            pending_refund_cents += amount
-            if pending_refund_cents > MAX_SAFE_INTEGER:
-                raise ValueError("integer_overflow")
+            pending_refund_cents = _check_safe_int(pending_refund_cents + amount)
         else:
-            pending_reimbursement_cents += amount
-            if pending_reimbursement_cents > MAX_SAFE_INTEGER:
-                raise ValueError("integer_overflow")
+            pending_reimbursement_cents = _check_safe_int(pending_reimbursement_cents + amount)
 
     over_recovered_cents = 0
     for eid, paid in included_amounts_by_id.items():
         over = max(0, recovered.get(eid, 0) - paid)
-        over_recovered_cents += over
-        if over_recovered_cents > MAX_SAFE_INTEGER:
-            raise ValueError("integer_overflow")
+        over_recovered_cents = _check_safe_int(over_recovered_cents + over)
 
-    return {
-        "refunded_cents": refunded_cents,
-        "reimbursed_cents": reimbursed_cents,
-        "pending_refund_cents": pending_refund_cents,
-        "pending_reimbursement_cents": pending_reimbursement_cents,
-        "over_recovered_cents": over_recovered_cents,
-    }
+    return (
+        {
+            "refunded_cents": refunded_cents,
+            "reimbursed_cents": reimbursed_cents,
+            "pending_refund_cents": pending_refund_cents,
+            "pending_reimbursement_cents": pending_reimbursement_cents,
+            "over_recovered_cents": over_recovered_cents,
+        },
+        excluded_adjustments,
+    )
 
 
 def _project_expenses_and_coverage(
@@ -195,6 +282,7 @@ def _project_expenses_and_coverage(
 
     included: list[dict[str, Any]] = []
     included_amounts_by_id: dict[str, int] = {}
+    excluded_expense_currency_by_id: dict[str, str | None] = {}
     excluded: list[dict[str, Any]] = []
     omitted_fields_all: set[str] = set()
     seen_ids: set[str] = set()
@@ -214,17 +302,21 @@ def _project_expenses_and_coverage(
                     "reason": "invalid_expense_record",
                 }
             )
+            if isinstance(eid, str) and eid:
+                excluded_expense_currency_by_id[eid] = None
             continue
         seen_ids.add(eid)
 
         # Desktop Expense omits currency (implicitly CNY); explicit non-CNY is out of v1 scope.
         raw_currency = entry.get("currency", "CNY")
         if not isinstance(raw_currency, str) or raw_currency != "CNY":
+            cur_val = raw_currency if isinstance(raw_currency, str) else None
+            excluded_expense_currency_by_id[eid] = cur_val
             excluded.append(
                 {
                     "id": eid,
                     "reason": "unsupported_currency",
-                    "currency": raw_currency if isinstance(raw_currency, str) else None,
+                    "currency": cur_val,
                 }
             )
             continue
@@ -250,12 +342,12 @@ def _project_expenses_and_coverage(
             or (created_at is not None and not _is_non_empty_str(created_at, max_len=64))
             or (updated_at is not None and not _is_non_empty_str(updated_at, max_len=64))
         ):
+            excluded_expense_currency_by_id[eid] = None
             excluded.append({"id": eid, "reason": "invalid_expense_record"})
             continue
 
-        included_cny_paid_cents += amount_cents
-        if included_cny_paid_cents > MAX_SAFE_INTEGER:
-            raise ValueError("integer_overflow")
+        _check_safe_int(amount_cents)
+        included_cny_paid_cents = _check_safe_int(included_cny_paid_cents + amount_cents)
         included_amounts_by_id[eid] = amount_cents
 
         item_unsupported = sorted(
@@ -307,46 +399,77 @@ def _project_expenses_and_coverage(
             }
         )
 
-    adj_summary = _summarize_adjustments(raw_adjustments, included_amounts_by_id)
+    adj_summary, excluded_adjustments = _summarize_adjustments(
+        raw_adjustments,
+        included_amounts_by_id=included_amounts_by_id,
+        excluded_expense_currency_by_id=excluded_expense_currency_by_id,
+        has_excluded_expenses=len(excluded) > 0,
+    )
     has_adjustments = len(raw_adjustments) > 0
     is_complete_expense_set = len(excluded) == 0
+    is_complete_adjustment_set = len(excluded_adjustments) == 0
     is_complete_trip_ledger = is_complete_expense_set and not has_adjustments
-    is_complete_trip_total = is_complete_expense_set
+    is_complete_trip_total = is_complete_expense_set and is_complete_adjustment_set
 
-    if is_complete_expense_set:
-        net_exp = included_cny_paid_cents - adj_summary["refunded_cents"]
-        paid_cents: int | None = included_cny_paid_cents
-        net_expense_cents: int | None = net_exp
-        net_outlay_cents: int | None = net_exp - adj_summary["reimbursed_cents"]
-        over_recovered_cents: int | None = adj_summary["over_recovered_cents"]
+    paid_cents: int | None = (
+        _check_safe_int(included_cny_paid_cents) if is_complete_expense_set else None
+    )
+    if is_complete_adjustment_set:
+        refunded_cents: int | None = _check_safe_int(adj_summary["refunded_cents"])
+        reimbursed_cents: int | None = _check_safe_int(adj_summary["reimbursed_cents"])
+        pending_refund_cents: int | None = _check_safe_int(adj_summary["pending_refund_cents"])
+        pending_reimbursement_cents: int | None = _check_safe_int(
+            adj_summary["pending_reimbursement_cents"]
+        )
     else:
-        # Never expose partial CNY totals as complete trip totals when expenses were excluded.
-        paid_cents = None
+        # Never present partial CNY adjustment totals when foreign/unknown adjustments exist.
+        refunded_cents = None
+        reimbursed_cents = None
+        pending_refund_cents = None
+        pending_reimbursement_cents = None
+
+    if is_complete_trip_total:
+        net_exp = _check_safe_int(included_cny_paid_cents - adj_summary["refunded_cents"])
+        net_out = _check_safe_int(net_exp - adj_summary["reimbursed_cents"])
+        net_expense_cents: int | None = net_exp
+        net_outlay_cents: int | None = net_out
+        over_recovered_cents: int | None = _check_safe_int(adj_summary["over_recovered_cents"])
+    else:
         net_expense_cents = None
         net_outlay_cents = None
         over_recovered_cents = None
 
     ledger_summary: dict[str, Any] = {
         "currency": "CNY",
-        "total_expense_count": len(included) + len(excluded),
-        "included_expense_count": len(included),
-        "excluded_expense_count": len(excluded),
-        "included_cny_paid_cents": included_cny_paid_cents,
+        "total_expense_count": _check_safe_int(len(included) + len(excluded)),
+        "included_expense_count": _check_safe_int(len(included)),
+        "excluded_expense_count": _check_safe_int(len(excluded)),
+        "excluded_adjustment_count": _check_safe_int(len(excluded_adjustments)),
+        "included_cny_paid_cents": _check_safe_int(included_cny_paid_cents),
         "paid_cents": paid_cents,
-        "refunded_cents": adj_summary["refunded_cents"],
-        "reimbursed_cents": adj_summary["reimbursed_cents"],
-        "pending_refund_cents": adj_summary["pending_refund_cents"],
-        "pending_reimbursement_cents": adj_summary["pending_reimbursement_cents"],
+        "refunded_cents": refunded_cents,
+        "reimbursed_cents": reimbursed_cents,
+        "pending_refund_cents": pending_refund_cents,
+        "pending_reimbursement_cents": pending_reimbursement_cents,
         "net_expense_cents": net_expense_cents,
         "net_outlay_cents": net_outlay_cents,
         "over_recovered_cents": over_recovered_cents,
         "is_complete_trip_total": is_complete_trip_total,
     }
 
+    # Final defensive sweep over every emitted integer field against JS safe-integer bounds.
+    for key, val in ledger_summary.items():
+        if key not in ("currency", "is_complete_trip_total") and val is not None:
+            _check_safe_int(val)
+    for item in included:
+        _check_safe_int(item["amount_cents"])
+
     omitted_sorted = sorted(omitted_fields_all)
     warnings: list[str] = []
     if excluded:
         warnings.append("excluded_expenses_present")
+    if excluded_adjustments:
+        warnings.append("excluded_adjustments_present")
     if has_adjustments:
         warnings.append("adjustments_not_included")
     for field_name in omitted_sorted:
@@ -364,12 +487,14 @@ def _project_expenses_and_coverage(
     coverage: dict[str, Any] = {
         "status": cov_status,
         "is_complete_expense_set": is_complete_expense_set,
+        "is_complete_adjustment_set": is_complete_adjustment_set,
         "is_complete_trip_ledger": is_complete_trip_ledger,
         "supported_display_fields": list(SUPPORTED_DISPLAY_FIELDS),
         "omitted_expense_fields": omitted_sorted,
         "excluded_expenses": excluded,
+        "excluded_adjustments": excluded_adjustments,
         "has_adjustments": has_adjustments,
-        "adjustment_count": len(raw_adjustments),
+        "adjustment_count": _check_safe_int(len(raw_adjustments)),
         "adjustments_included": False,
         "warnings": warnings,
     }
@@ -430,7 +555,10 @@ async def read_authorized_expense_snapshot(
             if head_row is None:
                 return {"ok": False, "error": "invalid_target_state"}
             revision_id = str(head_row["id"])
-            revision_seq = int(head_row["seq"])
+            try:
+                revision_seq = _check_safe_int(int(head_row["seq"]))
+            except ValueError:
+                return {"ok": False, "error": "invalid_target_state"}
 
             if on_after_head_read is not None:
                 hook_res = on_after_head_read(revision_id)

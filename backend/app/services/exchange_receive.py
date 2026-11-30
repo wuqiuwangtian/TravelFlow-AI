@@ -88,6 +88,7 @@ class ExchangeReceiveScope:
     authorized_targets: frozenset[tuple[str, str]]
     can_write: bool = True
     can_lookup_receipt: bool = True
+    can_read_expense_snapshot: bool = False
 
 
 class _TokenReader:

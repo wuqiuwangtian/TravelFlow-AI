@@ -45,15 +45,20 @@ from app.services.exchange_receive import (  # noqa: E402
     receive_expense_create,
 )
 from app.services.exchange_snapshot import (  # noqa: E402
+    MAX_SAFE_INTEGER,
+    MIN_SAFE_INTEGER,
     read_authorized_expense_snapshot,
 )
 from app.storage.database import create_connection  # noqa: E402
 from app.storage.session_store import SessionStore  # noqa: E402
 
 
-def _init_handoff_trip(work_dir: Path) -> dict:
+def _init_handoff_trip(work_dir: Path, *, allow_expense_snapshot: bool = False) -> dict:
+    cmd = [sys.executable, str(HANDOFF_CLI), "init-trip", "--work-dir", str(work_dir)]
+    if allow_expense_snapshot:
+        cmd.append("--allow-expense-snapshot")
     proc = subprocess.run(
-        [sys.executable, str(HANDOFF_CLI), "init-trip", "--work-dir", str(work_dir)],
+        cmd,
         cwd=REPO_ROOT,
         capture_output=True,
         timeout=30,
@@ -234,14 +239,316 @@ async def test_contract_normative_vectors_and_canonical_digests(tmp_path: Path):
                 requesting_source_device_id=inp["requesting_source_device_id"],
             )
             assert actual == sc["expected"]["response"], f"Mismatch on scenario {sc['id']}"
-            assert actual["access_mode"] == "read_only"
-            for exp in actual["snapshot"]["expenses"]:
-                assert exp["mobile_editable"] is False
-            digest_key = f"snap-{sc['id'].lower()}"
-            if digest_key in digest_by_id:
-                assert actual["snapshot"]["snapshot_sha256"] == digest_by_id[digest_key]
+            if actual["ok"] is True:
+                assert actual["access_mode"] == "read_only"
+                for exp in actual["snapshot"]["expenses"]:
+                    assert exp["mobile_editable"] is False
+                    assert MIN_SAFE_INTEGER <= exp["amount_cents"] <= MAX_SAFE_INTEGER
+                for k, v in actual["snapshot"]["ledger_summary"].items():
+                    if k not in ("currency", "is_complete_trip_total") and v is not None:
+                        assert MIN_SAFE_INTEGER <= v <= MAX_SAFE_INTEGER
+                digest_key = f"snap-{sc['id'].lower()}"
+                if digest_key in digest_by_id:
+                    assert actual["snapshot"]["snapshot_sha256"] == digest_by_id[digest_key]
+            else:
+                assert "snapshot" not in actual
         finally:
             await conn.close()
+
+
+async def _run_single_version_snapshot(
+    tmp_path: Path,
+    name: str,
+    itinerary: dict,
+    *,
+    seq: int = 1,
+) -> dict:
+    db_path = tmp_path / f"{name}.sqlite"
+    conn = await create_connection(db_path)
+    try:
+        await conn.execute(
+            "INSERT INTO sessions(id, title, created_at, updated_at, archived) "
+            "VALUES ('t1', '测试旅行', '2026-11-21T14:00:00', '2026-11-21T14:12:00', 0)"
+        )
+        await conn.execute(
+            "INSERT INTO branches(id, session_id, title, parent_branch_id, fork_version_id, "
+            "is_primary, created_at) VALUES ('b1', 't1', '主方案', NULL, NULL, 1, "
+            "'2026-11-21T14:00:00')"
+        )
+        await conn.execute(
+            "INSERT INTO versions(id, branch_id, seq, summary, detail_level, trigger, "
+            "checkpoint_id, created_at) VALUES ('v1', 'b1', ?, 'fixture', 'L2_standard', "
+            "'itinerary_edit', NULL, '2026-11-21T14:12:00')",
+            (seq,),
+        )
+        await conn.execute(
+            "INSERT INTO plans(version_id, markdown, citations, todos, searched_at, "
+            "itinerary, requirements) VALUES ('v1', '# f', '[]', '[]', NULL, ?, '{}')",
+            (json.dumps(itinerary, ensure_ascii=False),),
+        )
+        await conn.commit()
+        return await read_authorized_expense_snapshot(
+            SessionStore(conn),
+            dataset_id="ds-test",
+            travel_id="t1",
+            branch_id="b1",
+            requesting_source_device_id="dev-a",
+        )
+    finally:
+        await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_mixed_currency_and_unknown_adjustments_never_counted_as_cny(tmp_path: Path):
+    """Foreign or unknown-currency adjustments must never be aggregated into CNY totals."""
+    cny_exp = {
+        "id": "e-cny",
+        "title": "地铁",
+        "amount_cents": 10000,
+        "currency": "CNY",
+        "category": "transport",
+        "notes": "",
+        "created_at": "2026-11-21T10:00:00",
+        "updated_at": "2026-11-21T10:00:00",
+    }
+    usd_exp = {
+        "id": "e-usd",
+        "title": "Taxi",
+        "amount_cents": 2500,
+        "currency": "USD",
+        "category": "transport",
+        "notes": "",
+        "created_at": "2026-11-21T10:00:00",
+        "updated_at": "2026-11-21T10:00:00",
+    }
+    invalid_exp = {
+        "id": "e-bad",
+        "title": "   ",
+        "amount_cents": 500,
+        "currency": "CNY",
+        "category": "other",
+    }
+
+    # 1. Explicit currency: null / "" / USD, currency_mismatch (CNY on USD exp), invalid parent.
+    res = await _run_single_version_snapshot(
+        tmp_path,
+        "mixed-all-edge",
+        {
+            "expenses": [cny_exp, usd_exp, invalid_exp],
+            "adjustments": [
+                {
+                    "id": "a-null",
+                    "expense_id": "e-cny",
+                    "kind": "refund",
+                    "amount_cents": 100,
+                    "status": "received",
+                    "currency": None,
+                },
+                {
+                    "id": "a-empty",
+                    "expense_id": "e-cny",
+                    "kind": "reimbursement",
+                    "amount_cents": 200,
+                    "status": "pending",
+                    "currency": "",
+                },
+                {
+                    "id": "a-mismatch",
+                    "expense_id": "e-usd",
+                    "kind": "refund",
+                    "amount_cents": 300,
+                    "status": "received",
+                    "currency": "CNY",
+                },
+                {
+                    "id": "a-bad-parent",
+                    "expense_id": "e-bad",
+                    "kind": "refund",
+                    "amount_cents": 400,
+                    "status": "pending",
+                },
+            ],
+        },
+    )
+    assert res["ok"] is True
+    ls = res["snapshot"]["ledger_summary"]
+    cov = res["snapshot"]["coverage"]
+    assert ls["included_cny_paid_cents"] == 10000
+    assert ls["excluded_adjustment_count"] == 4
+    assert ls["is_complete_trip_total"] is False
+    for field in (
+        "paid_cents",
+        "refunded_cents",
+        "reimbursed_cents",
+        "pending_refund_cents",
+        "pending_reimbursement_cents",
+        "net_expense_cents",
+        "net_outlay_cents",
+        "over_recovered_cents",
+    ):
+        assert ls[field] is None, field
+    assert cov["is_complete_adjustment_set"] is False
+    assert "excluded_adjustments_present" in cov["warnings"]
+    assert [(a["id"], a["reason"]) for a in cov["excluded_adjustments"]] == [
+        ("a-null", "unknown_currency"),
+        ("a-empty", "unknown_currency"),
+        ("a-mismatch", "currency_mismatch"),
+        ("a-bad-parent", "unknown_currency"),
+    ]
+
+    # 2. Pure-CNY legacy branch with unmatched adjustment (no currency field) matches ledger-v1.
+    res_legacy = await _run_single_version_snapshot(
+        tmp_path,
+        "pure-cny-legacy-orphan",
+        {
+            "expenses": [],
+            "adjustments": [
+                {
+                    "id": "a-legacy",
+                    "expense_id": "missing",
+                    "kind": "refund",
+                    "amount_cents": 200,
+                    "status": "received",
+                }
+            ],
+        },
+    )
+    assert res_legacy["ok"] is True
+    ls_leg = res_legacy["snapshot"]["ledger_summary"]
+    assert ls_leg["refunded_cents"] == 200
+    assert ls_leg["net_expense_cents"] == -200
+    assert ls_leg["net_outlay_cents"] == -200
+    assert ls_leg["is_complete_trip_total"] is True
+
+
+@pytest.mark.asyncio
+async def test_js_safe_integer_bounds_for_all_amounts_and_final_nets(tmp_path: Path):
+    """Every emitted integer, including negative net_expense/net_outlay, must stay JS-safe."""
+    base_exp = {
+        "id": "e1",
+        "title": "大额样本",
+        "amount_cents": 1,
+        "currency": "CNY",
+        "category": "other",
+        "notes": "",
+        "created_at": "2026-11-21T10:00:00",
+        "updated_at": "2026-11-21T10:00:00",
+    }
+
+    # 1. Exact MIN_SAFE_INTEGER on net_expense_cents (-9007199254740991) succeeds.
+    res_net_exp_ok = await _run_single_version_snapshot(
+        tmp_path,
+        "safe-net-exp-ok",
+        {
+            "expenses": [],
+            "adjustments": [
+                {
+                    "id": "r1",
+                    "expense_id": "legacy-1",
+                    "kind": "refund",
+                    "amount_cents": MAX_SAFE_INTEGER,
+                    "status": "received",
+                    "currency": "CNY",
+                }
+            ],
+        },
+    )
+    assert res_net_exp_ok["ok"] is True
+    assert res_net_exp_ok["snapshot"]["ledger_summary"]["net_expense_cents"] == MIN_SAFE_INTEGER
+    assert res_net_exp_ok["snapshot"]["ledger_summary"]["net_outlay_cents"] == MIN_SAFE_INTEGER
+
+    # 2. net_outlay_cents underflow (-9007199254740992) fails closed even when every sum is safe.
+    res_net_out_bad = await _run_single_version_snapshot(
+        tmp_path,
+        "safe-net-out-bad",
+        {
+            "expenses": [],
+            "adjustments": [
+                {
+                    "id": "r1",
+                    "expense_id": "legacy-1",
+                    "kind": "refund",
+                    "amount_cents": MAX_SAFE_INTEGER,
+                    "status": "received",
+                    "currency": "CNY",
+                },
+                {
+                    "id": "b1",
+                    "expense_id": "legacy-2",
+                    "kind": "reimbursement",
+                    "amount_cents": 1,
+                    "status": "received",
+                    "currency": "CNY",
+                },
+            ],
+        },
+    )
+    assert res_net_out_bad == {"ok": False, "error": "invalid_target_state"}
+
+    # 3. refunded_cents sum overflow (> MAX_SAFE_INTEGER) fails closed.
+    res_ref_over = await _run_single_version_snapshot(
+        tmp_path,
+        "safe-ref-over",
+        {
+            "expenses": [base_exp],
+            "adjustments": [
+                {
+                    "id": "r1",
+                    "expense_id": "e1",
+                    "kind": "refund",
+                    "amount_cents": MAX_SAFE_INTEGER,
+                    "status": "received",
+                    "currency": "CNY",
+                },
+                {
+                    "id": "r2",
+                    "expense_id": "legacy-2",
+                    "kind": "refund",
+                    "amount_cents": 1,
+                    "status": "received",
+                    "currency": "CNY",
+                },
+            ],
+        },
+    )
+    assert res_ref_over == {"ok": False, "error": "invalid_target_state"}
+
+    # 4. pending_refund_cents overflow (> MAX_SAFE_INTEGER) fails closed.
+    res_pend_over = await _run_single_version_snapshot(
+        tmp_path,
+        "safe-pend-over",
+        {
+            "expenses": [base_exp],
+            "adjustments": [
+                {
+                    "id": "p1",
+                    "expense_id": "e1",
+                    "kind": "refund",
+                    "amount_cents": MAX_SAFE_INTEGER,
+                    "status": "pending",
+                    "currency": "CNY",
+                },
+                {
+                    "id": "p2",
+                    "expense_id": "e1",
+                    "kind": "refund",
+                    "amount_cents": 1,
+                    "status": "pending",
+                    "currency": "CNY",
+                },
+            ],
+        },
+    )
+    assert res_pend_over == {"ok": False, "error": "invalid_target_state"}
+
+    # 5. revision_seq > MAX_SAFE_INTEGER fails closed.
+    res_seq_over = await _run_single_version_snapshot(
+        tmp_path,
+        "safe-seq-over",
+        {"expenses": [], "adjustments": []},
+        seq=MAX_SAFE_INTEGER + 1,
+    )
+    assert res_seq_over == {"ok": False, "error": "invalid_target_state"}
 
 
 @pytest.mark.asyncio
@@ -381,12 +688,47 @@ def test_paired_https_expense_snapshot_auth_branch_isolation_multi_origin_and_re
         )
         assert st_unb == 403 and res_unb == {"ok": False, "error": "exchange_not_authorized"}
 
-        # Bind A & B to primary, Fork to fork branch, and NoRead without lookup permission.
-        for dev_id, src_id, branch_id, can_write, can_lookup in (
-            ("paired-snap-A", "biz-snap-A", ctx["branch_id"], True, True),
-            ("paired-snap-B", "biz-snap-B", ctx["branch_id"], True, True),
-            ("paired-snap-fork", "biz-snap-fork", ctx["fork_branch_id"], True, True),
-            ("paired-snap-noread", "biz-snap-noread", ctx["branch_id"], False, False),
+        # Bind A & B to primary, Fork to fork branch, NoSnap with legacy default (off),
+        # and SnapOnly with ONLY snapshot read (no write/lookup).
+        # First bind Device A WITHOUT can_read_expense_snapshot to confirm default is OFF.
+        st_def, res_def = _control_call(
+            state_dir,
+            "POST",
+            "/control/devices/bind-exchange",
+            {
+                "device_id": "paired-snap-A",
+                "dataset_id": ctx["dataset_id"],
+                "source_device_id": "biz-snap-A",
+                "travel_id": ctx["travel_id"],
+                "branch_id": ctx["branch_id"],
+                "can_write": True,
+                "can_lookup_receipt": True,
+            },
+        )
+        assert st_def == 200 and res_def["grant"]["can_read_expense_snapshot"] == 0
+        st_def_read, res_def_read = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/expense-snapshot",
+            expected_cert_sha256=pin,
+            headers=hdr_a,
+        )
+        assert st_def_read == 403 and res_def_read == {"ok": False, "error": "unauthorized"}
+
+        # Explicitly grant snapshot read via dedicated /control/devices/snapshot-permission.
+        st_sp_on, res_sp_on = _control_call(
+            state_dir,
+            "POST",
+            "/control/devices/snapshot-permission",
+            {"device_id": "paired-snap-A", "can_read_expense_snapshot": True},
+        )
+        assert st_sp_on == 200 and res_sp_on["grant"]["can_read_expense_snapshot"] == 1
+
+        for dev_id, src_id, branch_id, can_write, can_lookup, can_snap in (
+            ("paired-snap-B", "biz-snap-B", ctx["branch_id"], True, True, True),
+            ("paired-snap-fork", "biz-snap-fork", ctx["fork_branch_id"], True, True, True),
+            ("paired-snap-noread", "biz-snap-noread", ctx["branch_id"], True, True, False),
         ):
             st_b, _ = _control_call(
                 state_dir,
@@ -400,11 +742,13 @@ def test_paired_https_expense_snapshot_auth_branch_isolation_multi_origin_and_re
                     "branch_id": branch_id,
                     "can_write": can_write,
                     "can_lookup_receipt": can_lookup,
+                    "can_read_expense_snapshot": can_snap,
                 },
             )
             assert st_b == 200
 
-        # Zero-read permission grant -> 403 unauthorized.
+        # Active trip grant WITH can_write=True & can_lookup_receipt=True but
+        # can_read_expense_snapshot=False MUST still be rejected with 403 unauthorized.
         st_nr, res_nr = pinned_https_request(
             host,
             port,
@@ -578,7 +922,50 @@ def test_paired_https_expense_snapshot_auth_branch_isolation_multi_origin_and_re
             ("fork-only-dinner", 5555)
         ]
 
-        # 6. Revoke Device A -> immediate 403 device_revoked with zero snapshot data.
+        # 6. Independently revoke snapshot read for Device A -> snapshot 403 unauthorized while
+        #    receipt.lookup still succeeds (200 OK).
+        st_sp_off, res_sp_off = _control_call(
+            state_dir,
+            "POST",
+            "/control/devices/snapshot-permission",
+            {"device_id": "paired-snap-A", "can_read_expense_snapshot": False},
+        )
+        assert st_sp_off == 200 and res_sp_off["grant"]["can_read_expense_snapshot"] == 0
+        st_after_sp_off, res_after_sp_off = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/expense-snapshot",
+            expected_cert_sha256=pin,
+            headers=hdr_a,
+        )
+        assert st_after_sp_off == 403 and res_after_sp_off == {
+            "ok": False,
+            "error": "unauthorized",
+        }
+        assert "snapshot" not in res_after_sp_off
+        st_lk_still, res_lk_still = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/receipt-lookup",
+            expected_cert_sha256=pin,
+            raw_body=json.dumps(
+                {
+                    "profile": "p1-host-query-1",
+                    "kind": "receipt.lookup",
+                    "operation": {
+                        "dataset_id": ctx["dataset_id"],
+                        "source_device_id": "biz-snap-A",
+                        "operation_id": "op-primary-A-1",
+                    },
+                }
+            ).encode("utf-8"),
+            headers=hdr_a,
+        )
+        assert st_lk_still == 200 and res_lk_still["state"] == "committed"
+
+        # 7. Revoke Device A -> immediate 403 device_revoked with zero snapshot data.
         st_rev, _ = _control_call(
             state_dir, "POST", "/control/devices/revoke", {"device_id": "paired-snap-A"}
         )
@@ -597,9 +984,263 @@ def test_paired_https_expense_snapshot_auth_branch_isolation_multi_origin_and_re
         srv.stop()
 
 
+def test_legacy_pairing_db_migration_defaults_snapshot_off_and_supports_snapshot_only_grant(
+    tmp_path: Path,
+):
+    """Pre-upgrade pairing.sqlite grants default snapshot read OFF; snapshot-only grant works."""
+    ctx = _init_handoff_trip(tmp_path / "trip-legacy-mig")
+    trip_db = Path(ctx["database"])
+    state_dir = tmp_path / "pairing-legacy"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    pairing_db = state_dir / "pairing.sqlite"
+
+    raw_token = "legacy-device-token-secret-123456"
+    token_sha = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    # Create an OLD schema pairing.sqlite WITHOUT can_read_expense_snapshot!
+    with closing(sqlite3.connect(pairing_db)) as db:
+        db.executescript(
+            """
+            CREATE TABLE paired_devices (
+                device_id TEXT PRIMARY KEY,
+                device_name TEXT NOT NULL,
+                token_sha256 TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('active', 'revoked')),
+                paired_at TEXT NOT NULL,
+                revoked_at TEXT
+            );
+            CREATE TABLE device_exchange_grants (
+                paired_device_id TEXT PRIMARY KEY REFERENCES paired_devices(device_id)
+                    ON DELETE CASCADE,
+                dataset_id TEXT NOT NULL,
+                source_device_id TEXT NOT NULL,
+                travel_id TEXT NOT NULL,
+                branch_id TEXT NOT NULL,
+                can_write INTEGER NOT NULL DEFAULT 1,
+                can_lookup_receipt INTEGER NOT NULL DEFAULT 1,
+                granted_at TEXT NOT NULL
+            );
+            """
+        )
+        db.execute(
+            "INSERT INTO paired_devices VALUES ('legacy-dev-1', 'Legacy Phone', ?, 'active', "
+            "'2026-11-27T10:00:00+00:00', NULL)",
+            (token_sha,),
+        )
+        db.execute(
+            "INSERT INTO device_exchange_grants VALUES "
+            "('legacy-dev-1', ?, 'legacy-biz-1', ?, ?, 1, 1, '2026-11-27T10:01:00+00:00')",
+            (ctx["dataset_id"], ctx["travel_id"], ctx["branch_id"]),
+        )
+        db.commit()
+
+    # Console offline reader must read the UNMIGRATED legacy pairing.sqlite with snapshot OFF (0).
+    from desktop.lan_sync import _read_persisted_pairing_db
+
+    leg_devs, leg_grants = _read_persisted_pairing_db(pairing_db)
+    assert len(leg_devs) == 1 and len(leg_grants) == 1
+    assert leg_grants[0]["can_read_expense_snapshot"] == 0
+
+    srv = ForegroundPairingServer(state_dir, bind_host="127.0.0.1", port=0, trip_db=trip_db)
+    info = srv.start()
+    try:
+        host, port, pin = info["lan_host"], info["lan_port"], info["cert_sha256"]
+        hdr_legacy = {"Authorization": f"Bearer {raw_token}", "X-Device-Id": "legacy-dev-1"}
+
+        # 1. Migrated legacy grant MUST default can_read_expense_snapshot=0 -> 403 unauthorized.
+        st_snap0, res_snap0 = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/expense-snapshot",
+            expected_cert_sha256=pin,
+            headers=hdr_legacy,
+        )
+        assert st_snap0 == 403 and res_snap0 == {"ok": False, "error": "unauthorized"}
+
+        # Legacy receipt.lookup STILL works (200 OK, not_found).
+        st_lk0, res_lk0 = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/receipt-lookup",
+            expected_cert_sha256=pin,
+            raw_body=json.dumps(
+                {
+                    "profile": "p1-host-query-1",
+                    "kind": "receipt.lookup",
+                    "operation": {
+                        "dataset_id": ctx["dataset_id"],
+                        "source_device_id": "legacy-biz-1",
+                        "operation_id": "op-never-existed",
+                    },
+                }
+            ).encode("utf-8"),
+            headers=hdr_legacy,
+        )
+        assert st_lk0 == 200 and res_lk0["state"] == "not_found_at_settled_read"
+
+        # 2. Explicitly grant snapshot read -> 200 OK!
+        st_on, res_on = _control_call(
+            state_dir,
+            "POST",
+            "/control/devices/snapshot-permission",
+            {"device_id": "legacy-dev-1", "can_read_expense_snapshot": True},
+        )
+        assert st_on == 200 and res_on["grant"]["can_read_expense_snapshot"] == 1
+        st_snap1, res_snap1 = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/expense-snapshot",
+            expected_cert_sha256=pin,
+            headers=hdr_legacy,
+        )
+        assert st_snap1 == 200 and res_snap1["snapshot"]["ledger_summary"]["paid_cents"] == 8635
+
+        # 3. A snapshot-only grant (can_write=False, can_lookup_receipt=False,
+        #    can_read_expense_snapshot=True) can read snapshot but CANNOT write or lookup!
+        hdr_ro = _pair_device(state_dir, host, port, pin, paired_device_id="paired-snap-only")
+        st_b_ro, _ = _control_call(
+            state_dir,
+            "POST",
+            "/control/devices/bind-exchange",
+            {
+                "device_id": "paired-snap-only",
+                "dataset_id": ctx["dataset_id"],
+                "source_device_id": "biz-snap-only",
+                "travel_id": ctx["travel_id"],
+                "branch_id": ctx["branch_id"],
+                "can_write": False,
+                "can_lookup_receipt": False,
+                "can_read_expense_snapshot": True,
+            },
+        )
+        assert st_b_ro == 200
+        st_ro_snap, res_ro_snap = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/expense-snapshot",
+            expected_cert_sha256=pin,
+            headers=hdr_ro,
+        )
+        assert st_ro_snap == 200 and res_ro_snap["ok"] is True
+        st_ro_lk, res_ro_lk = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/receipt-lookup",
+            expected_cert_sha256=pin,
+            raw_body=json.dumps(
+                {
+                    "profile": "p1-host-query-1",
+                    "kind": "receipt.lookup",
+                    "operation": {
+                        "dataset_id": ctx["dataset_id"],
+                        "source_device_id": "biz-snap-only",
+                        "operation_id": "op-never-existed",
+                    },
+                }
+            ).encode("utf-8"),
+            headers=hdr_ro,
+        )
+        assert st_ro_lk == 403 and res_ro_lk == {"ok": False, "error": "unauthorized"}
+    finally:
+        srv.stop()
+
+
 def test_handoff_cli_expense_snapshot_authorized_unauthorized_and_unrelated_db(tmp_path: Path):
-    """CLI expense-snapshot accepts authorized isolated DB and rejects unauthorized/unrelated."""
-    ctx = _init_handoff_trip(tmp_path / "trip-cli-snap")
+    """CLI expense-snapshot requires explicit snapshot grant; legacy/default scope stays OFF."""
+    # Default init-trip sets can_read_expense_snapshot=False -> rejected with unauthorized.
+    ctx_default = _init_handoff_trip(tmp_path / "trip-cli-default-off")
+    def_proc = subprocess.run(
+        [
+            sys.executable,
+            str(HANDOFF_CLI),
+            "expense-snapshot",
+            "--database",
+            ctx_default["database"],
+            "--scope",
+            ctx_default["scope_config"],
+            "--travel-id",
+            ctx_default["travel_id"],
+            "--branch-id",
+            ctx_default["branch_id"],
+            "--source-device-id",
+            ctx_default["authorized_devices"][0],
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert def_proc.returncode == 1
+    assert json.loads(def_proc.stdout.decode("utf-8")) == {"ok": False, "error": "unauthorized"}
+
+    # Legacy 5-key scope.json (without can_read_expense_snapshot) ALSO defaults OFF -> unauthorized.
+    legacy_scope_doc = json.loads(Path(ctx_default["scope_config"]).read_text(encoding="utf-8"))
+    legacy_scope_doc.pop("can_read_expense_snapshot", None)
+    legacy_scope = tmp_path / "legacy-5-key-scope.json"
+    legacy_scope.write_text(json.dumps(legacy_scope_doc), encoding="utf-8")
+    leg_proc = subprocess.run(
+        [
+            sys.executable,
+            str(HANDOFF_CLI),
+            "expense-snapshot",
+            "--database",
+            ctx_default["database"],
+            "--scope",
+            str(legacy_scope),
+            "--travel-id",
+            ctx_default["travel_id"],
+            "--branch-id",
+            ctx_default["branch_id"],
+            "--source-device-id",
+            ctx_default["authorized_devices"][0],
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert leg_proc.returncode == 1
+    assert json.loads(leg_proc.stdout.decode("utf-8")) == {"ok": False, "error": "unauthorized"}
+
+    # Non-boolean can_read_expense_snapshot ("true") must fail closed as invalid_scope_config.
+    bad_bool_scope = tmp_path / "bad-bool-scope.json"
+    bad_bool_scope.write_text(
+        json.dumps({**legacy_scope_doc, "can_read_expense_snapshot": "true"}),
+        encoding="utf-8",
+    )
+    bad_bool_proc = subprocess.run(
+        [
+            sys.executable,
+            str(HANDOFF_CLI),
+            "expense-snapshot",
+            "--database",
+            ctx_default["database"],
+            "--scope",
+            str(bad_bool_scope),
+            "--travel-id",
+            ctx_default["travel_id"],
+            "--branch-id",
+            ctx_default["branch_id"],
+            "--source-device-id",
+            ctx_default["authorized_devices"][0],
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert bad_bool_proc.returncode == 1
+    assert json.loads(bad_bool_proc.stdout.decode("utf-8")) == {
+        "ok": False,
+        "error": "invalid_scope_config",
+    }
+
+    # Explicit --allow-expense-snapshot enables reading authorized branch snapshot.
+    ctx = _init_handoff_trip(tmp_path / "trip-cli-snap", allow_expense_snapshot=True)
     ok_proc = subprocess.run(
         [
             sys.executable,

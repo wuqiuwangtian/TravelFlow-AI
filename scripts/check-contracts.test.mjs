@@ -223,3 +223,22 @@ test("corrupting expense-snapshot-candidate read-only invariant or digest is rej
     assert.match(result.stderr, /Expense must stay non-editable/);
   } finally { f.close(); }
 });
+
+test("corrupting expense-snapshot-candidate mixed-currency adjustment nulling is rejected even if manifest updated", () => {
+  const f = fixture();
+  try {
+    const normPath = path.join(f.folder, "contracts/expense-snapshot-candidate/normative-vectors.json");
+    const manifestPath = path.join(f.folder, "contracts/expense-snapshot-candidate/manifest.json");
+    const norm = JSON.parse(readFileSync(normPath, "utf8"));
+    const es06 = norm.scenarios.find((s) => s.id === "ES06");
+    assert(es06, "ES06 scenario missing");
+    es06.expected.response.snapshot.ledger_summary.refunded_cents = 1000;
+    writeFileSync(normPath, JSON.stringify(norm, null, 2) + "\n");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    manifest.files["normative-vectors.json"] = createHash("sha256").update(readFileSync(normPath)).digest("hex");
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    const result = spawnSync(process.execPath, ["scripts/check-contracts.mjs"], { cwd: f.folder, encoding: "utf8" });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Excluded adjustments must null refunded_cents/);
+  } finally { f.close(); }
+});

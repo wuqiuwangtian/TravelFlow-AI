@@ -172,3 +172,157 @@ test('sync controls display pairing info when connected and lock down on disconn
   assert.equal(ui.node('sync-open-pairing').disabled, true);
   assert.match(ui.node('sync-state').textContent, /未确认/);
 });
+
+test('management UI defaults snapshot read OFF and supports explicit grant and revoke', async () => {
+  const posts = [];
+  const makeEl = (tag) => {
+    const listeners = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      className: '',
+      _text: '',
+      get textContent() { return this._text; },
+      set textContent(v) { this._text = String(v); if (this._text === '') this.children = []; },
+      value: '',
+      checked: false,
+      disabled: false,
+      hidden: false,
+      type: '',
+      dataset: {},
+      children: [],
+      appendChild(child) { this.children.push(child); return child; },
+      addEventListener(name, cb) { listeners.set(name, cb); },
+      focus() {},
+      click() { listeners.get('click')?.(); },
+      trigger(name) { listeners.get(name)?.(); },
+    };
+  };
+  const nodes = new Map();
+  const node = (id) => {
+    if (!nodes.has(id)) nodes.set(id, makeEl('div'));
+    return nodes.get(id);
+  };
+  const findAll = (root, pred, acc = []) => {
+    if (pred(root)) acc.push(root);
+    for (const c of root.children || []) findAll(c, pred, acc);
+    return acc;
+  };
+  const fixture = {
+    mode: 'windows-native',
+    preferences: {},
+    runtime: null,
+    sync: {
+      running: true,
+      windows_native: true,
+      backend_python_ready: true,
+      bind_candidates: ['127.0.0.1'],
+      config: { bind_host: '127.0.0.1', port: 18443, san_ips: [] },
+      lan_host: '127.0.0.1',
+      lan_port: 18443,
+      cert_sha256: 'b'.repeat(64),
+      exchange_enabled: true,
+      pairing: null,
+      pairing_json: null,
+      pending_requests: [],
+      devices: [
+        { device_id: 'dev-paired-1', device_name: 'Test Phone', status: 'active', paired_at: '2026-11-29T00:00:00Z', revoked_at: null },
+      ],
+      exchange_grants: [
+        {
+          paired_device_id: 'dev-paired-1',
+          dataset_id: 'p3-d1-handoff-dataset',
+          source_device_id: 'biz-phone-1',
+          travel_id: '92ba6a148a17',
+          branch_id: 'f4f921d01f4e',
+          can_write: 1,
+          can_lookup_receipt: 1,
+          can_read_expense_snapshot: 0,
+          granted_at: '2026-11-29T00:01:00Z',
+        },
+      ],
+      observed_source_devices: {},
+      trip: {
+        title: '北京三日游',
+        dataset_id: 'p3-d1-handoff-dataset',
+        travel_id: '92ba6a148a17',
+        branch_id: 'f4f921d01f4e',
+        head_revision_id: '9639db1eb3b8',
+        expense_count: 1,
+        paid_cents: 8635,
+        pending_outbound_count: 0,
+        confirmed_outbound_count: 0,
+        default_source_devices: [],
+        receipt_source_devices: [],
+      },
+    },
+  };
+  const context = vm.createContext({
+    document: {
+      getElementById: node,
+      querySelectorAll: () => [],
+      createElement: makeEl,
+      createTextNode: (text) => ({ nodeType: 3, textContent: text, children: [] }),
+      documentElement: { dataset: {} },
+      visibilityState: 'visible',
+      addEventListener() {},
+    },
+    window: { confirm: () => true, addEventListener() {} },
+    location: { hash: '#fixture' },
+    history: { replaceState() {} },
+    sessionStorage: { setItem() {} },
+    fetch: (path, options) => Promise.resolve().then(() => {
+      if (options?.method === 'POST') {
+        const body = JSON.parse(options.body);
+        posts.push({ path, body });
+        if (path === '/api/sync-snapshot-permission') {
+          fixture.sync.exchange_grants[0].can_read_expense_snapshot = body.can_read_expense_snapshot ? 1 : 0;
+        }
+        return response({ accepted: true });
+      }
+      return response(fixture);
+    }),
+    AbortController,
+    setInterval() {},
+    setTimeout: () => Symbol(),
+    clearTimeout() {},
+  });
+  vm.runInContext(source, context);
+  await tick();
+  await vm.runInContext('refresh()', context);
+
+  // 1. Default legacy/existing grant renders snapshot checkbox UNCHECKED and "授予快照读取" button.
+  const list = node('sync-devices-list');
+  const chk1 = findAll(list, (n) => n.dataset?.snapshotCheckbox === 'dev-paired-1')[0];
+  assert.ok(chk1, 'snapshot checkbox must render');
+  assert.equal(chk1.checked, false);
+  const grantBtn = findAll(list, (n) => n.dataset?.action === 'sync-snapshot-grant')[0];
+  assert.ok(grantBtn, 'explicit snapshot grant button must render');
+  assert.equal(grantBtn.textContent, '授予快照读取');
+
+  // 2. Clicking "授予快照读取" posts can_read_expense_snapshot: true and updates button to revoke.
+  grantBtn.click();
+  await tick();
+  await tick();
+  await tick();
+  assert.deepEqual(posts[0], {
+    path: '/api/sync-snapshot-permission',
+    body: { device_id: 'dev-paired-1', can_read_expense_snapshot: true },
+  });
+  const chk2 = findAll(list, (n) => n.dataset?.snapshotCheckbox === 'dev-paired-1')[0];
+  assert.equal(chk2.checked, true);
+  const revokeSnapBtn = findAll(list, (n) => n.dataset?.action === 'sync-snapshot-revoke')[0];
+  assert.ok(revokeSnapBtn, 'explicit snapshot revoke button must render');
+  assert.equal(revokeSnapBtn.textContent, '撤销快照读取');
+
+  // 3. Clicking "撤销快照读取" posts can_read_expense_snapshot: false.
+  revokeSnapBtn.click();
+  await tick();
+  await tick();
+  await tick();
+  assert.deepEqual(posts[1], {
+    path: '/api/sync-snapshot-permission',
+    body: { device_id: 'dev-paired-1', can_read_expense_snapshot: false },
+  });
+  const chk3 = findAll(list, (n) => n.dataset?.snapshotCheckbox === 'dev-paired-1')[0];
+  assert.equal(chk3.checked, false);
+});

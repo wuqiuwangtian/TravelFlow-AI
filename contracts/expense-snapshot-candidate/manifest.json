@@ -3,21 +3,16 @@
   "contract_version": "0.1.0-candidate.1",
   "status": "candidate",
   "shared_contract_version": null,
-  "base_commit": "0054852",
-  "frozen_dependencies": [
-    {
-      "contract_id": "travelflow.ledger-projection",
-      "contract_version": "0.1.0"
-    },
-    {
-      "contract_id": "travelflow.expense-create",
-      "contract_version": "0.1.0"
-    }
-  ],
+  "authority_repo": "TravelFlow-AI",
+  "source_baseline_commit": "0054852",
+  "dependencies": {
+    "ledger_projection": "travelflow.ledger-projection@0.1.0",
+    "expense_create": "travelflow.expense-create@0.1.0"
+  },
   "files": {
-    "SPEC.md": "e7d82b24d9d6a69c365a7adebe1d2a8eede57008167747bbf6462cb746cc9f96",
-    "canonical-digests.json": "3cdda8dffbd10e206cf6f70141e1b7613a1b724165e3947e3a8066ec2f4874c0",
-    "normative-vectors.json": "5a0198e2817300345590c6f8c334a7e1d8c0bca68b02e29a3ace48410013b3f9",
-    "result-mapping.json": "2a16f1797b5dc918272cd56276eee593b7096c9d8494ce5cf55c9d69ef5984ba"
+    "SPEC.md": "321fd738c55a940047a411b9295d254ebc66ebebec8fb9df7adfb41dcbaf2642",
+    "canonical-digests.json": "5f983157ee72e00d7a2aa34e81a38d9649a5cd26ff51a5f10605771682818bf7",
+    "normative-vectors.json": "1d25a77d6978a648180b94ee9d91b2958d88d92aa8edbda6e5dd7b8fe16da74e",
+    "result-mapping.json": "97b1415d5afc51e2eff9d7484106de5aa6d5c3065be03c115fc8eb68be631d84"
   }
 }

@@ -39,7 +39,6 @@
         "ok": true,
         "access_mode": "read_only",
         "coverage_status": "partial_ledger",
-        "is_complete_trip_total": true,
         "is_complete_trip_ledger": false
       },
       "mobile_planned": {
@@ -84,6 +83,18 @@
       "mobile_planned": {
         "action": "await_desktop_trip_authorization",
         "preserve_local_ledger": true
+      }
+    },
+    "rejected_snapshot_unauthorized": {
+      "http_status": 403,
+      "desktop": {
+        "ok": false,
+        "error": "unauthorized"
+      },
+      "mobile_planned": {
+        "action": "await_desktop_snapshot_read_grant",
+        "preserve_local_ledger": true,
+        "keep_single_expense_sync_enabled": true
       }
     },
     "rejected_revoked": {

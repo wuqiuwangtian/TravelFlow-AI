@@ -290,12 +290,47 @@ for (const [folder, version] of [
     if (rel.relation === "same") assert.equal(unique.size, 1);
     else assert.equal(unique.size, rel.ids.length);
   }
-  assert(snapNormative.scenarios.length >= 5);
+  assert.equal(snapMapping.outcomes.rejected_snapshot_unauthorized.http_status, 403);
+  assert.equal(snapMapping.outcomes.rejected_snapshot_unauthorized.desktop.error, "unauthorized");
+  assert(snapNormative.scenarios.length >= 9);
   for (const sc of snapNormative.scenarios) {
     assert(sc.expected.business_outcome in snapMapping.outcomes, `Unmapped snapshot outcome: ${sc.id}`);
-    assert.equal(sc.expected.response.access_mode, "read_only", `Snapshot must stay read_only: ${sc.id}`);
-    for (const exp of sc.expected.response.snapshot.expenses) {
-      assert.equal(exp.mobile_editable, false, `Expense must stay non-editable: ${sc.id}/${exp.id}`);
+    const resp = sc.expected.response;
+    if (resp.ok === true) {
+      assert.equal(resp.access_mode, "read_only", `Snapshot must stay read_only: ${sc.id}`);
+      const snap = resp.snapshot;
+      assert(Number.isSafeInteger(snap.revision_seq), `Unsafe revision_seq in ${sc.id}`);
+      for (const [k, v] of Object.entries(snap.ledger_summary)) {
+        if (typeof v === "number") {
+          assert(Number.isSafeInteger(v), `Unsafe integer in ledger_summary.${k} for ${sc.id}`);
+        }
+      }
+      for (const exp of snap.expenses) {
+        assert.equal(exp.mobile_editable, false, `Expense must stay non-editable: ${sc.id}/${exp.id}`);
+        assert(Number.isSafeInteger(exp.amount_cents), `Unsafe amount_cents in ${sc.id}/${exp.id}`);
+      }
+      if (snap.coverage.excluded_adjustments.length > 0) {
+        assert.equal(snap.ledger_summary.is_complete_trip_total, false, `Excluded adjustments cannot claim complete total: ${sc.id}`);
+        for (const field of [
+          "refunded_cents",
+          "reimbursed_cents",
+          "pending_refund_cents",
+          "pending_reimbursement_cents",
+          "net_expense_cents",
+          "net_outlay_cents",
+          "over_recovered_cents",
+        ]) {
+          assert.equal(snap.ledger_summary[field], null, `Excluded adjustments must null ${field}: ${sc.id}`);
+        }
+      }
+    } else {
+      assert.equal(resp.ok, false, `Invalid ok value in ${sc.id}`);
+      assert(!("snapshot" in resp), `Rejected snapshot must not include snapshot payload: ${sc.id}`);
+      assert.equal(
+        resp.error,
+        snapMapping.outcomes[sc.expected.business_outcome].desktop.error,
+        `Rejected error code mismatch in ${sc.id}`,
+      );
     }
   }
   console.log("Expense-snapshot candidate 0.1.0-candidate.1 manifest, canonical digests, and bundle checks passed.");
