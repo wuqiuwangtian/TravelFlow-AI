@@ -1,10 +1,12 @@
 # TravelFlow AI 阶段现状
 
-整理日期：2026-11-30。本页描述当前代码能力与验收边界；使用方法见 [README](../../README.md)，后续顺序见 [产品路线](./PRODUCT_ROADMAP.md)，具体变更见 [更新日志](../../CHANGELOG.md)。
+整理日期：2026-12-02。本页描述当前代码能力与验收边界；使用方法见 [README](../../README.md)，后续顺序见 [产品路线](./PRODUCT_ROADMAP.md)，具体变更见 [更新日志](../../CHANGELOG.md)。
 
 项目入口与文档职责见 [开发维护文档](./MAINTAINING.md)。本页维护当前状态，不重复维护路线图的任务表。
 
 ## 当前接续状态
+
+- 已接受移动分支 [94cf069 离线账本消费快照](https://github.com/wuqiuwangtian/TravelFlow-Mobile/blob/94cf0693185241c62ecac5ef1f4e156b2fc65187/docs/internal/PROJECT_STATUS.md#独立授权的消费快照)。API 35 与 Windows 原生 bd3749e 联合记录覆盖首次读取、旧版 3948ac3 原地升级、丢回包与断网冷启动；两端各两笔 103.58 元。快照中出现待发消费时只合并展示，独立回执才确认入账。外币样例展示人民币小计及未知总额。桌面侧核对五份候选文件字节、实跑记录及 APK 签名和摘要（`de6b83ca3dd0d3cb3b328687cca60f20ea75dab0c88be49ed144579db6e9a39c`），复跑类型、契约、调度与金额展示。模拟器联跑由移动维护者执行；当前适用于隔离旅行，物理 Wi-Fi／热点仍待验。
 
 - 桌面首次消费快照已接受 a571db8，集成时另修正重复消费 ID 造成旧格式回款币种不明时的归类。整分支快照有独立的 `can_read_expense_snapshot` 授权；原配对库升级默认关闭，单独撤销快照权限保留其他业务授权。混合或无法归属的回款显式列入排除项，相应汇总返回 null；最终净额也受 JS 安全整数范围约束。独立复跑集成版快照与 HTTPS 13 项、契约与页面 20 项、Windows 原生控制台 7 项，分支 WSL 控制台与配对 10 项通过。[契约候选](../../contracts/expense-snapshot-candidate/SPEC.md) 供移动侧固定提交导入，移动已有试用版 3948ac3 尚未接入快照。
 
