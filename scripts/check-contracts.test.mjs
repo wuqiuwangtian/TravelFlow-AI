@@ -38,6 +38,11 @@ function fixture() {
     path.join(folder, "contracts/expense-snapshot-candidate"),
     { recursive: true },
   );
+  cpSync(
+    path.join(root, "contracts/itinerary-day-snapshot-candidate"),
+    path.join(folder, "contracts/itinerary-day-snapshot-candidate"),
+    { recursive: true },
+  );
   const git = (...args) => execFileSync("git", args, { cwd: folder, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   git("init", "-q");
   git("config", "user.name", "Contract test");
@@ -240,5 +245,24 @@ test("corrupting expense-snapshot-candidate mixed-currency adjustment nulling is
     const result = spawnSync(process.execPath, ["scripts/check-contracts.mjs"], { cwd: f.folder, encoding: "utf8" });
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /Excluded adjustments must null refunded_cents/);
+  } finally { f.close(); }
+});
+
+test("corrupting itinerary-day-snapshot-candidate read-only invariant or fabricated date is rejected even if manifest updated", () => {
+  const f = fixture();
+  try {
+    const normPath = path.join(f.folder, "contracts/itinerary-day-snapshot-candidate/normative-vectors.json");
+    const manifestPath = path.join(f.folder, "contracts/itinerary-day-snapshot-candidate/manifest.json");
+    const norm = JSON.parse(readFileSync(normPath, "utf8"));
+    const is04 = norm.scenarios.find((s) => s.id === "IS04");
+    assert(is04, "IS04 scenario missing");
+    is04.expected.response.snapshot.days[0].date = "2026-12-01";
+    writeFileSync(normPath, JSON.stringify(norm, null, 2) + "\n");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    manifest.files["normative-vectors.json"] = createHash("sha256").update(readFileSync(normPath)).digest("hex");
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    const result = spawnSync(process.execPath, ["scripts/check-contracts.mjs"], { cwd: f.folder, encoding: "utf8" });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Day date must stay null without departure_date/);
   } finally { f.close(); }
 });

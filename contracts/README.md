@@ -11,7 +11,8 @@
 | [expense-create-v0.1.0](expense-create-v0.1.0/SPEC.md) | `travelflow.expense-create` `0.1.0` | 已冻结（`shared_contract_version: 0.1.0`），单笔 CNY 新增与回执查询，来源 `94ec1fb` | 桌面 `d916697` 已验，移动 [250acac](https://github.com/wuqiuwangtian/TravelFlow-Mobile/commit/250acac3ff4cbe5ef1879ab2a6e096dd0279ff75) 已独立导入并校验正式包 |
 | [expense-patch-candidate](expense-patch-candidate/SPEC.md) | `travelflow.expense-patch-candidate` `0.1.0-candidate.1` | 反向更正评审候选（`shared_contract_version: null`），单笔 CNY 金额更正、版本映射与本地待发保护，来源 `fdefebe` | 桌面 ebf1c2f 与移动宿主 5f505ac 已评审，冲突诊断字段见第二候选 |
 | [expense-patch-candidate.2](expense-patch-candidate.2/SPEC.md) | `travelflow.expense-patch-candidate` `0.1.0-candidate.2` | 反向更正评审候选（`shared_contract_version: null`），单笔 CNY 金额更正、版本映射与本地待发保护，来源 `d24951e` | 桌面 cfc7a1c 与移动宿主 5d34b2d 已复核，Android 持久化待验 |
-| [expense-snapshot-candidate](expense-snapshot-candidate/SPEC.md) | `travelflow.expense-snapshot-candidate` `0.1.0-candidate.1` | 首次授权消费账本只读快照评审候选（`shared_contract_version: null`），单分支一致读、来源分类与覆盖边界，来源 `0054852` | 桌面候选待评审，评审后交移动侧接入 |
+| [expense-snapshot-candidate](expense-snapshot-candidate/SPEC.md) | `travelflow.expense-snapshot-candidate` `0.1.0-candidate.1` | 首次授权消费账本只读快照评审候选（`shared_contract_version: null`），单分支一致读、来源分类与覆盖边界，来源 `0054852` | 桌面 `bd3749e` 与移动 `94cf069` 已验收 |
+| [itinerary-day-snapshot-candidate](itinerary-day-snapshot-candidate/SPEC.md) | `travelflow.itinerary-day-snapshot-candidate` `0.1.0-candidate.1` | 按天读取行程只读快照评审候选（`shared_contract_version: null`），单分支一致读、天序/活动序、空天与缺失时间留空，来源 `29ef665` | 桌面候选待评审，评审后交移动侧接入 |
 
 已发布或已冻结目录不可原地修改；新规则建立新版本，桌面保留旧版本／检查方式，移动仓库通过固定 Git 提交显式导入并核对摘要。一方升级不等于另一方已兼容，联合验收通过后才能更新支持声明。Python 生成器当前核对 `ledger-v1`；新增消费 `0.1.0` 与候选包由 `desktop/expense_vectors.py` 与 `scripts/check-contracts.mjs` 核对。
 

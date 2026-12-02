@@ -40,7 +40,7 @@ from desktop.runtime import (
     recover as recover_runtime,
 )
 
-CONSOLE_VERSION = 9
+CONSOLE_VERSION = 10
 ASSETS = Path(__file__).with_name("ui")
 _LAUNCHED = []
 
@@ -387,6 +387,7 @@ class Console:
             "sync-reject",
             "sync-authorize",
             "sync-snapshot-permission",
+            "sync-itinerary-snapshot-permission",
             "sync-revoke",
         ):
             raise ValueError("未知操作。")
@@ -457,11 +458,19 @@ class Console:
                         device_id=payload.get("device_id"),
                         source_device_id=payload.get("source_device_id"),
                         can_read_expense_snapshot=payload.get("can_read_expense_snapshot", False),
+                        can_read_itinerary_snapshot=payload.get(
+                            "can_read_itinerary_snapshot", False
+                        ),
                     )
                 elif action == "sync-snapshot-permission":
                     self.sync.set_snapshot_permission(
                         device_id=payload.get("device_id"),
                         can_read_expense_snapshot=payload.get("can_read_expense_snapshot"),
+                    )
+                elif action == "sync-itinerary-snapshot-permission":
+                    self.sync.set_itinerary_snapshot_permission(
+                        device_id=payload.get("device_id"),
+                        can_read_itinerary_snapshot=payload.get("can_read_itinerary_snapshot"),
                     )
                 elif action == "sync-revoke":
                     self.sync.revoke(device_id=payload.get("device_id"))

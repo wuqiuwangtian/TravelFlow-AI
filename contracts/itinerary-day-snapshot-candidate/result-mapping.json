@@ -1,0 +1,108 @@
+{
+  "contract_id": "travelflow.itinerary-day-snapshot-candidate",
+  "contract_version": "0.1.0-candidate.1",
+  "shared_contract_version": null,
+  "outcomes": {
+    "snapshot_complete": {
+      "http_status": 200,
+      "desktop": {
+        "ok": true,
+        "access_mode": "read_only",
+        "coverage_status": "complete",
+        "is_complete_day_set": true,
+        "is_complete_activity_set": true
+      },
+      "mobile_planned": {
+        "action": "adopt_read_only_itinerary_snapshot",
+        "show_coverage_warning": false,
+        "allow_itinerary_edits": false
+      }
+    },
+    "snapshot_partial_fields": {
+      "http_status": 200,
+      "desktop": {
+        "ok": true,
+        "access_mode": "read_only",
+        "coverage_status": "partial_fields",
+        "is_complete_day_set": true,
+        "is_complete_activity_set": true
+      },
+      "mobile_planned": {
+        "action": "adopt_read_only_itinerary_snapshot_with_field_notice",
+        "show_coverage_warning": true,
+        "allow_itinerary_edits": false
+      }
+    },
+    "snapshot_partial_activities": {
+      "http_status": 200,
+      "desktop": {
+        "ok": true,
+        "access_mode": "read_only",
+        "coverage_status": "partial_activities",
+        "is_complete_day_set": true,
+        "is_complete_activity_set": false
+      },
+      "mobile_planned": {
+        "action": "adopt_partial_itinerary_with_excluded_activity_warning",
+        "show_coverage_warning": true,
+        "allow_itinerary_edits": false
+      }
+    },
+    "rejected_unauthenticated": {
+      "http_status": 401,
+      "desktop": {
+        "ok": false,
+        "error": "unauthorized"
+      },
+      "mobile_planned": {
+        "action": "require_pairing",
+        "preserve_local_itinerary": true
+      }
+    },
+    "rejected_not_authorized": {
+      "http_status": 403,
+      "desktop": {
+        "ok": false,
+        "error": "exchange_not_authorized"
+      },
+      "mobile_planned": {
+        "action": "await_desktop_trip_authorization",
+        "preserve_local_itinerary": true
+      }
+    },
+    "rejected_itinerary_unauthorized": {
+      "http_status": 403,
+      "desktop": {
+        "ok": false,
+        "error": "unauthorized"
+      },
+      "mobile_planned": {
+        "action": "await_desktop_itinerary_read_grant",
+        "preserve_local_itinerary": true,
+        "keep_expense_sync_enabled": true
+      }
+    },
+    "rejected_revoked": {
+      "http_status": 403,
+      "desktop": {
+        "ok": false,
+        "error": "device_revoked"
+      },
+      "mobile_planned": {
+        "action": "stop_sync_and_preserve_local_itinerary",
+        "preserve_local_itinerary": true
+      }
+    },
+    "rejected_invalid_target_state": {
+      "http_status": 409,
+      "desktop": {
+        "ok": false,
+        "error": "invalid_target_state"
+      },
+      "mobile_planned": {
+        "action": "abort_itinerary_adoption_and_preserve_local_itinerary",
+        "preserve_local_itinerary": true
+      }
+    }
+  }
+}

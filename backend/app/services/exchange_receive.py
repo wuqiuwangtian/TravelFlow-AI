@@ -89,6 +89,7 @@ class ExchangeReceiveScope:
     can_write: bool = True
     can_lookup_receipt: bool = True
     can_read_expense_snapshot: bool = False
+    can_read_itinerary_snapshot: bool = False
 
 
 class _TokenReader:

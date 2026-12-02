@@ -383,18 +383,20 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(len(snap["sync"]["exchange_grants"]), 1)
         self.assertEqual(snap["sync"]["exchange_grants"][0]["source_device_id"], biz_id)
         self.assertEqual(snap["sync"]["exchange_grants"][0]["can_read_expense_snapshot"], 0)
+        self.assertEqual(snap["sync"]["exchange_grants"][0]["can_read_itinerary_snapshot"], 0)
 
-        # BEFORE explicit snapshot read grant -> GET /exchange/expense-snapshot returns 403!
-        st_snap_denied, res_snap_denied = pinned_https_request(
-            host,
-            port1,
-            "GET",
-            "/exchange/expense-snapshot",
-            expected_cert_sha256=pin,
-            headers=auth_headers,
-        )
-        self.assertEqual(st_snap_denied, 403)
-        self.assertEqual(res_snap_denied, {"ok": False, "error": "unauthorized"})
+        # BEFORE explicit snapshot/itinerary grants -> both snapshot endpoints return 403!
+        for snap_route in ("/exchange/expense-snapshot", "/exchange/itinerary-snapshot"):
+            st_snap_denied, res_snap_denied = pinned_https_request(
+                host,
+                port1,
+                "GET",
+                snap_route,
+                expected_cert_sha256=pin,
+                headers=auth_headers,
+            )
+            self.assertEqual(st_snap_denied, 403)
+            self.assertEqual(res_snap_denied, {"ok": False, "error": "unauthorized"})
 
         # AFTER trip authorization -> expense.create & receipt.lookup succeed!
         st_c, res_c = pinned_https_request(
@@ -448,6 +450,41 @@ class ConsoleTests(unittest.TestCase):
         self.assertTrue(
             all(e["mobile_editable"] is False for e in res_snap_ok["snapshot"]["expenses"])
         )
+
+        # Even with expense snapshot granted, itinerary snapshot MUST STILL be 403 until granted!
+        st_it_still_denied, res_it_still_denied = pinned_https_request(
+            host,
+            port1,
+            "GET",
+            "/exchange/itinerary-snapshot",
+            expected_cert_sha256=pin,
+            headers=auth_headers,
+        )
+        self.assertEqual(st_it_still_denied, 403)
+        self.assertEqual(res_it_still_denied, {"ok": False, "error": "unauthorized"})
+
+        # Explicitly grant independent day-by-day itinerary read via console management API.
+        console_request(
+            record,
+            "/api/sync-itinerary-snapshot-permission",
+            {"device_id": paired_id, "can_read_itinerary_snapshot": True},
+        )
+        snap = self._wait_idle(record)
+        self.assertIsNone(snap["error"])
+        self.assertEqual(snap["sync"]["exchange_grants"][0]["can_read_itinerary_snapshot"], 1)
+        st_it_ok, res_it_ok = pinned_https_request(
+            host,
+            port1,
+            "GET",
+            "/exchange/itinerary-snapshot",
+            expected_cert_sha256=pin,
+            headers=auth_headers,
+        )
+        self.assertEqual(st_it_ok, 200)
+        self.assertTrue(res_it_ok["ok"])
+        self.assertEqual(res_it_ok["access_mode"], "read_only")
+        self.assertEqual(res_it_ok["snapshot"]["revision_id"], v_created)
+        self.assertEqual([d["day"] for d in res_it_ok["snapshot"]["days"]], [1, 2, 3])
 
         snap = console_request(record, "/api/state")
         self.assertEqual(snap["sync"]["trip"]["expense_count"], 2)
@@ -522,7 +559,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(st_l3, 200)
         self.assertEqual(res_l3["receipt"]["result_revision_id"], v_created)
 
-        # Snapshot read permission persists across service restart & full console reopen.
+        # Snapshot & itinerary read permissions persist across service restart & console reopen.
         st_snap_re, res_snap_re = pinned_https_request(
             host,
             port1,
@@ -533,6 +570,47 @@ class ConsoleTests(unittest.TestCase):
         )
         self.assertEqual(st_snap_re, 200)
         self.assertEqual(res_snap_re["snapshot"]["ledger_summary"]["paid_cents"], 8635 + 1723)
+        st_it_re, res_it_re = pinned_https_request(
+            host,
+            port1,
+            "GET",
+            "/exchange/itinerary-snapshot",
+            expected_cert_sha256=pin,
+            headers=auth_headers,
+        )
+        self.assertEqual(st_it_re, 200)
+        self.assertEqual([d["day"] for d in res_it_re["snapshot"]["days"]], [1, 2, 3])
+
+        # Independently revoke ONLY itinerary read -> 403 on itinerary while expense snapshot 200.
+        console_request(
+            record_mid,
+            "/api/sync-itinerary-snapshot-permission",
+            {"device_id": paired_id, "can_read_itinerary_snapshot": False},
+        )
+        snap_it_off = self._wait_idle(record_mid)
+        self.assertIsNone(snap_it_off["error"])
+        self.assertEqual(
+            snap_it_off["sync"]["exchange_grants"][0]["can_read_itinerary_snapshot"], 0
+        )
+        st_it_rev, res_it_rev = pinned_https_request(
+            host,
+            port1,
+            "GET",
+            "/exchange/itinerary-snapshot",
+            expected_cert_sha256=pin,
+            headers=auth_headers,
+        )
+        self.assertEqual(st_it_rev, 403)
+        self.assertEqual(res_it_rev, {"ok": False, "error": "unauthorized"})
+        st_snap_still_ok, _ = pinned_https_request(
+            host,
+            port1,
+            "GET",
+            "/exchange/expense-snapshot",
+            expected_cert_sha256=pin,
+            headers=auth_headers,
+        )
+        self.assertEqual(st_snap_still_ok, 200)
 
         # Independently revoke ONLY snapshot read via console -> snapshot 403 unauthorized,
         # while receipt.lookup remains working (200 OK)!

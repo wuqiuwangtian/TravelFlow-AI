@@ -237,6 +237,7 @@ test('management UI defaults snapshot read OFF and supports explicit grant and r
           can_write: 1,
           can_lookup_receipt: 1,
           can_read_expense_snapshot: 0,
+          can_read_itinerary_snapshot: 0,
           granted_at: '2026-11-29T00:01:00Z',
         },
       ],
@@ -276,6 +277,9 @@ test('management UI defaults snapshot read OFF and supports explicit grant and r
         posts.push({ path, body });
         if (path === '/api/sync-snapshot-permission') {
           fixture.sync.exchange_grants[0].can_read_expense_snapshot = body.can_read_expense_snapshot ? 1 : 0;
+        }
+        if (path === '/api/sync-itinerary-snapshot-permission') {
+          fixture.sync.exchange_grants[0].can_read_itinerary_snapshot = body.can_read_itinerary_snapshot ? 1 : 0;
         }
         return response({ accepted: true });
       }
@@ -325,4 +329,35 @@ test('management UI defaults snapshot read OFF and supports explicit grant and r
   });
   const chk3 = findAll(list, (n) => n.dataset?.snapshotCheckbox === 'dev-paired-1')[0];
   assert.equal(chk3.checked, false);
+
+  // 4. Independent itinerary snapshot permission defaults OFF and supports explicit grant & revoke.
+  const itinChk1 = findAll(list, (n) => n.dataset?.itineraryCheckbox === 'dev-paired-1')[0];
+  assert.ok(itinChk1, 'itinerary checkbox must render');
+  assert.equal(itinChk1.checked, false);
+  const itinGrantBtn = findAll(list, (n) => n.dataset?.action === 'sync-itinerary-grant')[0];
+  assert.ok(itinGrantBtn, 'explicit itinerary grant button must render');
+  assert.equal(itinGrantBtn.textContent, '授予行程读取');
+  itinGrantBtn.click();
+  await tick();
+  await tick();
+  await tick();
+  assert.deepEqual(posts[2], {
+    path: '/api/sync-itinerary-snapshot-permission',
+    body: { device_id: 'dev-paired-1', can_read_itinerary_snapshot: true },
+  });
+  const itinChk2 = findAll(list, (n) => n.dataset?.itineraryCheckbox === 'dev-paired-1')[0];
+  assert.equal(itinChk2.checked, true);
+  const itinRevokeBtn = findAll(list, (n) => n.dataset?.action === 'sync-itinerary-revoke')[0];
+  assert.ok(itinRevokeBtn, 'explicit itinerary revoke button must render');
+  assert.equal(itinRevokeBtn.textContent, '撤销行程读取');
+  itinRevokeBtn.click();
+  await tick();
+  await tick();
+  await tick();
+  assert.deepEqual(posts[3], {
+    path: '/api/sync-itinerary-snapshot-permission',
+    body: { device_id: 'dev-paired-1', can_read_itinerary_snapshot: false },
+  });
+  const itinChk3 = findAll(list, (n) => n.dataset?.itineraryCheckbox === 'dev-paired-1')[0];
+  assert.equal(itinChk3.checked, false);
 });

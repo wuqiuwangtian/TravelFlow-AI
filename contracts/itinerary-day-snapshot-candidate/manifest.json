@@ -1,0 +1,17 @@
+{
+  "contract_id": "travelflow.itinerary-day-snapshot-candidate",
+  "contract_version": "0.1.0-candidate.1",
+  "status": "candidate",
+  "shared_contract_version": null,
+  "authority_repo": "TravelFlow-AI",
+  "source_baseline_commit": "29ef665",
+  "dependencies": {
+    "expense_create": "travelflow.expense-create@0.1.0"
+  },
+  "files": {
+    "SPEC.md": "8aac363300254ba11633a6e35052325b4fe14528b0e6fb5a2f5fee96944fdb04",
+    "canonical-digests.json": "edd8d54c6c71207f356d05032b5a308ce171721e25525aa7ea8cf5d41cfa1ec1",
+    "normative-vectors.json": "3d128e817245196a651d42cb1eb4609d03a2b47807eadbfb53e4d7b5a8c136dd",
+    "result-mapping.json": "d1839abdcc0bc6dca6737da1bbf56e4e1cda4719ca2d3d8359bf5828b2bf7c10"
+  }
+}
