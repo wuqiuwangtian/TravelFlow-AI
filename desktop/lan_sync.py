@@ -187,11 +187,16 @@ def _read_persisted_pairing_db(db_path: Path) -> tuple[list[dict[str, Any]], lis
                 if "can_read_expense_snapshot" in grant_cols
                 else "0 AS can_read_expense_snapshot"
             )
+            itin_col = (
+                "can_read_itinerary_snapshot"
+                if "can_read_itinerary_snapshot" in grant_cols
+                else "0 AS can_read_itinerary_snapshot"
+            )
             grants = [
                 dict(row)
                 for row in db.execute(
                     f"SELECT paired_device_id, dataset_id, source_device_id, travel_id, "
-                    f"branch_id, can_write, can_lookup_receipt, {snap_col}, granted_at "
+                    f"branch_id, can_write, can_lookup_receipt, {snap_col}, {itin_col}, granted_at "
                     f"FROM device_exchange_grants ORDER BY granted_at, paired_device_id"
                 ).fetchall()
             ]
@@ -662,6 +667,7 @@ class LanSyncManager:
         device_id: Any,
         source_device_id: Any,
         can_read_expense_snapshot: Any = False,
+        can_read_itinerary_snapshot: Any = False,
     ) -> dict[str, Any]:
         if not isinstance(device_id, str) or not 1 <= len(device_id.strip()) <= 128:
             raise ValueError("缺少有效的已配对设备标识。")
@@ -669,6 +675,8 @@ class LanSyncManager:
             raise ValueError("请填写业务设备标识（source_device_id）。")
         if type(can_read_expense_snapshot) is not bool:
             raise ValueError("整分支快照读取授权参数必须是布尔值。")
+        if type(can_read_itinerary_snapshot) is not bool:
+            raise ValueError("按天行程快照读取授权参数必须是布尔值。")
         ctx = self._load_context()
         if ctx is None:
             raise RuntimeError("尚未初始化隔离测试旅行，请先启动同步服务。")
@@ -684,6 +692,7 @@ class LanSyncManager:
                 "can_write": True,
                 "can_lookup_receipt": True,
                 "can_read_expense_snapshot": can_read_expense_snapshot,
+                "can_read_itinerary_snapshot": can_read_itinerary_snapshot,
             },
         )
 
@@ -700,6 +709,22 @@ class LanSyncManager:
             {
                 "device_id": device_id.strip(),
                 "can_read_expense_snapshot": can_read_expense_snapshot,
+            },
+        )
+
+    def set_itinerary_snapshot_permission(
+        self, *, device_id: Any, can_read_itinerary_snapshot: Any
+    ) -> dict[str, Any]:
+        if not isinstance(device_id, str) or not 1 <= len(device_id.strip()) <= 128:
+            raise ValueError("缺少有效的设备标识。")
+        if type(can_read_itinerary_snapshot) is not bool:
+            raise ValueError("按天行程快照读取授权参数必须是布尔值。")
+        return self._require_live_control(
+            "POST",
+            "/control/devices/itinerary-snapshot-permission",
+            {
+                "device_id": device_id.strip(),
+                "can_read_itinerary_snapshot": can_read_itinerary_snapshot,
             },
         )
 

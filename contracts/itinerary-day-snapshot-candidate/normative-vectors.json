@@ -1,0 +1,1519 @@
+{
+  "contract_id": "travelflow.itinerary-day-snapshot-candidate",
+  "contract_version": "0.1.0-candidate.1",
+  "shared_contract_version": null,
+  "defaults": {
+    "dataset_id": "p3-d1-handoff-dataset",
+    "travel_id": "92ba6a148a17",
+    "main_branch_id": "f4f921d01f4e",
+    "fork_branch_id": "80a581ac74f9"
+  },
+  "scenarios": [
+    {
+      "id": "IS01",
+      "title": "empty_itinerary_zero_days",
+      "description": "Empty itinerary (days=[]) returns 0 days, 0 activities, departure_date=null, and complete coverage.",
+      "input": {
+        "dataset_id": "p3-d1-handoff-dataset",
+        "travel_id": "92ba6a148a17",
+        "travel_title": "北京三日游",
+        "branch_id": "80a581ac74f9",
+        "branch_title": "空行程备选",
+        "versions": [
+          {
+            "id": "rev-empty-1",
+            "seq": 1,
+            "requirements": {
+              "destination": "北京",
+              "departure_date": null
+            },
+            "itinerary": {
+              "days": []
+            }
+          }
+        ]
+      },
+      "expected": {
+        "business_outcome": "snapshot_complete",
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.itinerary-day-snapshot-candidate",
+          "contract_version": "0.1.0-candidate.1",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "snapshot": {
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "92ba6a148a17",
+            "travel_title": "北京三日游",
+            "branch_id": "80a581ac74f9",
+            "branch_title": "空行程备选",
+            "revision_id": "rev-empty-1",
+            "revision_seq": 1,
+            "departure_date": null,
+            "days": [],
+            "summary": {
+              "day_count": 0,
+              "empty_day_count": 0,
+              "total_activity_count": 0,
+              "included_activity_count": 0,
+              "excluded_activity_count": 0,
+              "missing_time_activity_count": 0
+            },
+            "coverage": {
+              "status": "complete",
+              "is_complete_day_set": true,
+              "is_complete_activity_set": true,
+              "supported_day_fields": [
+                "day",
+                "date",
+                "title",
+                "activities"
+              ],
+              "supported_activity_fields": [
+                "id",
+                "title",
+                "kind",
+                "is_planning_origin",
+                "start_time",
+                "start_day_offset",
+                "duration_minutes",
+                "time_is_suggested",
+                "place_name",
+                "city",
+                "address_hint",
+                "place",
+                "place_status",
+                "notes"
+              ],
+              "omitted_day_fields": [],
+              "omitted_activity_fields": [],
+              "excluded_activities": [],
+              "warnings": []
+            },
+            "snapshot_sha256": "3e2b2d2b521dd1684e688c2af8b7c973489b642263b1c92fd2e3cdf5e9244eac"
+          }
+        }
+      }
+    },
+    {
+      "id": "IS02",
+      "title": "d1_fictional_three_day_trip",
+      "description": "Real D1 fictional trip primary branch (3 days, 6 activities, departure_date=null) preserving day/activity order and reporting omitted legs/warnings/cost fields.",
+      "input": {
+        "dataset_id": "p3-d1-handoff-dataset",
+        "travel_id": "92ba6a148a17",
+        "travel_title": "北京三日游",
+        "branch_id": "f4f921d01f4e",
+        "branch_title": "主方案",
+        "versions": [
+          {
+            "id": "9639db1eb3b8",
+            "seq": 3,
+            "requirements": {
+              "destination": "北京",
+              "origin": "上海",
+              "duration_days": 3,
+              "budget": 2000.0,
+              "travelers": 2,
+              "preferences": [],
+              "departure_date": null,
+              "budget_basis": "total"
+            },
+            "itinerary": {
+              "ended_at": null,
+              "days": [
+                {
+                  "day": 1,
+                  "title": "第 1 天主题",
+                  "activities": [
+                    {
+                      "is_planning_origin": false,
+                      "title": "景点 1 A",
+                      "place_name": "故宫博物院",
+                      "city": "北京",
+                      "kind": "attraction",
+                      "address_hint": "",
+                      "start_time": "09:00",
+                      "start_day_offset": 0,
+                      "duration_minutes": 120,
+                      "cost": 60.0,
+                      "cost_basis": "per_person",
+                      "cost_source": "estimate",
+                      "transport_mode": "auto",
+                      "transport_minutes": null,
+                      "transport_cost": null,
+                      "transport_cost_basis": "unknown",
+                      "transport_source_indices": [],
+                      "notes": "",
+                      "source_indices": [
+                        1
+                      ],
+                      "id": "823716e70ba3",
+                      "place": null,
+                      "place_status": "pending",
+                      "candidates": [],
+                      "match_reason": "",
+                      "time_is_suggested": true,
+                      "progress": "not_started",
+                      "progress_updated_at": null,
+                      "booking": null,
+                      "is_context_anchor": false
+                    },
+                    {
+                      "is_planning_origin": false,
+                      "title": "景点 1 B",
+                      "place_name": "景山公园",
+                      "city": "北京",
+                      "kind": "attraction",
+                      "address_hint": "",
+                      "start_time": "11:00",
+                      "start_day_offset": 0,
+                      "duration_minutes": 60,
+                      "cost": null,
+                      "cost_basis": "unknown",
+                      "cost_source": "unknown",
+                      "transport_mode": "auto",
+                      "transport_minutes": null,
+                      "transport_cost": null,
+                      "transport_cost_basis": "unknown",
+                      "transport_source_indices": [],
+                      "notes": "",
+                      "source_indices": [],
+                      "id": "7bb23871b6c1",
+                      "place": null,
+                      "place_status": "pending",
+                      "candidates": [],
+                      "match_reason": "",
+                      "time_is_suggested": true,
+                      "progress": "not_started",
+                      "progress_updated_at": null,
+                      "booking": null,
+                      "is_context_anchor": false
+                    }
+                  ],
+                  "travel_mode": "auto",
+                  "legs": [
+                    {
+                      "from_id": "823716e70ba3",
+                      "to_id": "7bb23871b6c1",
+                      "mode": "transit",
+                      "status": "unavailable",
+                      "distance_meters": null,
+                      "duration_seconds": null,
+                      "walking_meters": null,
+                      "cost": null,
+                      "polyline": [],
+                      "message": "保留建议安排，地图恢复后可自动校验。",
+                      "cost_basis": "unknown",
+                      "cost_source": "unknown",
+                      "source_indices": []
+                    }
+                  ],
+                  "checked_at": null,
+                  "warnings": [
+                    "地图暂未配置，建议行程仍可使用。"
+                  ],
+                  "travel_minutes": null,
+                  "walking_meters": null,
+                  "known_cost": 120.0,
+                  "unknown_cost_count": 2,
+                  "estimated_cost": 120.0,
+                  "schedule_notes": [
+                    "时间轴为建议安排；实际车次、航班及预约时间以票面为准。"
+                  ],
+                  "replan_context": null,
+                  "linked_replan": null
+                },
+                {
+                  "day": 2,
+                  "title": "第 2 天主题",
+                  "activities": [
+                    {
+                      "is_planning_origin": false,
+                      "title": "景点 2 A",
+                      "place_name": "故宫博物院",
+                      "city": "北京",
+                      "kind": "attraction",
+                      "address_hint": "",
+                      "start_time": "09:00",
+                      "start_day_offset": 0,
+                      "duration_minutes": 120,
+                      "cost": 60.0,
+                      "cost_basis": "per_person",
+                      "cost_source": "estimate",
+                      "transport_mode": "auto",
+                      "transport_minutes": null,
+                      "transport_cost": null,
+                      "transport_cost_basis": "unknown",
+                      "transport_source_indices": [],
+                      "notes": "",
+                      "source_indices": [
+                        1
+                      ],
+                      "id": "4dcc7bb10b7c",
+                      "place": null,
+                      "place_status": "pending",
+                      "candidates": [],
+                      "match_reason": "",
+                      "time_is_suggested": true,
+                      "progress": "not_started",
+                      "progress_updated_at": null,
+                      "booking": null,
+                      "is_context_anchor": false
+                    },
+                    {
+                      "is_planning_origin": false,
+                      "title": "景点 2 B",
+                      "place_name": "景山公园",
+                      "city": "北京",
+                      "kind": "attraction",
+                      "address_hint": "",
+                      "start_time": "11:00",
+                      "start_day_offset": 0,
+                      "duration_minutes": 60,
+                      "cost": null,
+                      "cost_basis": "unknown",
+                      "cost_source": "unknown",
+                      "transport_mode": "auto",
+                      "transport_minutes": null,
+                      "transport_cost": null,
+                      "transport_cost_basis": "unknown",
+                      "transport_source_indices": [],
+                      "notes": "",
+                      "source_indices": [],
+                      "id": "5e993b5e7346",
+                      "place": null,
+                      "place_status": "pending",
+                      "candidates": [],
+                      "match_reason": "",
+                      "time_is_suggested": true,
+                      "progress": "not_started",
+                      "progress_updated_at": null,
+                      "booking": null,
+                      "is_context_anchor": false
+                    }
+                  ],
+                  "travel_mode": "auto",
+                  "legs": [
+                    {
+                      "from_id": "4dcc7bb10b7c",
+                      "to_id": "5e993b5e7346",
+                      "mode": "transit",
+                      "status": "unavailable",
+                      "distance_meters": null,
+                      "duration_seconds": null,
+                      "walking_meters": null,
+                      "cost": null,
+                      "polyline": [],
+                      "message": "保留建议安排，地图恢复后可自动校验。",
+                      "cost_basis": "unknown",
+                      "cost_source": "unknown",
+                      "source_indices": []
+                    }
+                  ],
+                  "checked_at": null,
+                  "warnings": [
+                    "地图暂未配置，建议行程仍可使用。"
+                  ],
+                  "travel_minutes": null,
+                  "walking_meters": null,
+                  "known_cost": 120.0,
+                  "unknown_cost_count": 2,
+                  "estimated_cost": 120.0,
+                  "schedule_notes": [
+                    "时间轴为建议安排；实际车次、航班及预约时间以票面为准。"
+                  ],
+                  "replan_context": null,
+                  "linked_replan": null
+                },
+                {
+                  "day": 3,
+                  "title": "第 3 天主题",
+                  "activities": [
+                    {
+                      "is_planning_origin": false,
+                      "title": "景点 3 A",
+                      "place_name": "故宫博物院",
+                      "city": "北京",
+                      "kind": "attraction",
+                      "address_hint": "",
+                      "start_time": "09:00",
+                      "start_day_offset": 0,
+                      "duration_minutes": 120,
+                      "cost": 60.0,
+                      "cost_basis": "per_person",
+                      "cost_source": "estimate",
+                      "transport_mode": "auto",
+                      "transport_minutes": null,
+                      "transport_cost": null,
+                      "transport_cost_basis": "unknown",
+                      "transport_source_indices": [],
+                      "notes": "",
+                      "source_indices": [
+                        1
+                      ],
+                      "id": "76f24bdef52d",
+                      "place": null,
+                      "place_status": "pending",
+                      "candidates": [],
+                      "match_reason": "",
+                      "time_is_suggested": true,
+                      "progress": "not_started",
+                      "progress_updated_at": null,
+                      "booking": null,
+                      "is_context_anchor": false
+                    },
+                    {
+                      "is_planning_origin": false,
+                      "title": "景点 3 B",
+                      "place_name": "景山公园",
+                      "city": "北京",
+                      "kind": "attraction",
+                      "address_hint": "",
+                      "start_time": "11:00",
+                      "start_day_offset": 0,
+                      "duration_minutes": 60,
+                      "cost": null,
+                      "cost_basis": "unknown",
+                      "cost_source": "unknown",
+                      "transport_mode": "auto",
+                      "transport_minutes": null,
+                      "transport_cost": null,
+                      "transport_cost_basis": "unknown",
+                      "transport_source_indices": [],
+                      "notes": "",
+                      "source_indices": [],
+                      "id": "e6a72b0d0a28",
+                      "place": null,
+                      "place_status": "pending",
+                      "candidates": [],
+                      "match_reason": "",
+                      "time_is_suggested": true,
+                      "progress": "not_started",
+                      "progress_updated_at": null,
+                      "booking": null,
+                      "is_context_anchor": false
+                    }
+                  ],
+                  "travel_mode": "auto",
+                  "legs": [
+                    {
+                      "from_id": "76f24bdef52d",
+                      "to_id": "e6a72b0d0a28",
+                      "mode": "transit",
+                      "status": "unavailable",
+                      "distance_meters": null,
+                      "duration_seconds": null,
+                      "walking_meters": null,
+                      "cost": null,
+                      "polyline": [],
+                      "message": "保留建议安排，地图恢复后可自动校验。",
+                      "cost_basis": "unknown",
+                      "cost_source": "unknown",
+                      "source_indices": []
+                    }
+                  ],
+                  "checked_at": null,
+                  "warnings": [
+                    "地图暂未配置，建议行程仍可使用。"
+                  ],
+                  "travel_minutes": null,
+                  "walking_meters": null,
+                  "known_cost": 120.0,
+                  "unknown_cost_count": 2,
+                  "estimated_cost": 120.0,
+                  "schedule_notes": [
+                    "时间轴为建议安排；实际车次、航班及预约时间以票面为准。"
+                  ],
+                  "replan_context": null,
+                  "linked_replan": null
+                }
+              ],
+              "map_status": "unconfigured",
+              "expenses": [
+                {
+                  "id": "d1-fictional-lunch",
+                  "title": "虚构午餐",
+                  "amount_cents": 8635,
+                  "category": "other",
+                  "day": null,
+                  "activity_id": null,
+                  "notes": "",
+                  "created_at": "2026-11-21T14:12:21.841213",
+                  "updated_at": "2026-11-21T14:12:21.841213",
+                  "receipt_ids": [
+                    "66a8ba9d2eab4300b2f86943ea2c01fe"
+                  ],
+                  "budget_item_id": null,
+                  "settles_budget": false
+                }
+              ],
+              "adjustments": [],
+              "budget_items": [],
+              "recap": {
+                "title": "北京 · 旅行回顾",
+                "body": "这次旅程留下了0项已完成活动的记录。\n还没有确认完成的活动，可先补充旅中状态。\n\n最难忘的片段：\n\n下次还想：",
+                "source_fingerprint": "57deb7c2c9aad0f80e5884abe144d39e3ba6ee8b60a05e85ba2b0cb992a48094",
+                "social_copy": "",
+                "photos": [
+                  {
+                    "id": "7827bcc19b524e83b8bfd560be0ea667",
+                    "caption": "蓝色样图",
+                    "day": null,
+                    "activity_id": null,
+                    "included": true
+                  }
+                ],
+                "cover_photo_id": "7827bcc19b524e83b8bfd560be0ea667"
+              },
+              "ledger_summary": {
+                "paid_cents": 8635,
+                "refunded_cents": 0,
+                "reimbursed_cents": 0,
+                "pending_refund_cents": 0,
+                "pending_reimbursement_cents": 0,
+                "net_expense_cents": 8635,
+                "net_outlay_cents": 8635,
+                "over_recovered_cents": 0
+              }
+            }
+          }
+        ]
+      },
+      "expected": {
+        "business_outcome": "snapshot_partial_fields",
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.itinerary-day-snapshot-candidate",
+          "contract_version": "0.1.0-candidate.1",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "snapshot": {
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "92ba6a148a17",
+            "travel_title": "北京三日游",
+            "branch_id": "f4f921d01f4e",
+            "branch_title": "主方案",
+            "revision_id": "9639db1eb3b8",
+            "revision_seq": 3,
+            "departure_date": null,
+            "days": [
+              {
+                "day": 1,
+                "date": null,
+                "title": "第 1 天主题",
+                "activity_count": 2,
+                "activities": [
+                  {
+                    "id": "823716e70ba3",
+                    "title": "景点 1 A",
+                    "kind": "attraction",
+                    "is_planning_origin": false,
+                    "start_time": "09:00",
+                    "start_day_offset": 0,
+                    "duration_minutes": 120,
+                    "time_is_suggested": true,
+                    "place_name": "故宫博物院",
+                    "city": "北京",
+                    "address_hint": "",
+                    "place": null,
+                    "place_status": "pending",
+                    "notes": "",
+                    "mobile_editable": false,
+                    "unsupported_fields": [
+                      "cost",
+                      "cost_basis",
+                      "cost_source",
+                      "source_indices"
+                    ]
+                  },
+                  {
+                    "id": "7bb23871b6c1",
+                    "title": "景点 1 B",
+                    "kind": "attraction",
+                    "is_planning_origin": false,
+                    "start_time": "11:00",
+                    "start_day_offset": 0,
+                    "duration_minutes": 60,
+                    "time_is_suggested": true,
+                    "place_name": "景山公园",
+                    "city": "北京",
+                    "address_hint": "",
+                    "place": null,
+                    "place_status": "pending",
+                    "notes": "",
+                    "mobile_editable": false,
+                    "unsupported_fields": []
+                  }
+                ],
+                "unsupported_fields": [
+                  "estimated_cost",
+                  "known_cost",
+                  "legs",
+                  "schedule_notes",
+                  "unknown_cost_count",
+                  "warnings"
+                ]
+              },
+              {
+                "day": 2,
+                "date": null,
+                "title": "第 2 天主题",
+                "activity_count": 2,
+                "activities": [
+                  {
+                    "id": "4dcc7bb10b7c",
+                    "title": "景点 2 A",
+                    "kind": "attraction",
+                    "is_planning_origin": false,
+                    "start_time": "09:00",
+                    "start_day_offset": 0,
+                    "duration_minutes": 120,
+                    "time_is_suggested": true,
+                    "place_name": "故宫博物院",
+                    "city": "北京",
+                    "address_hint": "",
+                    "place": null,
+                    "place_status": "pending",
+                    "notes": "",
+                    "mobile_editable": false,
+                    "unsupported_fields": [
+                      "cost",
+                      "cost_basis",
+                      "cost_source",
+                      "source_indices"
+                    ]
+                  },
+                  {
+                    "id": "5e993b5e7346",
+                    "title": "景点 2 B",
+                    "kind": "attraction",
+                    "is_planning_origin": false,
+                    "start_time": "11:00",
+                    "start_day_offset": 0,
+                    "duration_minutes": 60,
+                    "time_is_suggested": true,
+                    "place_name": "景山公园",
+                    "city": "北京",
+                    "address_hint": "",
+                    "place": null,
+                    "place_status": "pending",
+                    "notes": "",
+                    "mobile_editable": false,
+                    "unsupported_fields": []
+                  }
+                ],
+                "unsupported_fields": [
+                  "estimated_cost",
+                  "known_cost",
+                  "legs",
+                  "schedule_notes",
+                  "unknown_cost_count",
+                  "warnings"
+                ]
+              },
+              {
+                "day": 3,
+                "date": null,
+                "title": "第 3 天主题",
+                "activity_count": 2,
+                "activities": [
+                  {
+                    "id": "76f24bdef52d",
+                    "title": "景点 3 A",
+                    "kind": "attraction",
+                    "is_planning_origin": false,
+                    "start_time": "09:00",
+                    "start_day_offset": 0,
+                    "duration_minutes": 120,
+                    "time_is_suggested": true,
+                    "place_name": "故宫博物院",
+                    "city": "北京",
+                    "address_hint": "",
+                    "place": null,
+                    "place_status": "pending",
+                    "notes": "",
+                    "mobile_editable": false,
+                    "unsupported_fields": [
+                      "cost",
+                      "cost_basis",
+                      "cost_source",
+                      "source_indices"
+                    ]
+                  },
+                  {
+                    "id": "e6a72b0d0a28",
+                    "title": "景点 3 B",
+                    "kind": "attraction",
+                    "is_planning_origin": false,
+                    "start_time": "11:00",
+                    "start_day_offset": 0,
+                    "duration_minutes": 60,
+                    "time_is_suggested": true,
+                    "place_name": "景山公园",
+                    "city": "北京",
+                    "address_hint": "",
+                    "place": null,
+                    "place_status": "pending",
+                    "notes": "",
+                    "mobile_editable": false,
+                    "unsupported_fields": []
+                  }
+                ],
+                "unsupported_fields": [
+                  "estimated_cost",
+                  "known_cost",
+                  "legs",
+                  "schedule_notes",
+                  "unknown_cost_count",
+                  "warnings"
+                ]
+              }
+            ],
+            "summary": {
+              "day_count": 3,
+              "empty_day_count": 0,
+              "total_activity_count": 6,
+              "included_activity_count": 6,
+              "excluded_activity_count": 0,
+              "missing_time_activity_count": 0
+            },
+            "coverage": {
+              "status": "partial_fields",
+              "is_complete_day_set": true,
+              "is_complete_activity_set": true,
+              "supported_day_fields": [
+                "day",
+                "date",
+                "title",
+                "activities"
+              ],
+              "supported_activity_fields": [
+                "id",
+                "title",
+                "kind",
+                "is_planning_origin",
+                "start_time",
+                "start_day_offset",
+                "duration_minutes",
+                "time_is_suggested",
+                "place_name",
+                "city",
+                "address_hint",
+                "place",
+                "place_status",
+                "notes"
+              ],
+              "omitted_day_fields": [
+                "estimated_cost",
+                "known_cost",
+                "legs",
+                "schedule_notes",
+                "unknown_cost_count",
+                "warnings"
+              ],
+              "omitted_activity_fields": [
+                "cost",
+                "cost_basis",
+                "cost_source",
+                "source_indices"
+              ],
+              "excluded_activities": [],
+              "warnings": [
+                "day_fields_omitted:estimated_cost",
+                "day_fields_omitted:known_cost",
+                "day_fields_omitted:legs",
+                "day_fields_omitted:schedule_notes",
+                "day_fields_omitted:unknown_cost_count",
+                "day_fields_omitted:warnings",
+                "activity_fields_omitted:cost",
+                "activity_fields_omitted:cost_basis",
+                "activity_fields_omitted:cost_source",
+                "activity_fields_omitted:source_indices"
+              ]
+            },
+            "snapshot_sha256": "e6272a215ffc8bc37c827662aa50d13157f901fcb2d4777bfb49a4327e378c13"
+          }
+        }
+      }
+    },
+    {
+      "id": "IS03",
+      "title": "multi_day_with_empty_day_missing_time_and_explicit_dates",
+      "description": "3-day itinerary with departure_date=2026-12-10, Day 1 (resolved place + missing start_time/duration_minutes kept null), empty Day 2 preserved in position, Day 3 planning origin + offset=1.",
+      "input": {
+        "dataset_id": "p3-d1-handoff-dataset",
+        "travel_id": "92ba6a148a17",
+        "travel_title": "北京三日游",
+        "branch_id": "f4f921d01f4e",
+        "branch_title": "主方案",
+        "versions": [
+          {
+            "id": "rev-multi-empty-1",
+            "seq": 2,
+            "requirements": {
+              "destination": "北京",
+              "departure_date": "2026-12-10"
+            },
+            "itinerary": {
+              "days": [
+                {
+                  "day": 1,
+                  "title": "中轴线漫步",
+                  "activities": [
+                    {
+                      "id": "act-d1-1",
+                      "title": "故宫博物院",
+                      "kind": "attraction",
+                      "is_planning_origin": false,
+                      "start_time": "09:00",
+                      "start_day_offset": 0,
+                      "duration_minutes": 150,
+                      "time_is_suggested": false,
+                      "place_name": "故宫博物院",
+                      "city": "北京",
+                      "address_hint": "景山前街4号",
+                      "place": {
+                        "id": "poi-palace-1",
+                        "name": "故宫博物院",
+                        "address": "北京市东城区景山前街4号",
+                        "city": "北京",
+                        "district": "东城区"
+                      },
+                      "place_status": "matched",
+                      "notes": "午门入园"
+                    },
+                    {
+                      "id": "act-d1-2",
+                      "title": "南锣鼓巷自由散步",
+                      "kind": "free_time",
+                      "is_planning_origin": false,
+                      "start_time": null,
+                      "start_day_offset": 0,
+                      "duration_minutes": null,
+                      "time_is_suggested": true,
+                      "place_name": "南锣鼓巷",
+                      "city": "北京",
+                      "address_hint": "",
+                      "place": null,
+                      "place_status": "pending",
+                      "notes": "时间待定"
+                    }
+                  ]
+                },
+                {
+                  "day": 2,
+                  "title": "自由休息日",
+                  "activities": []
+                },
+                {
+                  "day": 3,
+                  "title": "返程",
+                  "activities": [
+                    {
+                      "id": "act-d3-1",
+                      "title": "北京南站出发",
+                      "kind": "station",
+                      "is_planning_origin": true,
+                      "start_time": "00:30",
+                      "start_day_offset": 1,
+                      "duration_minutes": 0,
+                      "time_is_suggested": false,
+                      "place_name": "北京南站",
+                      "city": "北京",
+                      "address_hint": "",
+                      "place": null,
+                      "place_status": "pending",
+                      "notes": ""
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "expected": {
+        "business_outcome": "snapshot_complete",
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.itinerary-day-snapshot-candidate",
+          "contract_version": "0.1.0-candidate.1",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "snapshot": {
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "92ba6a148a17",
+            "travel_title": "北京三日游",
+            "branch_id": "f4f921d01f4e",
+            "branch_title": "主方案",
+            "revision_id": "rev-multi-empty-1",
+            "revision_seq": 2,
+            "departure_date": "2026-12-10",
+            "days": [
+              {
+                "day": 1,
+                "date": "2026-12-10",
+                "title": "中轴线漫步",
+                "activity_count": 2,
+                "activities": [
+                  {
+                    "id": "act-d1-1",
+                    "title": "故宫博物院",
+                    "kind": "attraction",
+                    "is_planning_origin": false,
+                    "start_time": "09:00",
+                    "start_day_offset": 0,
+                    "duration_minutes": 150,
+                    "time_is_suggested": false,
+                    "place_name": "故宫博物院",
+                    "city": "北京",
+                    "address_hint": "景山前街4号",
+                    "place": {
+                      "id": "poi-palace-1",
+                      "name": "故宫博物院",
+                      "address": "北京市东城区景山前街4号",
+                      "city": "北京",
+                      "district": "东城区"
+                    },
+                    "place_status": "matched",
+                    "notes": "午门入园",
+                    "mobile_editable": false,
+                    "unsupported_fields": []
+                  },
+                  {
+                    "id": "act-d1-2",
+                    "title": "南锣鼓巷自由散步",
+                    "kind": "free_time",
+                    "is_planning_origin": false,
+                    "start_time": null,
+                    "start_day_offset": 0,
+                    "duration_minutes": null,
+                    "time_is_suggested": true,
+                    "place_name": "南锣鼓巷",
+                    "city": "北京",
+                    "address_hint": "",
+                    "place": null,
+                    "place_status": "pending",
+                    "notes": "时间待定",
+                    "mobile_editable": false,
+                    "unsupported_fields": []
+                  }
+                ],
+                "unsupported_fields": []
+              },
+              {
+                "day": 2,
+                "date": "2026-12-11",
+                "title": "自由休息日",
+                "activity_count": 0,
+                "activities": [],
+                "unsupported_fields": []
+              },
+              {
+                "day": 3,
+                "date": "2026-12-12",
+                "title": "返程",
+                "activity_count": 1,
+                "activities": [
+                  {
+                    "id": "act-d3-1",
+                    "title": "北京南站出发",
+                    "kind": "station",
+                    "is_planning_origin": true,
+                    "start_time": "00:30",
+                    "start_day_offset": 1,
+                    "duration_minutes": 0,
+                    "time_is_suggested": false,
+                    "place_name": "北京南站",
+                    "city": "北京",
+                    "address_hint": "",
+                    "place": null,
+                    "place_status": "pending",
+                    "notes": "",
+                    "mobile_editable": false,
+                    "unsupported_fields": []
+                  }
+                ],
+                "unsupported_fields": []
+              }
+            ],
+            "summary": {
+              "day_count": 3,
+              "empty_day_count": 1,
+              "total_activity_count": 3,
+              "included_activity_count": 3,
+              "excluded_activity_count": 0,
+              "missing_time_activity_count": 1
+            },
+            "coverage": {
+              "status": "complete",
+              "is_complete_day_set": true,
+              "is_complete_activity_set": true,
+              "supported_day_fields": [
+                "day",
+                "date",
+                "title",
+                "activities"
+              ],
+              "supported_activity_fields": [
+                "id",
+                "title",
+                "kind",
+                "is_planning_origin",
+                "start_time",
+                "start_day_offset",
+                "duration_minutes",
+                "time_is_suggested",
+                "place_name",
+                "city",
+                "address_hint",
+                "place",
+                "place_status",
+                "notes"
+              ],
+              "omitted_day_fields": [],
+              "omitted_activity_fields": [],
+              "excluded_activities": [],
+              "warnings": []
+            },
+            "snapshot_sha256": "f4fc5e8933020e6f9679cc8429ae2ade53b634905189063e5714ddef346afa43"
+          }
+        }
+      }
+    },
+    {
+      "id": "IS04",
+      "title": "missing_departure_date_keeps_null_day_dates_and_missing_times",
+      "description": "Without departure_date, every day.date MUST remain null and missing activity start_time/duration_minutes MUST remain null.",
+      "input": {
+        "dataset_id": "p3-d1-handoff-dataset",
+        "travel_id": "92ba6a148a17",
+        "travel_title": "北京三日游",
+        "branch_id": "f4f921d01f4e",
+        "branch_title": "主方案",
+        "versions": [
+          {
+            "id": "rev-nodate-1",
+            "seq": 1,
+            "requirements": {
+              "destination": "北京",
+              "departure_date": null
+            },
+            "itinerary": {
+              "days": [
+                {
+                  "day": 1,
+                  "title": "抵达日",
+                  "activities": [
+                    {
+                      "id": "act-notime-1",
+                      "title": "酒店办理入住",
+                      "kind": "hotel",
+                      "start_time": null,
+                      "duration_minutes": null,
+                      "place_name": "前门酒店",
+                      "city": "北京"
+                    }
+                  ]
+                },
+                {
+                  "day": 2,
+                  "title": "空天",
+                  "activities": []
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "expected": {
+        "business_outcome": "snapshot_complete",
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.itinerary-day-snapshot-candidate",
+          "contract_version": "0.1.0-candidate.1",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "snapshot": {
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "92ba6a148a17",
+            "travel_title": "北京三日游",
+            "branch_id": "f4f921d01f4e",
+            "branch_title": "主方案",
+            "revision_id": "rev-nodate-1",
+            "revision_seq": 1,
+            "departure_date": null,
+            "days": [
+              {
+                "day": 1,
+                "date": null,
+                "title": "抵达日",
+                "activity_count": 1,
+                "activities": [
+                  {
+                    "id": "act-notime-1",
+                    "title": "酒店办理入住",
+                    "kind": "hotel",
+                    "is_planning_origin": false,
+                    "start_time": null,
+                    "start_day_offset": 0,
+                    "duration_minutes": null,
+                    "time_is_suggested": true,
+                    "place_name": "前门酒店",
+                    "city": "北京",
+                    "address_hint": "",
+                    "place": null,
+                    "place_status": "pending",
+                    "notes": "",
+                    "mobile_editable": false,
+                    "unsupported_fields": []
+                  }
+                ],
+                "unsupported_fields": []
+              },
+              {
+                "day": 2,
+                "date": null,
+                "title": "空天",
+                "activity_count": 0,
+                "activities": [],
+                "unsupported_fields": []
+              }
+            ],
+            "summary": {
+              "day_count": 2,
+              "empty_day_count": 1,
+              "total_activity_count": 1,
+              "included_activity_count": 1,
+              "excluded_activity_count": 0,
+              "missing_time_activity_count": 1
+            },
+            "coverage": {
+              "status": "complete",
+              "is_complete_day_set": true,
+              "is_complete_activity_set": true,
+              "supported_day_fields": [
+                "day",
+                "date",
+                "title",
+                "activities"
+              ],
+              "supported_activity_fields": [
+                "id",
+                "title",
+                "kind",
+                "is_planning_origin",
+                "start_time",
+                "start_day_offset",
+                "duration_minutes",
+                "time_is_suggested",
+                "place_name",
+                "city",
+                "address_hint",
+                "place",
+                "place_status",
+                "notes"
+              ],
+              "omitted_day_fields": [],
+              "omitted_activity_fields": [],
+              "excluded_activities": [],
+              "warnings": []
+            },
+            "snapshot_sha256": "76b364fdbd8a3cc61975eb5e7a4623a311315f984fa5a876fbe14e67cc701306"
+          }
+        }
+      }
+    },
+    {
+      "id": "IS05",
+      "title": "source_day_and_activity_order_strictly_preserved",
+      "description": "Activities are NEVER re-sorted by start_time or id; untimed activity before timed activity and later start_time before earlier start_time keep exact source order.",
+      "input": {
+        "dataset_id": "p3-d1-handoff-dataset",
+        "travel_id": "92ba6a148a17",
+        "travel_title": "北京三日游",
+        "branch_id": "f4f921d01f4e",
+        "branch_title": "主方案",
+        "versions": [
+          {
+            "id": "rev-order-1",
+            "seq": 1,
+            "requirements": {
+              "departure_date": "2026-12-10"
+            },
+            "itinerary": {
+              "days": [
+                {
+                  "day": 2,
+                  "title": "先放第二天",
+                  "activities": []
+                },
+                {
+                  "day": 1,
+                  "title": "后放第一天",
+                  "activities": [
+                    {
+                      "id": "z-untimed",
+                      "title": "未定时间早餐",
+                      "kind": "meal",
+                      "start_time": null,
+                      "duration_minutes": null,
+                      "place_name": "胡同早点",
+                      "city": "北京"
+                    },
+                    {
+                      "id": "b-late",
+                      "title": "晚场演出",
+                      "kind": "attraction",
+                      "start_time": "19:30",
+                      "duration_minutes": 90,
+                      "place_name": "国家大剧院",
+                      "city": "北京"
+                    },
+                    {
+                      "id": "a-early",
+                      "title": "上午咖啡",
+                      "kind": "meal",
+                      "start_time": "08:30",
+                      "duration_minutes": 45,
+                      "place_name": "前门咖啡馆",
+                      "city": "北京"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "expected": {
+        "business_outcome": "snapshot_complete",
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.itinerary-day-snapshot-candidate",
+          "contract_version": "0.1.0-candidate.1",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "snapshot": {
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "92ba6a148a17",
+            "travel_title": "北京三日游",
+            "branch_id": "f4f921d01f4e",
+            "branch_title": "主方案",
+            "revision_id": "rev-order-1",
+            "revision_seq": 1,
+            "departure_date": "2026-12-10",
+            "days": [
+              {
+                "day": 2,
+                "date": "2026-12-11",
+                "title": "先放第二天",
+                "activity_count": 0,
+                "activities": [],
+                "unsupported_fields": []
+              },
+              {
+                "day": 1,
+                "date": "2026-12-10",
+                "title": "后放第一天",
+                "activity_count": 3,
+                "activities": [
+                  {
+                    "id": "z-untimed",
+                    "title": "未定时间早餐",
+                    "kind": "meal",
+                    "is_planning_origin": false,
+                    "start_time": null,
+                    "start_day_offset": 0,
+                    "duration_minutes": null,
+                    "time_is_suggested": true,
+                    "place_name": "胡同早点",
+                    "city": "北京",
+                    "address_hint": "",
+                    "place": null,
+                    "place_status": "pending",
+                    "notes": "",
+                    "mobile_editable": false,
+                    "unsupported_fields": []
+                  },
+                  {
+                    "id": "b-late",
+                    "title": "晚场演出",
+                    "kind": "attraction",
+                    "is_planning_origin": false,
+                    "start_time": "19:30",
+                    "start_day_offset": 0,
+                    "duration_minutes": 90,
+                    "time_is_suggested": true,
+                    "place_name": "国家大剧院",
+                    "city": "北京",
+                    "address_hint": "",
+                    "place": null,
+                    "place_status": "pending",
+                    "notes": "",
+                    "mobile_editable": false,
+                    "unsupported_fields": []
+                  },
+                  {
+                    "id": "a-early",
+                    "title": "上午咖啡",
+                    "kind": "meal",
+                    "is_planning_origin": false,
+                    "start_time": "08:30",
+                    "start_day_offset": 0,
+                    "duration_minutes": 45,
+                    "time_is_suggested": true,
+                    "place_name": "前门咖啡馆",
+                    "city": "北京",
+                    "address_hint": "",
+                    "place": null,
+                    "place_status": "pending",
+                    "notes": "",
+                    "mobile_editable": false,
+                    "unsupported_fields": []
+                  }
+                ],
+                "unsupported_fields": []
+              }
+            ],
+            "summary": {
+              "day_count": 2,
+              "empty_day_count": 1,
+              "total_activity_count": 3,
+              "included_activity_count": 3,
+              "excluded_activity_count": 0,
+              "missing_time_activity_count": 1
+            },
+            "coverage": {
+              "status": "complete",
+              "is_complete_day_set": true,
+              "is_complete_activity_set": true,
+              "supported_day_fields": [
+                "day",
+                "date",
+                "title",
+                "activities"
+              ],
+              "supported_activity_fields": [
+                "id",
+                "title",
+                "kind",
+                "is_planning_origin",
+                "start_time",
+                "start_day_offset",
+                "duration_minutes",
+                "time_is_suggested",
+                "place_name",
+                "city",
+                "address_hint",
+                "place",
+                "place_status",
+                "notes"
+              ],
+              "omitted_day_fields": [],
+              "omitted_activity_fields": [],
+              "excluded_activities": [],
+              "warnings": []
+            },
+            "snapshot_sha256": "b714831b9a69c7a3604ee820700e7f7e34a16cffe6fa5152f7d12fe019316faa"
+          }
+        }
+      }
+    },
+    {
+      "id": "IS06",
+      "title": "invalid_activity_excluded_with_partial_activities_coverage",
+      "description": "Invalid activity (blank title or duplicate id) is excluded into coverage.excluded_activities without losing valid activities.",
+      "input": {
+        "dataset_id": "p3-d1-handoff-dataset",
+        "travel_id": "92ba6a148a17",
+        "travel_title": "北京三日游",
+        "branch_id": "f4f921d01f4e",
+        "branch_title": "主方案",
+        "versions": [
+          {
+            "id": "rev-partial-act-1",
+            "seq": 1,
+            "requirements": {
+              "departure_date": null
+            },
+            "itinerary": {
+              "days": [
+                {
+                  "day": 1,
+                  "title": "含异常活动日",
+                  "activities": [
+                    {
+                      "id": "act-valid-1",
+                      "title": "天坛公园",
+                      "kind": "attraction",
+                      "start_time": "10:00",
+                      "duration_minutes": 90,
+                      "place_name": "天坛公园",
+                      "city": "北京"
+                    },
+                    {
+                      "id": "act-bad-blank",
+                      "title": "   ",
+                      "kind": "other"
+                    },
+                    {
+                      "id": "act-valid-1",
+                      "title": "重复ID项",
+                      "kind": "other"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "expected": {
+        "business_outcome": "snapshot_partial_activities",
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.itinerary-day-snapshot-candidate",
+          "contract_version": "0.1.0-candidate.1",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "snapshot": {
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "92ba6a148a17",
+            "travel_title": "北京三日游",
+            "branch_id": "f4f921d01f4e",
+            "branch_title": "主方案",
+            "revision_id": "rev-partial-act-1",
+            "revision_seq": 1,
+            "departure_date": null,
+            "days": [
+              {
+                "day": 1,
+                "date": null,
+                "title": "含异常活动日",
+                "activity_count": 1,
+                "activities": [
+                  {
+                    "id": "act-valid-1",
+                    "title": "天坛公园",
+                    "kind": "attraction",
+                    "is_planning_origin": false,
+                    "start_time": "10:00",
+                    "start_day_offset": 0,
+                    "duration_minutes": 90,
+                    "time_is_suggested": true,
+                    "place_name": "天坛公园",
+                    "city": "北京",
+                    "address_hint": "",
+                    "place": null,
+                    "place_status": "pending",
+                    "notes": "",
+                    "mobile_editable": false,
+                    "unsupported_fields": []
+                  }
+                ],
+                "unsupported_fields": []
+              }
+            ],
+            "summary": {
+              "day_count": 1,
+              "empty_day_count": 0,
+              "total_activity_count": 3,
+              "included_activity_count": 1,
+              "excluded_activity_count": 2,
+              "missing_time_activity_count": 0
+            },
+            "coverage": {
+              "status": "partial_activities",
+              "is_complete_day_set": true,
+              "is_complete_activity_set": false,
+              "supported_day_fields": [
+                "day",
+                "date",
+                "title",
+                "activities"
+              ],
+              "supported_activity_fields": [
+                "id",
+                "title",
+                "kind",
+                "is_planning_origin",
+                "start_time",
+                "start_day_offset",
+                "duration_minutes",
+                "time_is_suggested",
+                "place_name",
+                "city",
+                "address_hint",
+                "place",
+                "place_status",
+                "notes"
+              ],
+              "omitted_day_fields": [],
+              "omitted_activity_fields": [],
+              "excluded_activities": [
+                {
+                  "day": 1,
+                  "id": "act-bad-blank",
+                  "index": 1,
+                  "reason": "invalid_activity_record"
+                },
+                {
+                  "day": 1,
+                  "id": "act-valid-1",
+                  "index": 2,
+                  "reason": "invalid_activity_record"
+                }
+              ],
+              "warnings": [
+                "excluded_activities_present"
+              ]
+            },
+            "snapshot_sha256": "7f7eb28a5c8e04cb22236de015edf41c5168d8bf3974ac1c4ed9b69330fc43f3"
+          }
+        }
+      }
+    },
+    {
+      "id": "IS07",
+      "title": "duplicate_day_number_fails_closed",
+      "description": "Duplicate day number violates Itinerary.unique_days and fails closed with invalid_target_state.",
+      "input": {
+        "dataset_id": "p3-d1-handoff-dataset",
+        "travel_id": "92ba6a148a17",
+        "travel_title": "北京三日游",
+        "branch_id": "f4f921d01f4e",
+        "branch_title": "主方案",
+        "versions": [
+          {
+            "id": "rev-dup-day-1",
+            "seq": 1,
+            "requirements": {},
+            "itinerary": {
+              "days": [
+                {
+                  "day": 1,
+                  "title": "A",
+                  "activities": []
+                },
+                {
+                  "day": 1,
+                  "title": "B",
+                  "activities": []
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "expected": {
+        "business_outcome": "rejected_invalid_target_state",
+        "response": {
+          "ok": false,
+          "error": "invalid_target_state"
+        }
+      }
+    }
+  ]
+}

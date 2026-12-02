@@ -23,7 +23,8 @@ let lastPendingSig = null;
 let lastDevicesSig = null;
 const syncSourceDrafts = new Map();
 const syncSnapshotDrafts = new Map();
-const labels = { backup: "正在备份并校验数据库…", restore: "正在校验并恢复副本…", recover: "正在核对实例归属与运行锁…", pick: "正在等待系统文件选择器…", inspect: "正在核对配置和数据…", prepare: "正在准备环境与构建，请等待完成…", start: "正在启动旅行助手…", stop: "正在安全停止旅行助手…", exit: "正在停止并退出管理器…", "sync-start": "正在初始化隔离测试旅行并启动同步服务…", "sync-stop": "正在停止同步服务…", "sync-open-pairing": "正在生成新的配对资料…", "sync-approve": "正在批准配对请求…", "sync-reject": "正在拒绝配对请求…", "sync-authorize": "正在授权该设备访问隔离测试旅行…", "sync-snapshot-permission": "正在更新整分支只读消费快照权限…", "sync-revoke": "正在撤销设备并移除旅行授权…" };
+const syncItineraryDrafts = new Map();
+const labels = { backup: "正在备份并校验数据库…", restore: "正在校验并恢复副本…", recover: "正在核对实例归属与运行锁…", pick: "正在等待系统文件选择器…", inspect: "正在核对配置和数据…", prepare: "正在准备环境与构建，请等待完成…", start: "正在启动旅行助手…", stop: "正在安全停止旅行助手…", exit: "正在停止并退出管理器…", "sync-start": "正在初始化隔离测试旅行并启动同步服务…", "sync-stop": "正在停止同步服务…", "sync-open-pairing": "正在生成新的配对资料…", "sync-approve": "正在批准配对请求…", "sync-reject": "正在拒绝配对请求…", "sync-authorize": "正在授权该设备访问隔离测试旅行…", "sync-snapshot-permission": "正在更新整分支只读消费快照权限…", "sync-itinerary-snapshot-permission": "正在更新按天只读行程快照权限…", "sync-revoke": "正在撤销设备并移除旅行授权…" };
 const modes = { "windows-native": "Windows 原生", wsl: "WSL Linux", linux: "Linux" };
 async function api(path, payload) {
   const controller = new AbortController();
@@ -187,10 +188,11 @@ function renderSync(busy) {
         const head = el("div", "sync-card-head");
         head.appendChild(el("span", "sync-card-title", dev.device_name));
         const canReadSnapshot = Boolean(grant?.can_read_expense_snapshot);
+        const canReadItinerary = Boolean(grant?.can_read_itinerary_snapshot);
         const badgeText = dev.status === "revoked"
           ? "已撤销"
           : grant
-            ? (canReadSnapshot ? "活跃 · 已授权旅行 · 快照可读" : "活跃 · 已授权旅行 · 快照关闭")
+            ? `活跃 · 已授权旅行 · ${canReadSnapshot ? "消费快照可读" : "消费快照关闭"} · ${canReadItinerary ? "行程可读" : "行程关闭"}`
             : "活跃 · 未授权旅行";
         const badgeClass = dev.status === "revoked"
           ? "sync-badge sync-badge-danger"
@@ -219,8 +221,17 @@ function renderSync(busy) {
                 : "整分支消费快照读取（独立只读权限）：未授予（默认关闭；单笔入账与回执查询不受影响）。"
             )
           );
+          card.appendChild(
+            el(
+              "p",
+              "hint",
+              canReadItinerary
+                ? "按天行程快照读取（独立只读权限）：已授予（可按天只读查看该分支行程与活动，不授予修改权限）。"
+                : "按天行程快照读取（独立只读权限）：未授予（默认关闭；仅有消费权限时无法读取行程）。"
+            )
+          );
         } else if (dev.status === "active") {
-          card.appendChild(el("p", "hint", "已配对但尚未授权旅行：此时提交消费、查询回执与读取消费快照均会被拒绝（403）。请先核对手机业务来源 ID 再单独授权。"));
+          card.appendChild(el("p", "hint", "已配对但尚未授权旅行：此时提交消费、查询回执、读取消费快照与读取行程快照均会被拒绝（403）。请先核对手机业务来源 ID 再单独授权。"));
         }
         if (dev.status === "active") {
           const grantRow = el("div", "sync-grant-row");
@@ -253,6 +264,22 @@ function renderSync(busy) {
             document.createTextNode("允许读取当前分支完整消费快照（只读，默认关闭）")
           );
 
+          const itineraryLabel = el("label", "check sync-snapshot-check");
+          const itineraryChk = document.createElement("input");
+          itineraryChk.type = "checkbox";
+          itineraryChk.disabled = busy || !sync.running;
+          itineraryChk.dataset.itineraryCheckbox = dev.device_id;
+          itineraryChk.checked = syncItineraryDrafts.has(dev.device_id)
+            ? Boolean(syncItineraryDrafts.get(dev.device_id))
+            : canReadItinerary;
+          itineraryChk.addEventListener("change", () => {
+            syncItineraryDrafts.set(dev.device_id, itineraryChk.checked);
+          });
+          itineraryLabel.appendChild(itineraryChk);
+          itineraryLabel.appendChild(
+            document.createTextNode("允许按天读取当前分支行程快照（只读，默认关闭）")
+          );
+
           const authBtn = el("button", "", grant ? "更新旅行授权" : "授权隔离旅行");
           authBtn.type = "button";
           authBtn.dataset.action = "sync-authorize";
@@ -275,15 +302,18 @@ function renderSync(busy) {
             const val = input.value.trim();
             if (!val) return;
             syncSnapshotDrafts.delete(dev.device_id);
+            syncItineraryDrafts.delete(dev.device_id);
             syncAction("sync-authorize", {
               device_id: dev.device_id,
               source_device_id: val,
               can_read_expense_snapshot: Boolean(snapshotChk.checked),
+              can_read_itinerary_snapshot: Boolean(itineraryChk.checked),
             });
           });
           grantRow.appendChild(authBtn);
           card.appendChild(grantRow);
           card.appendChild(snapshotLabel);
+          card.appendChild(itineraryLabel);
           card.appendChild(sameIdWarn);
 
           // Verifiable business source ID hints (never auto-bound; user verifies & clicks to fill).
@@ -360,6 +390,22 @@ function renderSync(busy) {
               });
             });
             actions.appendChild(snapBtn);
+            const itinBtn = el(
+              "button",
+              canReadItinerary ? "secondary" : "",
+              canReadItinerary ? "撤销行程读取" : "授予行程读取"
+            );
+            itinBtn.type = "button";
+            itinBtn.disabled = busy || !sync.running;
+            itinBtn.dataset.action = canReadItinerary ? "sync-itinerary-revoke" : "sync-itinerary-grant";
+            itinBtn.addEventListener("click", () => {
+              syncItineraryDrafts.delete(dev.device_id);
+              syncAction("sync-itinerary-snapshot-permission", {
+                device_id: dev.device_id,
+                can_read_itinerary_snapshot: !canReadItinerary,
+              });
+            });
+            actions.appendChild(itinBtn);
           }
           const revokeBtn = el("button", "danger", "撤销设备");
           revokeBtn.type = "button";

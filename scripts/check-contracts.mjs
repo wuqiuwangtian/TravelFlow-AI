@@ -336,6 +336,97 @@ for (const [folder, version] of [
   console.log("Expense-snapshot candidate 0.1.0-candidate.1 manifest, canonical digests, and bundle checks passed.");
 }
 
+{
+  const itinDir = path.join(root, "contracts", "itinerary-day-snapshot-candidate");
+  const expectedItinFiles = [
+    "SPEC.md",
+    "canonical-digests.json",
+    "normative-vectors.json",
+    "result-mapping.json",
+  ];
+  assert(existsSync(itinDir), "Registered contract directory missing: contracts/itinerary-day-snapshot-candidate");
+  const itinManifest = JSON.parse(readFileSync(path.join(itinDir, "manifest.json"), "utf8"));
+  assert.equal(itinManifest.contract_id, "travelflow.itinerary-day-snapshot-candidate");
+  assert.equal(itinManifest.contract_version, "0.1.0-candidate.1");
+  assert.equal(itinManifest.status, "candidate");
+  assert.equal(itinManifest.shared_contract_version, null);
+  assert.deepEqual(Object.keys(itinManifest.files).sort(), expectedItinFiles);
+  const actualItinEntries = readdirSync(itinDir, { withFileTypes: true }).map((entry) => {
+    assert(!entry.isSymbolicLink(), `Contract cannot contain symlink: contracts/itinerary-day-snapshot-candidate/${entry.name}`);
+    assert(!entry.isDirectory(), `Contract cannot contain unexpected subdir: contracts/itinerary-day-snapshot-candidate/${entry.name}`);
+    return entry.name;
+  }).sort();
+  assert.deepEqual(actualItinEntries, [...expectedItinFiles, "manifest.json"].sort());
+  for (const [name, expectedSha] of Object.entries(itinManifest.files)) {
+    const actualSha = createHash("sha256").update(readFileSync(path.join(itinDir, name))).digest("hex");
+    assert.equal(actualSha, expectedSha, `Contract digest mismatch: contracts/itinerary-day-snapshot-candidate/${name}`);
+  }
+  const itinDigests = JSON.parse(readFileSync(path.join(itinDir, "canonical-digests.json"), "utf8"));
+  const itinNormative = JSON.parse(readFileSync(path.join(itinDir, "normative-vectors.json"), "utf8"));
+  const itinMapping = JSON.parse(readFileSync(path.join(itinDir, "result-mapping.json"), "utf8"));
+  assert.equal(itinDigests.contract_id, itinManifest.contract_id);
+  assert.equal(itinNormative.contract_id, itinManifest.contract_id);
+  assert.equal(itinMapping.contract_id, itinManifest.contract_id);
+  const itinComputed = new Map();
+  for (const item of itinDigests.cases) {
+    const wrapped = {
+      canonical_profile: itinDigests.canonical_profile,
+      channel: item.channel,
+      intent: sortUtf16(JSON.parse(item.raw_json)),
+    };
+    const encoded = Buffer.from(JSON.stringify(wrapped), "utf8");
+    const actualSha = createHash("sha256").update(encoded).digest("hex");
+    assert.equal(encoded.toString("utf8"), item.canonical_json, `Itinerary canonical JSON mismatch: ${item.id}`);
+    assert.equal(encoded.toString("hex"), item.canonical_utf8_hex, `Itinerary canonical hex mismatch: ${item.id}`);
+    assert.equal(actualSha, item.sha256, `Itinerary canonical SHA-256 mismatch: ${item.id}`);
+    itinComputed.set(item.id, actualSha);
+  }
+  for (const rel of itinDigests.relations) {
+    const unique = new Set(rel.ids.map((id) => itinComputed.get(id)));
+    if (rel.relation === "same") assert.equal(unique.size, 1);
+    else assert.equal(unique.size, rel.ids.length);
+  }
+  assert.equal(itinMapping.outcomes.rejected_itinerary_unauthorized.http_status, 403);
+  assert.equal(itinMapping.outcomes.rejected_itinerary_unauthorized.desktop.error, "unauthorized");
+  assert(itinNormative.scenarios.length >= 7);
+  for (const sc of itinNormative.scenarios) {
+    assert(sc.expected.business_outcome in itinMapping.outcomes, `Unmapped itinerary outcome: ${sc.id}`);
+    const resp = sc.expected.response;
+    if (resp.ok === true) {
+      assert.equal(resp.access_mode, "read_only", `Itinerary snapshot must stay read_only: ${sc.id}`);
+      const snap = resp.snapshot;
+      assert(Number.isSafeInteger(snap.revision_seq), `Unsafe revision_seq in ${sc.id}`);
+      for (const [k, v] of Object.entries(snap.summary)) {
+        assert(Number.isSafeInteger(v), `Unsafe summary.${k} in ${sc.id}`);
+      }
+      for (const d of snap.days) {
+        assert(Number.isSafeInteger(d.day), `Unsafe day number in ${sc.id}`);
+        assert(Number.isSafeInteger(d.activity_count), `Unsafe activity_count in ${sc.id}`);
+        assert.equal(d.activity_count, d.activities.length, `Day activity_count mismatch in ${sc.id}`);
+        if (snap.departure_date === null) {
+          assert.equal(d.date, null, `Day date must stay null without departure_date: ${sc.id}/day-${d.day}`);
+        }
+        for (const act of d.activities) {
+          assert.equal(act.mobile_editable, false, `Activity must stay non-editable: ${sc.id}/${act.id}`);
+          assert(Number.isSafeInteger(act.start_day_offset), `Unsafe start_day_offset in ${sc.id}/${act.id}`);
+          if (act.duration_minutes !== null) {
+            assert(Number.isSafeInteger(act.duration_minutes), `Unsafe duration_minutes in ${sc.id}/${act.id}`);
+          }
+        }
+      }
+    } else {
+      assert.equal(resp.ok, false, `Invalid ok value in ${sc.id}`);
+      assert(!("snapshot" in resp), `Rejected itinerary snapshot must not include snapshot payload: ${sc.id}`);
+      assert.equal(
+        resp.error,
+        itinMapping.outcomes[sc.expected.business_outcome].desktop.error,
+        `Rejected error code mismatch in ${sc.id}`,
+      );
+    }
+  }
+  console.log("Itinerary-day-snapshot candidate 0.1.0-candidate.1 manifest, canonical digests, and bundle checks passed.");
+}
+
 // 摘要一致不代表版本不可改：同时更新内容与摘要也必须被基线比较拒绝。
 if (baseline && !/^0{40}$/.test(baseline)) {
   const git = (...parameters) => execFileSync("git", parameters, { cwd: root, maxBuffer: 4 * 1024 * 1024 });

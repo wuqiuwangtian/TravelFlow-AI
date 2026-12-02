@@ -65,6 +65,7 @@ from app.services.exchange_receive import (  # noqa: E402
     receive_expense_create,
 )
 from app.services.exchange_snapshot import read_authorized_expense_snapshot  # noqa: E402
+from app.services.itinerary_snapshot import read_authorized_itinerary_snapshot  # noqa: E402
 from app.storage.database import create_connection  # noqa: E402
 from app.storage.session_store import SessionStore  # noqa: E402
 
@@ -89,7 +90,7 @@ SCOPE_REQUIRED_KEYS = frozenset(
         "can_lookup_receipt",
     }
 )
-SCOPE_OPTIONAL_KEYS = frozenset({"can_read_expense_snapshot"})
+SCOPE_OPTIONAL_KEYS = frozenset({"can_read_expense_snapshot", "can_read_itinerary_snapshot"})
 DEFAULT_FIXTURE_GZ = (
     REPO_ROOT / "desktop" / "tests" / "fixtures" / "d1" / "fictional-trip.sqlite.gz"
 )
@@ -232,10 +233,12 @@ def _load_scope(scope_path: Path) -> ExchangeReceiveScope:
     can_write = data["can_write"]
     can_lookup_receipt = data["can_lookup_receipt"]
     can_read_expense_snapshot = data.get("can_read_expense_snapshot", False)
+    can_read_itinerary_snapshot = data.get("can_read_itinerary_snapshot", False)
     if (
         type(can_write) is not bool
         or type(can_lookup_receipt) is not bool
         or type(can_read_expense_snapshot) is not bool
+        or type(can_read_itinerary_snapshot) is not bool
     ):
         raise ValueError("invalid_scope_config")
 
@@ -246,6 +249,7 @@ def _load_scope(scope_path: Path) -> ExchangeReceiveScope:
         can_write=can_write,
         can_lookup_receipt=can_lookup_receipt,
         can_read_expense_snapshot=can_read_expense_snapshot,
+        can_read_itinerary_snapshot=can_read_itinerary_snapshot,
     )
 
 
@@ -258,6 +262,7 @@ async def _init_trip(
     expected_json: Path = DEFAULT_EXPECTED_JSON,
     context_out: Path | None = None,
     allow_expense_snapshot: bool = False,
+    allow_itinerary_snapshot: bool = False,
 ) -> dict[str, Any]:
     if os.path.islink(work_dir):
         raise ValueError(f"Refusing to use symlink work directory: {work_dir}")
@@ -360,6 +365,7 @@ async def _init_trip(
             "can_write": True,
             "can_lookup_receipt": True,
             "can_read_expense_snapshot": allow_expense_snapshot,
+            "can_read_itinerary_snapshot": allow_itinerary_snapshot,
         }
         _write_exclusive_bytes(
             scope_path,
@@ -777,6 +783,37 @@ async def _run_expense_snapshot(
         await conn.close()
 
 
+async def _run_itinerary_snapshot(
+    db_path: Path,
+    scope_path: Path,
+    *,
+    travel_id: str,
+    branch_id: str,
+    source_device_id: str,
+) -> dict[str, Any]:
+    """Read an authorized day-by-day read-only itinerary snapshot from an isolated handoff DB."""
+    resolved_db = _validate_handoff_database(db_path)
+    scope = _load_scope(scope_path)
+    if (
+        not scope.can_read_itinerary_snapshot
+        or source_device_id not in scope.authorized_devices
+        or (travel_id, branch_id) not in scope.authorized_targets
+    ):
+        return {"ok": False, "error": "unauthorized"}
+
+    conn = await create_connection(resolved_db)
+    try:
+        store = SessionStore(conn)
+        return await read_authorized_itinerary_snapshot(
+            store,
+            dataset_id=scope.dataset_id,
+            travel_id=travel_id,
+            branch_id=branch_id,
+        )
+    finally:
+        await conn.close()
+
+
 async def _outbound_status(db_path: Path, *, branch_id: str | None = None) -> dict[str, Any]:
     """Read persisted outbound operations (pending vs confirmed) on an isolated handoff DB."""
     resolved_db = _validate_handoff_database(db_path)
@@ -823,6 +860,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         default=False,
         help="Explicitly grant independent full-branch expense snapshot read in scope.json.",
+    )
+    init_p.add_argument(
+        "--allow-itinerary-snapshot",
+        action="store_true",
+        default=False,
+        help="Explicitly grant independent day-by-day itinerary snapshot read in scope.json.",
     )
 
     recv_p = sub.add_parser(
@@ -898,6 +941,16 @@ def main(argv: list[str] | None = None) -> int:
     snap_p.add_argument("--branch-id", required=True)
     snap_p.add_argument("--source-device-id", required=True)
 
+    itin_p = sub.add_parser(
+        "itinerary-snapshot",
+        help="Read an authorized day-by-day read-only itinerary snapshot for one branch.",
+    )
+    itin_p.add_argument("--database", type=Path, required=True)
+    itin_p.add_argument("--scope", type=Path, required=True)
+    itin_p.add_argument("--travel-id", required=True)
+    itin_p.add_argument("--branch-id", required=True)
+    itin_p.add_argument("--source-device-id", required=True)
+
     args = parser.parse_args(argv)
     try:
         if args.action == "init-trip":
@@ -908,6 +961,7 @@ def main(argv: list[str] | None = None) -> int:
                     device_id=args.device_id,
                     context_out=args.context_out,
                     allow_expense_snapshot=bool(args.allow_expense_snapshot),
+                    allow_itinerary_snapshot=bool(args.allow_itinerary_snapshot),
                 )
             )
             print(json.dumps(result, ensure_ascii=False))
@@ -971,6 +1025,19 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "expense-snapshot":
             result = asyncio.run(
                 _run_expense_snapshot(
+                    args.database,
+                    args.scope,
+                    travel_id=args.travel_id,
+                    branch_id=args.branch_id,
+                    source_device_id=args.source_device_id,
+                )
+            )
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+
+        if args.action == "itinerary-snapshot":
+            result = asyncio.run(
+                _run_itinerary_snapshot(
                     args.database,
                     args.scope,
                     travel_id=args.travel_id,
