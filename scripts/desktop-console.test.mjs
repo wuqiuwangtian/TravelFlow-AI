@@ -361,3 +361,225 @@ test('management UI defaults snapshot read OFF and supports explicit grant and r
   const itinChk3 = findAll(list, (n) => n.dataset?.itineraryCheckbox === 'dev-paired-1')[0];
   assert.equal(itinChk3.checked, false);
 });
+
+test('management UI selects target trip/branch, previews target before auth, and never auto-transfers old grants', async () => {
+  const posts = [];
+  const makeEl = (tag) => {
+    const listeners = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      className: '',
+      _text: '',
+      get textContent() { return this._text; },
+      set textContent(v) { this._text = String(v); if (this._text === '') this.children = []; },
+      value: '',
+      checked: false,
+      disabled: false,
+      hidden: false,
+      type: '',
+      dataset: {},
+      children: [],
+      appendChild(child) { this.children.push(child); return child; },
+      addEventListener(name, cb) { listeners.set(name, cb); },
+      focus() {},
+      click() { listeners.get('click')?.(); },
+      trigger(name) { listeners.get(name)?.(); },
+    };
+  };
+  const nodes = new Map();
+  const node = (id) => {
+    if (!nodes.has(id)) nodes.set(id, makeEl('div'));
+    return nodes.get(id);
+  };
+  const findAll = (root, pred, acc = []) => {
+    if (pred(root)) acc.push(root);
+    for (const c of root.children || []) findAll(c, pred, acc);
+    return acc;
+  };
+  const availableTrips = [
+    {
+      travel_id: '92ba6a148a17',
+      title: '北京三日游',
+      branches: [
+        { branch_id: 'f4f921d01f4e', title: '主方案', is_primary: true, head_revision_id: 'rev-bj-1', expense_count: 1, paid_cents: 8635, day_count: 3, pending_outbound_count: 0, confirmed_outbound_count: 0 },
+        { branch_id: '80a581ac74f9', title: '虚构备选', is_primary: false, head_revision_id: 'rev-bj-2', expense_count: 0, paid_cents: 0, day_count: 1, pending_outbound_count: 0, confirmed_outbound_count: 0 },
+      ],
+    },
+    {
+      travel_id: '7e4a9c2b10f5',
+      title: '杭州两日游',
+      branches: [
+        { branch_id: 'c2d8e1a4b709', title: '西湖主方案', is_primary: true, head_revision_id: 'rev-hz-1', expense_count: 1, paid_cents: 15000, day_count: 2, pending_outbound_count: 0, confirmed_outbound_count: 0 },
+        { branch_id: 'd9f1b3c5e812', title: '西溪备选', is_primary: false, head_revision_id: 'rev-hz-2', expense_count: 1, paid_cents: 4200, day_count: 1, pending_outbound_count: 0, confirmed_outbound_count: 0 },
+      ],
+    },
+  ];
+  const fixture = {
+    mode: 'windows-native',
+    preferences: {},
+    runtime: null,
+    sync: {
+      running: true,
+      windows_native: true,
+      backend_python_ready: true,
+      bind_candidates: ['127.0.0.1'],
+      config: { bind_host: '127.0.0.1', port: 18443, san_ips: [] },
+      lan_host: '127.0.0.1',
+      lan_port: 18443,
+      cert_sha256: 'c'.repeat(64),
+      exchange_enabled: true,
+      available_trips: availableTrips,
+      pairing: {
+        lan_host: '127.0.0.1',
+        lan_port: 18443,
+        cert_sha256: 'c'.repeat(64),
+        pairing_session_id: 'sess-bj',
+        pairing_code: '123456',
+        expires_at: '2026-12-03T12:00:00Z',
+        trip: { title: '北京三日游', branch_title: '主方案', travel_id: '92ba6a148a17', branch_id: 'f4f921d01f4e' },
+      },
+      pairing_json: '{}',
+      pending_requests: [],
+      devices: [
+        { device_id: 'dev-a', device_name: 'Phone A', status: 'active', paired_at: '2026-12-03T00:00:00Z', revoked_at: null },
+      ],
+      exchange_grants: [
+        {
+          paired_device_id: 'dev-a',
+          dataset_id: 'p3-d1-handoff-dataset',
+          source_device_id: 'biz-a',
+          travel_id: '92ba6a148a17',
+          branch_id: 'f4f921d01f4e',
+          travel_title: '北京三日游',
+          branch_title: '主方案',
+          can_write: 1,
+          can_lookup_receipt: 1,
+          can_read_expense_snapshot: 1,
+          can_read_itinerary_snapshot: 1,
+          granted_at: '2026-12-03T00:01:00Z',
+        },
+      ],
+      observed_source_devices: {},
+      trip: {
+        title: '北京三日游',
+        branch_title: '主方案',
+        dataset_id: 'p3-d1-handoff-dataset',
+        travel_id: '92ba6a148a17',
+        branch_id: 'f4f921d01f4e',
+        head_revision_id: 'rev-bj-1',
+        expense_count: 1,
+        paid_cents: 8635,
+        day_count: 3,
+        pending_outbound_count: 0,
+        confirmed_outbound_count: 0,
+        default_source_devices: [],
+        receipt_source_devices: [],
+      },
+    },
+  };
+  const context = vm.createContext({
+    document: {
+      getElementById: node,
+      querySelectorAll: () => [],
+      createElement: makeEl,
+      createTextNode: (text) => ({ nodeType: 3, textContent: text, children: [] }),
+      documentElement: { dataset: {} },
+      visibilityState: 'visible',
+      addEventListener() {},
+    },
+    window: { confirm: () => true, addEventListener() {} },
+    location: { hash: '#fixture' },
+    history: { replaceState() {} },
+    sessionStorage: { setItem() {} },
+    fetch: (path, options) => Promise.resolve().then(() => {
+      if (options?.method === 'POST') {
+        const body = JSON.parse(options.body);
+        posts.push({ path, body });
+        if (path === '/api/sync-select-target') {
+          const tripObj = availableTrips.find((t) => t.travel_id === body.travel_id);
+          const brObj = tripObj.branches.find((b) => b.branch_id === body.branch_id);
+          fixture.sync.trip = {
+            ...fixture.sync.trip,
+            title: tripObj.title,
+            branch_title: brObj.title,
+            travel_id: tripObj.travel_id,
+            branch_id: brObj.branch_id,
+            head_revision_id: brObj.head_revision_id,
+            expense_count: brObj.expense_count,
+            paid_cents: brObj.paid_cents,
+            day_count: brObj.day_count,
+          };
+          fixture.sync.pairing = null;
+        }
+        return response({ accepted: true });
+      }
+      return response(fixture);
+    }),
+    AbortController,
+    setInterval() {},
+    setTimeout: () => Symbol(),
+    clearTimeout() {},
+  });
+  vm.runInContext(source, context);
+  await tick();
+  await vm.runInContext('refresh()', context);
+
+  // 1. Target selector shows 2 trips & 2 branches for 北京三日游, and pre-auth target preview matches.
+  assert.equal(node('sync-target-box').hidden, false);
+  assert.equal(node('sync-trip-select').children.length, 2);
+  assert.equal(node('sync-branch-select').children.length, 2);
+  assert.match(node('sync-pair-target').textContent, /北京三日游 \/ 主方案/);
+  const list = node('sync-devices-list');
+  const preview1 = findAll(list, (n) => Boolean(n.dataset?.authorizeTarget))[0];
+  assert.ok(preview1, 'pre-auth target preview must render');
+  assert.match(preview1.textContent, /授权前核对目标：北京三日游 \/ 主方案/);
+  assert.equal(findAll(list, (n) => n.dataset?.targetMismatchWarn === 'true').length, 0);
+
+  // 2. Switch trip selector to 杭州两日游 and branch to 西溪备选, then apply target.
+  node('sync-trip-select').value = '7e4a9c2b10f5';
+  node('sync-trip-select').trigger('change');
+  assert.equal(node('sync-branch-select').children.length, 2);
+  assert.equal(node('sync-branch-select').value, 'c2d8e1a4b709');
+  node('sync-branch-select').value = 'd9f1b3c5e812';
+  node('sync-branch-select').trigger('change');
+  assert.equal(node('sync-apply-target').disabled, false);
+  node('sync-apply-target').click();
+  await tick();
+  await tick();
+  await tick();
+  assert.deepEqual(posts[0], {
+    path: '/api/sync-select-target',
+    body: { travel_id: '7e4a9c2b10f5', branch_id: 'd9f1b3c5e812' },
+  });
+
+  // 3. After switching target: preview updates to 杭州两日游 / 西溪备选, existing grant warns
+  //    that old grant did NOT auto-transfer, checkboxes reset to OFF, and button says 改绑至当前目标.
+  const preview2 = findAll(list, (n) => Boolean(n.dataset?.authorizeTarget))[0];
+  assert.match(preview2.textContent, /授权前核对目标：杭州两日游 \/ 西溪备选/);
+  const warn = findAll(list, (n) => n.dataset?.targetMismatchWarn === 'true')[0];
+  assert.ok(warn, 'mismatch warning must render when target differs from existing grant');
+  assert.match(warn.textContent, /切换目标不会自动转移旧授权/);
+  const snapChk = findAll(list, (n) => n.dataset?.snapshotCheckbox === 'dev-a')[0];
+  const itinChk = findAll(list, (n) => n.dataset?.itineraryCheckbox === 'dev-a')[0];
+  assert.equal(snapChk.checked, false, 'snapshot permission must NOT silently carry over to new target');
+  assert.equal(itinChk.checked, false, 'itinerary permission must NOT silently carry over to new target');
+  const authBtn = findAll(list, (n) => n.dataset?.action === 'sync-authorize')[0];
+  assert.equal(authBtn.textContent, '改绑至当前目标');
+
+  // 4. Clicking re-bind sends explicit travel_id + branch_id + unchecked permissions.
+  authBtn.click();
+  await tick();
+  await tick();
+  await tick();
+  assert.deepEqual(posts[1], {
+    path: '/api/sync-authorize',
+    body: {
+      device_id: 'dev-a',
+      source_device_id: 'biz-a',
+      travel_id: '7e4a9c2b10f5',
+      branch_id: 'd9f1b3c5e812',
+      can_read_expense_snapshot: false,
+      can_read_itinerary_snapshot: false,
+    },
+  });
+});

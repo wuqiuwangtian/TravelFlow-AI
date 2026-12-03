@@ -4,6 +4,7 @@ import json
 import os
 import secrets
 import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -691,6 +692,624 @@ class ConsoleTests(unittest.TestCase):
         )
         self.assertEqual(st_rev2, 403)
         self.assertEqual(res_rev2["error"], "device_revoked")
+
+    @unittest.skipUnless(
+        sync_backend_python() is not None,
+        "backend .venv python not available for LAN sync subprocess",
+    )
+    def test_console_multi_trip_selection_scope_isolation_and_no_auto_transfer(self):
+        """Multi-trip / multi-branch isolated selection, scope isolation, and no auto-transfer.
+
+        Verifies end-to-end against real desktop console + HTTPS sync subprocess + reference client:
+        1. Two fictional trips (北京三日游 + 杭州两日游) with 4 branches appear in console state.
+        2. Device A authorized on 北京三日游 / 主方案 reads ONLY that branch; cross-trip is 403.
+        3. Switching console target to 杭州两日游 / 西湖主方案 invalidates old pairing bundle,
+           persists selection, and NEVER auto-transfers Device A's grant or pending outbound patch.
+        4. Device B paired & authorized on 杭州两日游 / 西湖主方案 reads ONLY that branch, cannot
+           write/lookup 北京三日游, and receives ZERO pending outbound patches from 北京三日游.
+        5. Re-binding Device A to 杭州两日游 / 西溪备选 isolates Device A to 西溪备选 only:
+           its old pending expense.create/receipt.lookup for 北京三日游 is 403 and its old pending
+           outbound expense.patch from 北京三日游 is NOT delivered or confirmable.
+        6. Selected target persists across service restart and full console close/reopen.
+        """
+        backend_py = sync_backend_python()
+        assert backend_py is not None
+        handoff_script = (
+            Path(__file__).resolve().parents[2] / "backend" / "scripts" / "exchange_trip_handoff.py"
+        )
+
+        record = open_console(self.folder, browser=False)
+        console_request(record, "/api/sync-start", {"bind_host": "127.0.0.1", "port": 0})
+        snap = self._wait_idle(record)
+        self.assertIsNone(snap["error"])
+        sync = snap["sync"]
+        host = sync["lan_host"]
+        port = sync["lan_port"]
+        pin = sync["cert_sha256"]
+        trip_db = self.folder / "lan-sync" / "trip" / "travel.sqlite"
+
+        # Seed deterministic 2nd fictional trip (杭州两日游: 西湖主方案 + 西溪备选).
+        seeded = subprocess.run(
+            [
+                str(backend_py),
+                str(handoff_script),
+                "add-second-fictional-trip",
+                "--database",
+                str(trip_db),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        seed_info = json.loads(seeded.stdout)
+        self.assertTrue(seed_info["ok"])
+        hz = seed_info["second_trip"]
+        hz_travel_id = hz["travel_id"]
+        hz_main_branch_id = hz["main_branch_id"]
+        hz_fork_branch_id = hz["fork_branch_id"]
+
+        # Console state lists 2 trips & 4 branches; default selection stays on 北京三日游 / 主方案.
+        snap = console_request(record, "/api/state")
+        avail = snap["sync"]["available_trips"]
+        self.assertEqual(len(avail), 2)
+        self.assertEqual(sum(len(t["branches"]) for t in avail), 4)
+        bj_trip = snap["sync"]["trip"]
+        bj_travel_id = bj_trip["travel_id"]
+        bj_main_branch_id = bj_trip["branch_id"]
+        dataset_id = bj_trip["dataset_id"]
+        self.assertEqual(bj_trip["title"], "北京三日游")
+        self.assertEqual(bj_trip["branch_title"], "主方案")
+
+        def pair_device(device_id: str, device_name: str, pairing_bundle: dict) -> dict[str, str]:
+            nonce = secrets.token_hex(12)
+            st_req, req = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/pair/request",
+                expected_cert_sha256=pin,
+                body={
+                    "pairing_session_id": pairing_bundle["pairing_session_id"],
+                    "pairing_code": pairing_bundle["pairing_code"],
+                    "device_id": device_id,
+                    "device_name": device_name,
+                    "client_nonce": nonce,
+                },
+            )
+            self.assertEqual(st_req, 200)
+            sas = compute_sas_code(
+                pairing_code=pairing_bundle["pairing_code"],
+                cert_sha256=pin,
+                pairing_session_id=pairing_bundle["pairing_session_id"],
+                device_id=device_id,
+                client_nonce=nonce,
+                server_nonce=req["server_nonce"],
+            )
+            console_request(
+                record,
+                "/api/sync-approve",
+                {"request_id": req["request_id"], "sas_code": sas},
+            )
+            st_approve = self._wait_idle(record)
+            self.assertIsNone(st_approve["error"])
+            st_done, done = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/pair/complete",
+                expected_cert_sha256=pin,
+                body={
+                    "request_id": req["request_id"],
+                    "device_id": device_id,
+                    "client_nonce": nonce,
+                    "sas_code": sas,
+                },
+            )
+            self.assertEqual(st_done, 200)
+            return {
+                "Authorization": f"Bearer {done['device_token']}",
+                "X-Device-Id": device_id,
+            }
+
+        # 1. Pair Device A on 北京三日游 / 主方案 and explicitly authorize with both read snapshots.
+        pairing_bj = snap["sync"]["pairing"]
+        self.assertEqual(pairing_bj["trip"]["travel_id"], bj_travel_id)
+        self.assertEqual(pairing_bj["trip"]["branch_id"], bj_main_branch_id)
+        self.assertEqual(pairing_bj["trip"]["branch_title"], "主方案")
+        dev_a_id = "paired-multi-dev-a"
+        biz_a_id = "biz-multi-phone-a"
+        headers_a = pair_device(dev_a_id, "Multi Trip Phone A", pairing_bj)
+
+        console_request(
+            record,
+            "/api/sync-authorize",
+            {
+                "device_id": dev_a_id,
+                "source_device_id": biz_a_id,
+                "travel_id": bj_travel_id,
+                "branch_id": bj_main_branch_id,
+                "can_read_expense_snapshot": True,
+                "can_read_itinerary_snapshot": True,
+            },
+        )
+        snap = self._wait_idle(record)
+        self.assertIsNone(snap["error"])
+
+        # Device A reads ONLY 北京三日游 / 主方案.
+        st_a_exp, res_a_exp = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/expense-snapshot",
+            expected_cert_sha256=pin,
+            headers=headers_a,
+        )
+        self.assertEqual(st_a_exp, 200)
+        self.assertEqual(res_a_exp["snapshot"]["travel_id"], bj_travel_id)
+        self.assertEqual(res_a_exp["snapshot"]["branch_id"], bj_main_branch_id)
+        self.assertEqual(res_a_exp["snapshot"]["ledger_summary"]["paid_cents"], 8635)
+
+        st_a_it, res_a_it = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/itinerary-snapshot",
+            expected_cert_sha256=pin,
+            headers=headers_a,
+        )
+        self.assertEqual(st_a_it, 200)
+        self.assertEqual(res_a_it["snapshot"]["travel_id"], bj_travel_id)
+        self.assertEqual(res_a_it["snapshot"]["branch_id"], bj_main_branch_id)
+        self.assertEqual([d["day"] for d in res_a_it["snapshot"]["days"]], [1, 2, 3])
+
+        # Device A submits one expense on 北京三日游 / 主方案, then desktop edits it to enqueue
+        # a REAL pending outbound expense.patch for Device A on 北京三日游 / 主方案.
+        bj_create_raw = json.dumps(
+            {
+                "profile": "p1-host-control-1",
+                "kind": "expense.create",
+                "operation": {
+                    "dataset_id": dataset_id,
+                    "source_device_id": biz_a_id,
+                    "operation_id": "op-multi-bj-1",
+                },
+                "target": {
+                    "travel_id": bj_travel_id,
+                    "branch_id": bj_main_branch_id,
+                    "entity_id": "bj-metro-multi-1",
+                },
+                "expected_revision_id": bj_trip["head_revision_id"],
+                "payload": {
+                    "title": "北京地铁",
+                    "amount_cents": 1723,
+                    "currency": "CNY",
+                    "paid_on": None,
+                    "category": "transport",
+                    "day": None,
+                    "activity_id": None,
+                    "notes": "多旅范围实测",
+                    "receipt_ids": [],
+                    "allow_shared_receipts": False,
+                    "budget_item_id": None,
+                    "settles_budget": False,
+                },
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        st_ac, res_ac = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-create",
+            expected_cert_sha256=pin,
+            raw_body=bj_create_raw,
+            headers=headers_a,
+        )
+        self.assertEqual(st_ac, 200)
+        bj_v_created = res_ac["receipt"]["result_revision_id"]
+
+        edited = subprocess.run(
+            [
+                str(backend_py),
+                str(handoff_script),
+                "edit-expense",
+                "--database",
+                str(trip_db),
+                "--version-id",
+                bj_v_created,
+                "--expense-id",
+                "bj-metro-multi-1",
+                "--amount",
+                "21.50",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        edit_info = json.loads(edited.stdout)
+        self.assertTrue(edit_info["ok"])
+
+        # Cross-trip write attempt from Device A targeting 杭州两日游 MUST be 403 unauthorized.
+        hz_cross_create_raw = json.dumps(
+            {
+                "profile": "p1-host-control-1",
+                "kind": "expense.create",
+                "operation": {
+                    "dataset_id": dataset_id,
+                    "source_device_id": biz_a_id,
+                    "operation_id": "op-multi-cross-1",
+                },
+                "target": {
+                    "travel_id": hz_travel_id,
+                    "branch_id": hz_main_branch_id,
+                    "entity_id": "hz-cross-1",
+                },
+                "expected_revision_id": hz["main_revision_id"],
+                "payload": {
+                    "title": "跨旅越权测试",
+                    "amount_cents": 500,
+                    "currency": "CNY",
+                    "paid_on": None,
+                    "category": "other",
+                    "day": None,
+                    "activity_id": None,
+                    "notes": None,
+                    "receipt_ids": [],
+                    "allow_shared_receipts": False,
+                    "budget_item_id": None,
+                    "settles_budget": False,
+                },
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        st_cross, res_cross = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-create",
+            expected_cert_sha256=pin,
+            raw_body=hz_cross_create_raw,
+            headers=headers_a,
+        )
+        self.assertEqual(st_cross, 403)
+        self.assertEqual(res_cross["error"], "unauthorized")
+
+        # Invalid/mismatched target selection and authorization are cleanly rejected.
+        console_request(
+            record,
+            "/api/sync-select-target",
+            {"travel_id": hz_travel_id, "branch_id": bj_main_branch_id},
+        )
+        snap_bad = self._wait_idle(record)
+        self.assertIn("不存在于当前隔离副本中", snap_bad["error"] or "")
+
+        console_request(
+            record,
+            "/api/sync-authorize",
+            {
+                "device_id": dev_a_id,
+                "source_device_id": biz_a_id,
+                "travel_id": hz_travel_id,
+                "branch_id": bj_main_branch_id,
+            },
+        )
+        snap_bad_auth = self._wait_idle(record)
+        self.assertIn("不存在于当前隔离副本中", snap_bad_auth["error"] or "")
+
+        # 2. Switch console target to 杭州两日游 / 西湖主方案.
+        #    Old pairing bundle MUST be invalidated; Device A's grant MUST NOT auto-transfer!
+        console_request(
+            record,
+            "/api/sync-select-target",
+            {"travel_id": hz_travel_id, "branch_id": hz_main_branch_id},
+        )
+        snap = self._wait_idle(record)
+        self.assertIsNone(snap["error"])
+        self.assertIsNone(snap["sync"]["pairing"])
+        self.assertEqual(snap["sync"]["trip"]["travel_id"], hz_travel_id)
+        self.assertEqual(snap["sync"]["trip"]["branch_id"], hz_main_branch_id)
+        self.assertEqual(snap["sync"]["trip"]["title"], "杭州两日游")
+        self.assertEqual(snap["sync"]["trip"]["branch_title"], "西湖主方案")
+        self.assertEqual(snap["sync"]["trip"]["paid_cents"], 15000)
+        self.assertEqual(snap["sync"]["trip"]["day_count"], 2)
+
+        # Device A's existing grant STILL points to 北京三日游 / 主方案, and Device A STILL reads
+        # 北京三日游 / 主方案 and still sees its pending 北京三日游 outbound patch!
+        grant_a = snap["sync"]["exchange_grants"][0]
+        self.assertEqual(grant_a["travel_id"], bj_travel_id)
+        self.assertEqual(grant_a["branch_id"], bj_main_branch_id)
+        self.assertEqual(grant_a["travel_title"], "北京三日游")
+        self.assertEqual(grant_a["branch_title"], "主方案")
+
+        st_a_after_sw, res_a_after_sw = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/expense-snapshot",
+            expected_cert_sha256=pin,
+            headers=headers_a,
+        )
+        self.assertEqual(st_a_after_sw, 200)
+        self.assertEqual(res_a_after_sw["snapshot"]["travel_id"], bj_travel_id)
+        self.assertEqual(res_a_after_sw["snapshot"]["branch_id"], bj_main_branch_id)
+
+        st_a_pull_bj, res_a_pull_bj = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-patch/pull",
+            expected_cert_sha256=pin,
+            raw_body=b"{}",
+            headers=headers_a,
+        )
+        self.assertEqual(st_a_pull_bj, 200)
+        self.assertEqual(len(res_a_pull_bj["items"]), 1)
+        bj_outbound_item = res_a_pull_bj["items"][0]
+        bj_outbound_cmd = json.loads(bj_outbound_item["raw_command_json"])
+        self.assertEqual(bj_outbound_cmd["target"]["travel_id"], bj_travel_id)
+        self.assertEqual(bj_outbound_cmd["target"]["branch_id"], bj_main_branch_id)
+        # Deliberately leave this outbound patch UNCONFIRMED so we can test re-binding isolation!
+
+        # 3. Open new pairing for 杭州两日游 / 西湖主方案, pair & authorize Device B.
+        console_request(record, "/api/sync-open-pairing", {})
+        snap = self._wait_idle(record)
+        self.assertIsNone(snap["error"])
+        pairing_hz = snap["sync"]["pairing"]
+        self.assertEqual(pairing_hz["trip"]["travel_id"], hz_travel_id)
+        self.assertEqual(pairing_hz["trip"]["branch_id"], hz_main_branch_id)
+        self.assertEqual(pairing_hz["trip"]["title"], "杭州两日游")
+        self.assertEqual(pairing_hz["trip"]["branch_title"], "西湖主方案")
+
+        dev_b_id = "paired-multi-dev-b"
+        biz_b_id = "biz-multi-phone-b"
+        headers_b = pair_device(dev_b_id, "Multi Trip Phone B", pairing_hz)
+        console_request(
+            record,
+            "/api/sync-authorize",
+            {
+                "device_id": dev_b_id,
+                "source_device_id": biz_b_id,
+                "travel_id": hz_travel_id,
+                "branch_id": hz_main_branch_id,
+                "can_read_expense_snapshot": True,
+                "can_read_itinerary_snapshot": True,
+            },
+        )
+        snap = self._wait_idle(record)
+        self.assertIsNone(snap["error"])
+
+        # Device B reads ONLY 杭州两日游 / 西湖主方案 (15000 cents, 2 days incl. empty Day 2,
+        # zero 北京三日游 / zero 西溪备选 leakage).
+        st_b_exp, res_b_exp = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/expense-snapshot",
+            expected_cert_sha256=pin,
+            headers=headers_b,
+        )
+        self.assertEqual(st_b_exp, 200)
+        self.assertEqual(res_b_exp["snapshot"]["travel_id"], hz_travel_id)
+        self.assertEqual(res_b_exp["snapshot"]["branch_id"], hz_main_branch_id)
+        self.assertEqual(res_b_exp["snapshot"]["ledger_summary"]["paid_cents"], 15000)
+        self.assertEqual(
+            [e["id"] for e in res_b_exp["snapshot"]["expenses"]],
+            ["hz-westlake-boat"],
+        )
+
+        st_b_it, res_b_it = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/itinerary-snapshot",
+            expected_cert_sha256=pin,
+            headers=headers_b,
+        )
+        self.assertEqual(st_b_it, 200)
+        self.assertEqual(res_b_it["snapshot"]["travel_id"], hz_travel_id)
+        self.assertEqual(res_b_it["snapshot"]["branch_id"], hz_main_branch_id)
+        self.assertEqual([d["day"] for d in res_b_it["snapshot"]["days"]], [1, 2])
+        self.assertEqual(res_b_it["snapshot"]["days"][1]["activities"], [])
+
+        # Device B cannot write to 北京三日游 and pulls ZERO pending outbound patches.
+        st_b_cross, res_b_cross = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-create",
+            expected_cert_sha256=pin,
+            raw_body=bj_create_raw.replace(biz_a_id.encode(), biz_b_id.encode()),
+            headers=headers_b,
+        )
+        self.assertEqual(st_b_cross, 403)
+        self.assertEqual(res_b_cross["error"], "unauthorized")
+
+        st_b_pull, res_b_pull = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-patch/pull",
+            expected_cert_sha256=pin,
+            raw_body=b"{}",
+            headers=headers_b,
+        )
+        self.assertEqual(st_b_pull, 200)
+        self.assertEqual(res_b_pull["items"], [])
+
+        # 4. Switch target to 杭州两日游 / 西溪备选 and explicitly re-bind Device A.
+        #    Verify old pending mobile ops & old pending desktop outbound patches from 北京三日游
+        #    are NEVER misdelivered or accepted under the new target!
+        console_request(
+            record,
+            "/api/sync-select-target",
+            {"travel_id": hz_travel_id, "branch_id": hz_fork_branch_id},
+        )
+        snap = self._wait_idle(record)
+        self.assertIsNone(snap["error"])
+        self.assertEqual(snap["sync"]["trip"]["branch_title"], "西溪备选")
+
+        console_request(
+            record,
+            "/api/sync-authorize",
+            {
+                "device_id": dev_a_id,
+                "source_device_id": biz_a_id,
+                "travel_id": hz_travel_id,
+                "branch_id": hz_fork_branch_id,
+                "can_read_expense_snapshot": True,
+                "can_read_itinerary_snapshot": True,
+            },
+        )
+        snap = self._wait_idle(record)
+        self.assertIsNone(snap["error"])
+
+        # Device A now reads ONLY 杭州两日游 / 西溪备选 (4200 cents, 1 day).
+        st_a_fork, res_a_fork = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/expense-snapshot",
+            expected_cert_sha256=pin,
+            headers=headers_a,
+        )
+        self.assertEqual(st_a_fork, 200)
+        self.assertEqual(res_a_fork["snapshot"]["travel_id"], hz_travel_id)
+        self.assertEqual(res_a_fork["snapshot"]["branch_id"], hz_fork_branch_id)
+        self.assertEqual(res_a_fork["snapshot"]["ledger_summary"]["paid_cents"], 4200)
+        self.assertEqual(
+            [e["id"] for e in res_a_fork["snapshot"]["expenses"]],
+            ["hz-xixi-tea"],
+        )
+
+        st_a_fork_it, res_a_fork_it = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/itinerary-snapshot",
+            expected_cert_sha256=pin,
+            headers=headers_a,
+        )
+        self.assertEqual(st_a_fork_it, 200)
+        self.assertEqual([d["day"] for d in res_a_fork_it["snapshot"]["days"]], [1])
+
+        # Device A's OLD pending mobile create & receipt lookup for 北京三日游 are rejected (403)!
+        bj_old_pending_create = json.dumps(
+            {
+                "profile": "p1-host-control-1",
+                "kind": "expense.create",
+                "operation": {
+                    "dataset_id": dataset_id,
+                    "source_device_id": biz_a_id,
+                    "operation_id": "op-multi-bj-queued-before-rebind",
+                },
+                "target": {
+                    "travel_id": bj_travel_id,
+                    "branch_id": bj_main_branch_id,
+                    "entity_id": "bj-queued-1",
+                },
+                "expected_revision_id": bj_v_created,
+                "payload": {
+                    "title": "旧待发北京消费",
+                    "amount_cents": 990,
+                    "currency": "CNY",
+                    "paid_on": None,
+                    "category": "food",
+                    "day": None,
+                    "activity_id": None,
+                    "notes": None,
+                    "receipt_ids": [],
+                    "allow_shared_receipts": False,
+                    "budget_item_id": None,
+                    "settles_budget": False,
+                },
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        st_old_c, res_old_c = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-create",
+            expected_cert_sha256=pin,
+            raw_body=bj_old_pending_create,
+            headers=headers_a,
+        )
+        self.assertEqual(st_old_c, 403)
+        self.assertEqual(res_old_c["error"], "unauthorized")
+
+        bj_old_lookup = json.dumps(
+            {
+                "profile": "p1-host-query-1",
+                "kind": "receipt.lookup",
+                "operation": {
+                    "dataset_id": dataset_id,
+                    "source_device_id": biz_a_id,
+                    "operation_id": "op-multi-bj-1",
+                },
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        st_old_l, res_old_l = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/receipt-lookup",
+            expected_cert_sha256=pin,
+            raw_body=bj_old_lookup,
+            headers=headers_a,
+        )
+        self.assertEqual(st_old_l, 403)
+        self.assertEqual(res_old_l["error"], "unauthorized")
+
+        # Device A's OLD pending outbound patch from 北京三日游 MUST NOT be pulled or confirmable!
+        st_a_pull_fork, res_a_pull_fork = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-patch/pull",
+            expected_cert_sha256=pin,
+            raw_body=b"{}",
+            headers=headers_a,
+        )
+        self.assertEqual(st_a_pull_fork, 200)
+        self.assertEqual(res_a_pull_fork["items"], [])
+
+        st_a_confirm_old, res_a_confirm_old = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-patch/confirm",
+            expected_cert_sha256=pin,
+            body={
+                "ok": True,
+                "receipt": {
+                    "operation": {
+                        "dataset_id": bj_outbound_item["dataset_id"],
+                        "source_device_id": bj_outbound_item["source_device_id"],
+                        "operation_id": bj_outbound_item["operation_id"],
+                    }
+                },
+            },
+            headers=headers_a,
+        )
+        self.assertEqual(st_a_confirm_old, 403)
+        self.assertEqual(res_a_confirm_old["error"], "unauthorized")
+
+        # 5. Selected target persists across sync service restart AND full console reopen.
+        console_request(record, "/api/sync-stop", {})
+        self._wait_idle(record)
+        close_console(self.folder)
+        record2 = open_console(self.folder, browser=False)
+        snap2 = console_request(record2, "/api/state")
+        self.assertEqual(snap2["sync"]["trip"]["travel_id"], hz_travel_id)
+        self.assertEqual(snap2["sync"]["trip"]["branch_id"], hz_fork_branch_id)
+        self.assertEqual(snap2["sync"]["trip"]["branch_title"], "西溪备选")
+        console_request(record2, "/api/sync-start", {})
+        snap2 = self._wait_idle(record2)
+        self.assertIsNone(snap2["error"])
+        self.assertEqual(snap2["sync"]["pairing"]["trip"]["travel_id"], hz_travel_id)
+        self.assertEqual(snap2["sync"]["pairing"]["trip"]["branch_id"], hz_fork_branch_id)
+        self.assertEqual(snap2["sync"]["pairing"]["trip"]["branch_title"], "西溪备选")
 
 
 if __name__ == "__main__":

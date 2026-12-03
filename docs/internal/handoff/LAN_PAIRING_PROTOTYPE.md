@@ -436,7 +436,7 @@ Set-Location "<WIN_REPO>\backend"
 
 ## 6. 桌面可视管理界面接入（2026-11-27）
 
-现有本机可视管理入口（[console.py](../../../desktop/console.py)、[lan_sync.py](../../../desktop/lan_sync.py)、[index.html](../../../desktop/ui/index.html)、[console.js](../../../desktop/ui/console.js)）已接入隔离测试旅行的同步服务管理，管理 API 升级至 `CONSOLE_VERSION = 10`（新增独立消费快照与按天行程快照读取授权的授予与撤销；升级前需先通过原管理页或 `python -m desktop console-stop` 停止旧版管理器）。
+现有本机可视管理入口（[console.py](../../../desktop/console.py)、[lan_sync.py](../../../desktop/lan_sync.py)、[index.html](../../../desktop/ui/index.html)、[console.js](../../../desktop/ui/console.js)）已接入隔离测试旅行的同步服务管理，管理 API 升级至 `CONSOLE_VERSION = 11`（新增隔离副本目标旅行／分支选择与授权前目标预览；升级前需先通过原管理页或 `python -m desktop console-stop` 停止旧版管理器）。
 
 ### 6.1 隔离与安全边界
 
@@ -464,10 +464,10 @@ Set-Location "<WIN_REPO>\backend"
 - **自动化回归复跑**：
 
 ```sh
-# JS 管理页状态与断连回归（5 passed）
+# JS 管理页状态与断连回归
 node --test scripts/desktop-console.test.mjs
 
-# 桌面管理控制台全链路回归（Linux / WSL）
+# 桌面管理控制台全链路回归（含单旅与双旅多分支选旅隔离，Linux / WSL）
 TRAVELFLOW_SYNC_PYTHON=backend/.venv/bin/python python3 -m unittest desktop.tests.test_console -v
 ```
 
@@ -476,3 +476,28 @@ TRAVELFLOW_SYNC_PYTHON=backend/.venv/bin/python python3 -m unittest desktop.test
 $env:TRAVELFLOW_SYNC_PYTHON = "$env:TEMP\travelflow-win-py313-venv\Scripts\python.exe"
 & $env:TRAVELFLOW_SYNC_PYTHON -m unittest desktop.tests.test_console -v
 ```
+
+## 7. 隔离副本多旅行／多分支选择与跨端兼容边界（2026-12-03）
+
+### 7.1 各入口目标旅行／分支来源核对
+
+| 环节 / 接口 | 目标 `(travel_id, branch_id)` 权威来源 | 切换管理页选旅后的行为 |
+| --- | --- | --- |
+| 管理页「目标旅行与分支」与 `/api/sync-select-target` | 实时只读扫描隔离库 `sessions`（`archived = 0`）与 `branches`；所选目标持久化在 `sync-config.json`（`selected_travel_id`、`selected_branch_id`），缺省沿用单旅 `context.json`（保留既有单旅联验路径） | 仅更新后续配对资料与待授权目标；立即失效指向旧目标的内存配对资料，**不修改 `pairing.sqlite` 中任何既有 `device_exchange_grants`** |
+| 配对资料 JSON（`bundle.trip`） | `LanSyncManager._build_pairing_bundle` 取当前选中的 `(travel_id, branch_id)`，填充真实 `title`、可选 `branch_title`、`dataset_id`、`travel_id`、`branch_id` 与该分支最新 `current_revision_id` | 切换后需重新生成配对资料；旧手机已有配对凭据不受影响 |
+| 桌面设备授权（`/api/sync-authorize` → `/control/devices/bind-exchange`） | 显式校验所选 `(travel_id, branch_id)` 存在于隔离库后写入 `device_exchange_grants`；管理页授权前明示目标旅行名称、分支名称与 ID | 若设备原已授权其他旅行／分支，页面显式提示「旧授权不会自动转移」且按钮变为「改绑至当前目标」，改绑时快照／行程读取权限默认重置为关闭 |
+| `POST /exchange/expense-create` 与 `POST /exchange/receipt-lookup` | 仅取服务端 `device_exchange_grants` 绑定的 `(travel_id, branch_id)` 构造 `ExchangeReceiveScope` | 发往其他旅行／分支的旧待发或越权请求一律返回 `403 unauthorized`，零写入且不泄露原旅行回执 |
+| `POST /exchange/expense-patch/pull` 与 `/confirm` | 仅按服务端 `device_exchange_grants` 的 `(dataset_id, travel_id, branch_id)` 过滤并校验原新增归属 | 原旅行未确认的待发更正绝不会被另一旅行／分支的授权领取或确认 |
+| `GET /exchange/expense-snapshot` 与 `GET /exchange/itinerary-snapshot` | 仅取服务端 `device_exchange_grants` 绑定的 `(travel_id, branch_id)` 与各自独立权限位，拒绝查询参数（`404`） | 手机只能读取当前授权命中的单一旅行分支，其他旅行／分支数据零混入 |
+| `GET /trip/fictional`（早期纯配对原型接口） | 固定读取 `desktop/tests/fixtures/d1/expected.json`（保留既有配对单元测试兼容，不用于业务交换） | 不随选旅改变 |
+
+### 7.2 跨端与配对协议兼容边界
+
+- **向后兼容（无需修改冻结契约与现有单旅 APK）**：
+  1. 既有冻结包（`travelflow.expense-create 0.1.0`）与两类快照候选（`expense-snapshot-candidate`、`itinerary-day-snapshot-candidate`）字节零变更。
+  2. 默认 `init-trip` 与管理页首次启动仍初始化单趟 `北京三日游 / 主方案`，保留完整单旅联验路径；双旅多分支隔离样例通过显式 `exchange_trip_handoff.py init-trip --with-second-trip` 或 `add-second-fictional-trip --database <隔离库>` 生成，不触碰日常库。
+  3. 配对资料 `bundle.trip` 保留全部既有字段（`title`、`dataset_id`、`travel_id`、`branch_id`、`current_revision_id`），仅新增可选字段 `branch_title`（既有移动客户端可继续按原字段解析；若需在手机配对确认页展示分支名称，可选择读取 `trip.branch_title`）。
+- **需两端后续评审的移动端边界**：
+  1. 当前 `device_exchange_grants` 按 `paired_device_id` 维持**单设备单一活跃旅行／分支授权**；当前 Android 试用版（`1cb57ff`）本机亦仅绑定单个 `(travel_id, branch_id)` 并在快照返回异旅行／异分支时主动拒绝覆盖缓存。
+  2. 因此，在移动侧尚未实现多旅行切换前，若要将同一部手机切换到另一旅行或分支，应使用新目标的配对资料重新绑定（或在移动下一阶段引入多旅行绑定／只读 `GET /exchange/scope` 授权目标查询接口后再评审改绑体验）。
+  3. 日常个人旅行库接入仍不在本阶段范围内，须单独评审备份恢复与误选防护后再开放。

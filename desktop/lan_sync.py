@@ -313,6 +313,124 @@ def _read_trip_ledger_summary(trip_db: Path, branch_id: str) -> dict[str, Any] |
         return None
 
 
+def _read_available_trips(trip_db: Path) -> list[dict[str, Any]]:
+    """Read all non-archived trips and branches with head ledger/day summaries (read-only)."""
+    if not trip_db.is_file():
+        return []
+    try:
+        with closing(
+            sqlite3.connect(f"{trip_db.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+        ) as db:
+            db.row_factory = sqlite3.Row
+            tables = {
+                row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")
+            }
+            has_outbound = "exchange_outbound_operations" in tables
+            sessions = db.execute(
+                "SELECT id, title FROM sessions WHERE archived = 0 ORDER BY created_at, id"
+            ).fetchall()
+            trips: list[dict[str, Any]] = []
+            for sess in sessions:
+                travel_id = str(sess["id"])
+                branch_rows = db.execute(
+                    "SELECT id, title, is_primary FROM branches "
+                    "WHERE session_id = ? ORDER BY is_primary DESC, created_at, id",
+                    (travel_id,),
+                ).fetchall()
+                branches: list[dict[str, Any]] = []
+                for br in branch_rows:
+                    branch_id = str(br["id"])
+                    head = db.execute(
+                        "SELECT v.id, v.seq, p.itinerary FROM versions v "
+                        "JOIN plans p ON p.version_id = v.id "
+                        "WHERE v.branch_id = ? ORDER BY v.seq DESC LIMIT 1",
+                        (branch_id,),
+                    ).fetchone()
+                    if head is None:
+                        continue
+                    itinerary_obj = json.loads(head["itinerary"] or "{}")
+                    expenses = (
+                        itinerary_obj.get("expenses") if isinstance(itinerary_obj, dict) else []
+                    ) or []
+                    days = (
+                        itinerary_obj.get("days") if isinstance(itinerary_obj, dict) else []
+                    ) or []
+                    paid_cents = sum(int(item.get("amount_cents", 0)) for item in expenses)
+                    pending_outbound = 0
+                    confirmed_outbound = 0
+                    if has_outbound:
+                        ob_rows = db.execute(
+                            "SELECT delivery_state FROM exchange_outbound_operations "
+                            "WHERE branch_id = ?",
+                            (branch_id,),
+                        ).fetchall()
+                        pending_outbound = sum(
+                            1 for r in ob_rows if r["delivery_state"] != "confirmed"
+                        )
+                        confirmed_outbound = sum(
+                            1 for r in ob_rows if r["delivery_state"] == "confirmed"
+                        )
+                    branches.append(
+                        {
+                            "branch_id": branch_id,
+                            "title": str(br["title"]),
+                            "is_primary": bool(br["is_primary"]),
+                            "head_revision_id": str(head["id"]),
+                            "revision_seq": int(head["seq"]),
+                            "expense_count": len(expenses),
+                            "paid_cents": paid_cents,
+                            "day_count": len(days),
+                            "pending_outbound_count": pending_outbound,
+                            "confirmed_outbound_count": confirmed_outbound,
+                        }
+                    )
+                if branches:
+                    trips.append(
+                        {
+                            "travel_id": travel_id,
+                            "title": str(sess["title"]),
+                            "branches": branches,
+                        }
+                    )
+            return trips
+    except (sqlite3.Error, ValueError, TypeError):
+        return []
+
+
+def _find_trip_branch(
+    available_trips: list[dict[str, Any]], travel_id: str | None, branch_id: str | None
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    if not travel_id or not branch_id:
+        return None
+    for trip in available_trips:
+        if trip["travel_id"] == travel_id:
+            for branch in trip["branches"]:
+                if branch["branch_id"] == branch_id:
+                    return trip, branch
+    return None
+
+
+def _resolve_selected_target(
+    available_trips: list[dict[str, Any]],
+    cfg: dict[str, Any],
+    ctx: dict[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    found = _find_trip_branch(
+        available_trips, cfg.get("selected_travel_id"), cfg.get("selected_branch_id")
+    )
+    if found is not None:
+        return found
+    if ctx is not None:
+        found = _find_trip_branch(
+            available_trips, str(ctx.get("travel_id") or ""), str(ctx.get("branch_id") or "")
+        )
+        if found is not None:
+            return found
+    if available_trips and available_trips[0]["branches"]:
+        return available_trips[0], available_trips[0]["branches"][0]
+    return None
+
+
 class LanSyncManager:
     """Manage the isolated-trip foreground lan_pairing server from desktop.console."""
 
@@ -331,22 +449,48 @@ class LanSyncManager:
     def _load_config(self) -> dict[str, Any]:
         candidates = detect_bind_addresses()
         default_host = candidates[0] if (mode() == "windows-native" and candidates) else "127.0.0.1"
-        default = {"bind_host": default_host, "port": 0, "san_ips": []}
+        default: dict[str, Any] = {
+            "bind_host": default_host,
+            "port": 0,
+            "san_ips": [],
+            "selected_travel_id": None,
+            "selected_branch_id": None,
+        }
         if not self.config_path.is_file():
             return default
         try:
             saved = json.loads(self.config_path.read_text(encoding="utf-8"))
             if not isinstance(saved, dict):
                 return default
+            sel_tid = saved.get("selected_travel_id")
+            sel_bid = saved.get("selected_branch_id")
             return {
                 "bind_host": _validate_ipv4(
                     saved.get("bind_host", default_host), field_name="监听地址"
                 ),
                 "port": _validate_port(saved.get("port", 0)),
                 "san_ips": _parse_san_ips(saved.get("san_ips", [])),
+                "selected_travel_id": (
+                    sel_tid.strip() if isinstance(sel_tid, str) and sel_tid.strip() else None
+                ),
+                "selected_branch_id": (
+                    sel_bid.strip() if isinstance(sel_bid, str) and sel_bid.strip() else None
+                ),
             }
         except (OSError, ValueError, TypeError):
             return default
+
+    def _save_config(self, cfg: dict[str, Any]) -> None:
+        write_json(
+            self.config_path,
+            {
+                "bind_host": cfg["bind_host"],
+                "port": cfg["port"],
+                "san_ips": cfg["san_ips"],
+                "selected_travel_id": cfg.get("selected_travel_id"),
+                "selected_branch_id": cfg.get("selected_branch_id"),
+            },
+        )
 
     def _load_context(self) -> dict[str, Any] | None:
         if not self.context_path.is_file():
@@ -408,6 +552,8 @@ class LanSyncManager:
         lan_port: int,
         session: dict[str, Any],
         context: dict[str, Any] | None,
+        selected_trip: dict[str, Any] | None = None,
+        selected_branch: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         # Strictly exclude control_port / control_token from phone-facing pairing data.
         bundle: dict[str, Any] = {
@@ -426,13 +572,23 @@ class LanSyncManager:
             },
         }
         if context is not None:
-            bundle["trip"] = {
-                "title": FICTIONAL_TRIP_TITLE,
-                "dataset_id": str(context["dataset_id"]),
-                "travel_id": str(context["travel_id"]),
-                "branch_id": str(context["branch_id"]),
-                "current_revision_id": str(context["current_revision_id"]),
-            }
+            if selected_trip is not None and selected_branch is not None:
+                bundle["trip"] = {
+                    "title": str(selected_trip["title"]),
+                    "branch_title": str(selected_branch["title"]),
+                    "dataset_id": str(context["dataset_id"]),
+                    "travel_id": str(selected_trip["travel_id"]),
+                    "branch_id": str(selected_branch["branch_id"]),
+                    "current_revision_id": str(selected_branch["head_revision_id"]),
+                }
+            else:
+                bundle["trip"] = {
+                    "title": FICTIONAL_TRIP_TITLE,
+                    "dataset_id": str(context["dataset_id"]),
+                    "travel_id": str(context["travel_id"]),
+                    "branch_id": str(context["branch_id"]),
+                    "current_revision_id": str(context["current_revision_id"]),
+                }
         return bundle
 
     def _ensure_isolated_trip(self, backend_py: Path) -> dict[str, Any]:
@@ -572,12 +728,18 @@ class LanSyncManager:
 
         threading.Thread(target=_drain_stdout, daemon=True).start()
 
-        # Persist the ACTUAL bound port so service restarts and console reopens reuse it.
+        # Persist the ACTUAL bound port (preserving any selected target) for reuse on restart.
         actual_port = int(info["lan_port"])
-        write_json(
-            self.config_path,
-            {"bind_host": host, "port": actual_port, "san_ips": extra_sans},
-        )
+        new_cfg = {
+            **saved_cfg,
+            "bind_host": host,
+            "port": actual_port,
+            "san_ips": extra_sans,
+        }
+        self._save_config(new_cfg)
+        available_trips = _read_available_trips(self.trip_db)
+        resolved_target = _resolve_selected_target(available_trips, new_cfg, ctx)
+        sel_trip, sel_branch = resolved_target if resolved_target is not None else (None, None)
         session = info.get("pairing_session")
         bundle = (
             self._build_pairing_bundle(
@@ -586,6 +748,8 @@ class LanSyncManager:
                 lan_port=actual_port,
                 session=session,
                 context=ctx,
+                selected_trip=sel_trip,
+                selected_branch=sel_branch,
             )
             if isinstance(session, dict)
             else None
@@ -628,16 +792,59 @@ class LanSyncManager:
             "cert_sha256": data["cert_sha256"],
             "expires_at": data["expires_at"],
         }
+        cfg = self._load_config()
+        ctx = self._load_context()
+        available_trips = _read_available_trips(self.trip_db)
+        resolved_target = _resolve_selected_target(available_trips, cfg, ctx)
+        sel_trip, sel_branch = resolved_target if resolved_target is not None else (None, None)
         bundle = self._build_pairing_bundle(
             protocol=str(data.get("protocol", "travelflow-lan-pairing/0-draft")),
             lan_host=str(data["lan_host"]),
             lan_port=int(data["lan_port"]),
             session=session,
-            context=self._load_context(),
+            context=ctx,
+            selected_trip=sel_trip,
+            selected_branch=sel_branch,
         )
         with self._lock:
             self._latest_pairing = bundle
         return bundle
+
+    def select_target(self, *, travel_id: Any, branch_id: Any) -> dict[str, Any]:
+        """Select the target trip & branch for future pairing/grants without touching old grants."""
+        if not isinstance(travel_id, str) or not 1 <= len(travel_id.strip()) <= 256:
+            raise ValueError("请选择有效的目标旅行。")
+        if not isinstance(branch_id, str) or not 1 <= len(branch_id.strip()) <= 256:
+            raise ValueError("请选择有效的目标分支。")
+        tid = travel_id.strip()
+        bid = branch_id.strip()
+        available_trips = _read_available_trips(self.trip_db)
+        found = _find_trip_branch(available_trips, tid, bid)
+        if found is None:
+            raise ValueError("所选旅行或分支不存在于当前隔离副本中，请刷新后重新选择。")
+        sel_trip, sel_branch = found
+        cfg = self._load_config()
+        cfg["selected_travel_id"] = tid
+        cfg["selected_branch_id"] = bid
+        self._save_config(cfg)
+        # Invalidate any stale pairing bundle built for a previous trip/branch.
+        with self._lock:
+            bundle = self._latest_pairing
+            if (
+                isinstance(bundle, dict)
+                and isinstance(bundle.get("trip"), dict)
+                and (
+                    bundle["trip"].get("travel_id") != tid or bundle["trip"].get("branch_id") != bid
+                )
+            ):
+                self._latest_pairing = None
+        return {
+            "travel_id": tid,
+            "travel_title": str(sel_trip["title"]),
+            "branch_id": bid,
+            "branch_title": str(sel_branch["title"]),
+            "head_revision_id": str(sel_branch["head_revision_id"]),
+        }
 
     def approve(self, *, request_id: Any, sas_code: Any) -> dict[str, Any]:
         if not isinstance(request_id, str) or not 1 <= len(request_id.strip()) <= 128:
@@ -666,6 +873,8 @@ class LanSyncManager:
         *,
         device_id: Any,
         source_device_id: Any,
+        travel_id: Any = None,
+        branch_id: Any = None,
         can_read_expense_snapshot: Any = False,
         can_read_itinerary_snapshot: Any = False,
     ) -> dict[str, Any]:
@@ -680,6 +889,28 @@ class LanSyncManager:
         ctx = self._load_context()
         if ctx is None:
             raise RuntimeError("尚未初始化隔离测试旅行，请先启动同步服务。")
+        available_trips = _read_available_trips(self.trip_db)
+        if travel_id is not None or branch_id is not None:
+            if (
+                not isinstance(travel_id, str)
+                or not 1 <= len(travel_id.strip()) <= 256
+                or not isinstance(branch_id, str)
+                or not 1 <= len(branch_id.strip()) <= 256
+            ):
+                raise ValueError("目标旅行或分支标识无效。")
+            found = _find_trip_branch(available_trips, travel_id.strip(), branch_id.strip())
+            if found is None:
+                raise ValueError("所选目标旅行或分支不存在于当前隔离副本中，无法授权。")
+            target_travel_id = travel_id.strip()
+            target_branch_id = branch_id.strip()
+        else:
+            resolved = _resolve_selected_target(available_trips, self._load_config(), ctx)
+            if resolved is not None:
+                target_travel_id = str(resolved[0]["travel_id"])
+                target_branch_id = str(resolved[1]["branch_id"])
+            else:
+                target_travel_id = str(ctx["travel_id"])
+                target_branch_id = str(ctx["branch_id"])
         return self._require_live_control(
             "POST",
             "/control/devices/bind-exchange",
@@ -687,8 +918,8 @@ class LanSyncManager:
                 "device_id": device_id.strip(),
                 "dataset_id": str(ctx["dataset_id"]),
                 "source_device_id": source_device_id.strip(),
-                "travel_id": str(ctx["travel_id"]),
-                "branch_id": str(ctx["branch_id"]),
+                "travel_id": target_travel_id,
+                "branch_id": target_branch_id,
                 "can_write": True,
                 "can_lookup_receipt": True,
                 "can_read_expense_snapshot": can_read_expense_snapshot,
@@ -742,29 +973,80 @@ class LanSyncManager:
         backend_py = sync_backend_python()
         live_reply = self._control_call("GET", "/control/status", timeout=2.0)
 
+        available_trips = _read_available_trips(self.trip_db)
+        resolved_target = _resolve_selected_target(available_trips, cfg, ctx)
+        trip_titles: dict[str, str] = {
+            str(t["travel_id"]): str(t["title"]) for t in available_trips
+        }
+        branch_titles: dict[tuple[str, str], str] = {
+            (str(t["travel_id"]), str(b["branch_id"])): str(b["title"])
+            for t in available_trips
+            for b in t["branches"]
+        }
+
+        def _enrich_grants(raw_grants: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            enriched: list[dict[str, Any]] = []
+            for g in raw_grants:
+                tid = str(g.get("travel_id") or "")
+                bid = str(g.get("branch_id") or "")
+                enriched.append(
+                    {
+                        **g,
+                        "travel_title": trip_titles.get(tid, tid),
+                        "branch_title": branch_titles.get((tid, bid), bid),
+                    }
+                )
+            return enriched
+
         trip_info: dict[str, Any] | None = None
         if ctx is not None:
-            branch_id = str(ctx["branch_id"])
-            ledger = _read_trip_ledger_summary(self.trip_db, branch_id)
-            trip_info = {
-                "title": FICTIONAL_TRIP_TITLE,
-                "dataset_id": str(ctx["dataset_id"]),
-                "travel_id": str(ctx["travel_id"]),
-                "branch_id": branch_id,
-                "fork_branch_id": str(ctx.get("fork_branch_id") or ""),
-                "database": str(self.trip_db),
-                "head_revision_id": (
-                    ledger["head_revision_id"] if ledger else str(ctx["current_revision_id"])
-                ),
-                "expense_count": ledger["expense_count"] if ledger else None,
-                "paid_cents": ledger["paid_cents"] if ledger else None,
-                "pending_outbound_count": ledger["pending_outbound_count"] if ledger else 0,
-                "confirmed_outbound_count": ledger["confirmed_outbound_count"] if ledger else 0,
-                "default_source_devices": [
-                    str(item) for item in (ctx.get("authorized_devices") or []) if item
-                ],
-                "receipt_source_devices": _read_receipt_source_devices(self.trip_db, branch_id),
-            }
+            if resolved_target is not None:
+                sel_trip, sel_branch = resolved_target
+                sel_tid = str(sel_trip["travel_id"])
+                sel_bid = str(sel_branch["branch_id"])
+                trip_info = {
+                    "title": str(sel_trip["title"]),
+                    "branch_title": str(sel_branch["title"]),
+                    "dataset_id": str(ctx["dataset_id"]),
+                    "travel_id": sel_tid,
+                    "branch_id": sel_bid,
+                    "fork_branch_id": str(ctx.get("fork_branch_id") or ""),
+                    "database": str(self.trip_db),
+                    "head_revision_id": str(sel_branch["head_revision_id"]),
+                    "expense_count": sel_branch["expense_count"],
+                    "paid_cents": sel_branch["paid_cents"],
+                    "day_count": sel_branch["day_count"],
+                    "pending_outbound_count": sel_branch["pending_outbound_count"],
+                    "confirmed_outbound_count": sel_branch["confirmed_outbound_count"],
+                    "default_source_devices": [
+                        str(item) for item in (ctx.get("authorized_devices") or []) if item
+                    ],
+                    "receipt_source_devices": _read_receipt_source_devices(self.trip_db, sel_bid),
+                }
+            else:
+                branch_id = str(ctx["branch_id"])
+                ledger = _read_trip_ledger_summary(self.trip_db, branch_id)
+                trip_info = {
+                    "title": FICTIONAL_TRIP_TITLE,
+                    "branch_title": branch_titles.get((str(ctx["travel_id"]), branch_id), "主方案"),
+                    "dataset_id": str(ctx["dataset_id"]),
+                    "travel_id": str(ctx["travel_id"]),
+                    "branch_id": branch_id,
+                    "fork_branch_id": str(ctx.get("fork_branch_id") or ""),
+                    "database": str(self.trip_db),
+                    "head_revision_id": (
+                        ledger["head_revision_id"] if ledger else str(ctx["current_revision_id"])
+                    ),
+                    "expense_count": ledger["expense_count"] if ledger else None,
+                    "paid_cents": ledger["paid_cents"] if ledger else None,
+                    "day_count": None,
+                    "pending_outbound_count": ledger["pending_outbound_count"] if ledger else 0,
+                    "confirmed_outbound_count": ledger["confirmed_outbound_count"] if ledger else 0,
+                    "default_source_devices": [
+                        str(item) for item in (ctx.get("authorized_devices") or []) if item
+                    ],
+                    "receipt_source_devices": _read_receipt_source_devices(self.trip_db, branch_id),
+                }
 
         if live_reply is not None and live_reply[0] == 200 and live_reply[1].get("ok"):
             status = live_reply[1]
@@ -780,8 +1062,17 @@ class LanSyncManager:
                         expired = datetime.now(UTC) >= exp_dt
                     except ValueError:
                         expired = True
+                    target_mismatch = (
+                        trip_info is not None
+                        and isinstance(bundle.get("trip"), dict)
+                        and (
+                            bundle["trip"].get("travel_id") != trip_info["travel_id"]
+                            or bundle["trip"].get("branch_id") != trip_info["branch_id"]
+                        )
+                    )
                     if (
                         expired
+                        or target_mismatch
                         or bundle.get("cert_sha256") != cert_sha
                         or int(bundle.get("lan_port") or 0) != lan_port
                     ):
@@ -792,6 +1083,8 @@ class LanSyncManager:
                             **bundle,
                             "trip": {
                                 **bundle["trip"],
+                                "title": trip_info["title"],
+                                "branch_title": trip_info["branch_title"],
                                 "current_revision_id": trip_info["head_revision_id"],
                             },
                         }
@@ -812,8 +1105,9 @@ class LanSyncManager:
                 else None,
                 "pending_requests": list(status.get("pending_requests") or []),
                 "devices": list(status.get("devices") or []),
-                "exchange_grants": list(status.get("exchange_grants") or []),
+                "exchange_grants": _enrich_grants(list(status.get("exchange_grants") or [])),
                 "observed_source_devices": dict(status.get("observed_source_devices") or {}),
+                "available_trips": available_trips,
                 "trip": trip_info,
             }
 
@@ -835,7 +1129,8 @@ class LanSyncManager:
             "pairing_json": None,
             "pending_requests": [],
             "devices": devices,
-            "exchange_grants": grants,
+            "exchange_grants": _enrich_grants(grants),
             "observed_source_devices": {},
+            "available_trips": available_trips,
             "trip": trip_info,
         }

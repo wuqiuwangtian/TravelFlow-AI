@@ -40,7 +40,7 @@ from desktop.runtime import (
     recover as recover_runtime,
 )
 
-CONSOLE_VERSION = 10
+CONSOLE_VERSION = 11
 ASSETS = Path(__file__).with_name("ui")
 _LAUNCHED = []
 
@@ -383,6 +383,7 @@ class Console:
             "sync-start",
             "sync-stop",
             "sync-open-pairing",
+            "sync-select-target",
             "sync-approve",
             "sync-reject",
             "sync-authorize",
@@ -446,6 +447,11 @@ class Console:
                     self.sync.stop()
                 elif action == "sync-open-pairing":
                     self.sync.open_pairing(ttl_seconds=payload.get("ttl_seconds", 120))
+                elif action == "sync-select-target":
+                    self.sync.select_target(
+                        travel_id=payload.get("travel_id"),
+                        branch_id=payload.get("branch_id"),
+                    )
                 elif action == "sync-approve":
                     self.sync.approve(
                         request_id=payload.get("request_id"),
@@ -457,6 +463,8 @@ class Console:
                     self.sync.authorize_trip(
                         device_id=payload.get("device_id"),
                         source_device_id=payload.get("source_device_id"),
+                        travel_id=payload.get("travel_id"),
+                        branch_id=payload.get("branch_id"),
                         can_read_expense_snapshot=payload.get("can_read_expense_snapshot", False),
                         can_read_itinerary_snapshot=payload.get(
                             "can_read_itinerary_snapshot", False

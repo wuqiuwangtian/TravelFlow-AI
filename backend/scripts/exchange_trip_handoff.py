@@ -98,6 +98,217 @@ DEFAULT_EXPECTED_JSON = REPO_ROOT / "desktop" / "tests" / "fixtures" / "d1" / "e
 DEFAULT_DATASET_ID = "p3-d1-handoff-dataset"
 DEFAULT_DEVICE_ID = "mobile-handoff-device-1"
 
+SECOND_FICTIONAL_TRIP = {
+    "travel_id": "7e4a9c2b10f5",
+    "title": "杭州两日游",
+    "main_branch_id": "c2d8e1a4b709",
+    "main_branch_title": "西湖主方案",
+    "main_revision_id": "h100a2b3c4d5",
+    "fork_branch_id": "d9f1b3c5e812",
+    "fork_branch_title": "西溪备选",
+    "fork_revision_id": "h200f6e7d8c9",
+    "departure_date": "2026-12-20",
+    "main_expense_id": "hz-westlake-boat",
+    "main_expense_amount_cents": 15000,
+    "fork_expense_id": "hz-xixi-tea",
+    "fork_expense_amount_cents": 4200,
+}
+
+
+async def _seed_second_fictional_trip_conn(conn: Any) -> dict[str, Any]:
+    """Insert a deterministic second fictional trip (2 branches) into an isolated handoff DB."""
+    t = SECOND_FICTIONAL_TRIP
+    now_iso = "2026-12-03T09:00:00"
+    main_itinerary = {
+        "ended_at": None,
+        "days": [
+            {
+                "day": 1,
+                "title": "西湖漫步",
+                "activities": [
+                    {
+                        "id": "hz-act-1",
+                        "title": "断桥残雪",
+                        "kind": "attraction",
+                        "is_planning_origin": False,
+                        "start_time": "08:30",
+                        "start_day_offset": 0,
+                        "duration_minutes": 90,
+                        "time_is_suggested": True,
+                        "place_name": "断桥残雪",
+                        "city": "杭州",
+                        "address_hint": "北山街",
+                        "place": None,
+                        "place_status": "pending",
+                        "notes": "虚构第二旅行样例",
+                    },
+                    {
+                        "id": "hz-act-2",
+                        "title": "楼外楼午餐",
+                        "kind": "meal",
+                        "is_planning_origin": False,
+                        "start_time": None,
+                        "start_day_offset": 0,
+                        "duration_minutes": None,
+                        "time_is_suggested": True,
+                        "place_name": "孤山路",
+                        "city": "杭州",
+                        "address_hint": "",
+                        "place": None,
+                        "place_status": "pending",
+                        "notes": "时间待定",
+                    },
+                ],
+            },
+            {
+                "day": 2,
+                "title": "灵隐放空（空天）",
+                "activities": [],
+            },
+        ],
+        "map_status": "unconfigured",
+        "expenses": [
+            {
+                "id": t["main_expense_id"],
+                "title": "西湖手划船",
+                "amount_cents": t["main_expense_amount_cents"],
+                "category": "ticket",
+                "day": None,
+                "activity_id": None,
+                "notes": "虚构杭州主方案消费",
+                "created_at": now_iso,
+                "updated_at": now_iso,
+                "receipt_ids": [],
+                "budget_item_id": None,
+                "settles_budget": False,
+            }
+        ],
+        "adjustments": [],
+        "budget_items": [],
+        "recap": None,
+    }
+    fork_itinerary = {
+        "ended_at": None,
+        "days": [
+            {
+                "day": 1,
+                "title": "西溪湿地",
+                "activities": [
+                    {
+                        "id": "hz-fork-act-1",
+                        "title": "西溪摇橹船",
+                        "kind": "attraction",
+                        "is_planning_origin": False,
+                        "start_time": "10:00",
+                        "start_day_offset": 0,
+                        "duration_minutes": 120,
+                        "time_is_suggested": True,
+                        "place_name": "西溪国家湿地公园",
+                        "city": "杭州",
+                        "address_hint": "",
+                        "place": None,
+                        "place_status": "pending",
+                        "notes": "虚构杭州备选分支",
+                    }
+                ],
+            }
+        ],
+        "map_status": "unconfigured",
+        "expenses": [
+            {
+                "id": t["fork_expense_id"],
+                "title": "西溪茶歇",
+                "amount_cents": t["fork_expense_amount_cents"],
+                "category": "meal",
+                "day": None,
+                "activity_id": None,
+                "notes": "虚构杭州备选消费",
+                "created_at": now_iso,
+                "updated_at": now_iso,
+                "receipt_ids": [],
+                "budget_item_id": None,
+                "settles_budget": False,
+            }
+        ],
+        "adjustments": [],
+        "budget_items": [],
+        "recap": None,
+    }
+    req_json = json.dumps(
+        {
+            "destination": "杭州",
+            "origin": "上海",
+            "duration_days": 2,
+            "budget": 1500.0,
+            "travelers": 2,
+            "preferences": [],
+            "departure_date": t["departure_date"],
+            "budget_basis": "total",
+        },
+        ensure_ascii=False,
+    )
+    await conn.execute(
+        "INSERT OR IGNORE INTO sessions(id, title, created_at, updated_at, archived) "
+        "VALUES (?, ?, ?, ?, 0)",
+        (t["travel_id"], t["title"], now_iso, now_iso),
+    )
+    await conn.execute(
+        "INSERT OR IGNORE INTO branches("
+        "id, session_id, title, parent_branch_id, fork_version_id, is_primary, created_at"
+        ") VALUES (?, ?, ?, NULL, NULL, 1, ?)",
+        (t["main_branch_id"], t["travel_id"], t["main_branch_title"], now_iso),
+    )
+    await conn.execute(
+        "INSERT OR IGNORE INTO versions("
+        "id, branch_id, seq, summary, detail_level, trigger, checkpoint_id, created_at"
+        ") VALUES (?, ?, 1, '虚构杭州主方案初始版', 'L2_standard', 'itinerary_edit', NULL, ?)",
+        (t["main_revision_id"], t["main_branch_id"], now_iso),
+    )
+    await conn.execute(
+        "INSERT OR IGNORE INTO plans("
+        "version_id, markdown, citations, todos, searched_at, itinerary, requirements"
+        ") VALUES (?, '# 杭州两日游（西湖主方案）', '[]', '[]', NULL, ?, ?)",
+        (t["main_revision_id"], json.dumps(main_itinerary, ensure_ascii=False), req_json),
+    )
+    await conn.execute(
+        "INSERT OR IGNORE INTO branches("
+        "id, session_id, title, parent_branch_id, fork_version_id, is_primary, created_at"
+        ") VALUES (?, ?, ?, ?, ?, 0, ?)",
+        (
+            t["fork_branch_id"],
+            t["travel_id"],
+            t["fork_branch_title"],
+            t["main_branch_id"],
+            t["main_revision_id"],
+            now_iso,
+        ),
+    )
+    await conn.execute(
+        "INSERT OR IGNORE INTO versions("
+        "id, branch_id, seq, summary, detail_level, trigger, checkpoint_id, created_at"
+        ") VALUES (?, ?, 1, '虚构杭州西溪备选初始版', 'L2_standard', 'itinerary_edit', NULL, ?)",
+        (t["fork_revision_id"], t["fork_branch_id"], now_iso),
+    )
+    await conn.execute(
+        "INSERT OR IGNORE INTO plans("
+        "version_id, markdown, citations, todos, searched_at, itinerary, requirements"
+        ") VALUES (?, '# 杭州两日游（西溪备选）', '[]', '[]', NULL, ?, ?)",
+        (t["fork_revision_id"], json.dumps(fork_itinerary, ensure_ascii=False), req_json),
+    )
+    return dict(t)
+
+
+async def _add_second_fictional_trip(db_path: Path) -> dict[str, Any]:
+    """Idempotently add the deterministic second fictional trip to an isolated handoff DB."""
+    resolved_db = _validate_handoff_database(db_path)
+    conn = await create_connection(resolved_db)
+    try:
+        seeded = await _seed_second_fictional_trip_conn(conn)
+        await conn.commit()
+        return {"ok": True, "database": str(resolved_db), "second_trip": seeded}
+    finally:
+        await conn.close()
+
 
 class _OfflineNoopLLM:
     """Placeholder LLM for offline checkpoint graph construction (never invoked on receive)."""
@@ -263,6 +474,7 @@ async def _init_trip(
     context_out: Path | None = None,
     allow_expense_snapshot: bool = False,
     allow_itinerary_snapshot: bool = False,
+    with_second_trip: bool = False,
 ) -> dict[str, Any]:
     if os.path.islink(work_dir):
         raise ValueError(f"Refusing to use symlink work directory: {work_dir}")
@@ -341,6 +553,8 @@ async def _init_trip(
                     datetime.now(UTC).isoformat(),
                 ),
             )
+            if with_second_trip:
+                await _seed_second_fictional_trip_conn(conn)
             await conn.commit()
 
             store = SessionStore(conn)
@@ -389,6 +603,8 @@ async def _init_trip(
             "fork_branch_id": expected["fork_branch"],
             "fork_revision_id": fork_revision_id,
         }
+        if with_second_trip:
+            context["second_trip"] = dict(SECOND_FICTIONAL_TRIP)
         if resolved_context_out is not None:
             resolved_context_out.parent.mkdir(parents=True, exist_ok=True)
             _write_exclusive_bytes(
@@ -867,6 +1083,18 @@ def main(argv: list[str] | None = None) -> int:
         default=False,
         help="Explicitly grant independent day-by-day itinerary snapshot read in scope.json.",
     )
+    init_p.add_argument(
+        "--with-second-trip",
+        action="store_true",
+        default=False,
+        help="Seed a deterministic second fictional trip (2 branches) alongside the D1 trip.",
+    )
+
+    second_p = sub.add_parser(
+        "add-second-fictional-trip",
+        help="Idempotently add the deterministic second fictional trip to an isolated handoff DB.",
+    )
+    second_p.add_argument("--database", type=Path, required=True)
 
     recv_p = sub.add_parser(
         "receive", help="Deliver raw 0.1.0 command bytes from file or stdin and print raw receipt."
@@ -962,10 +1190,16 @@ def main(argv: list[str] | None = None) -> int:
                     context_out=args.context_out,
                     allow_expense_snapshot=bool(args.allow_expense_snapshot),
                     allow_itinerary_snapshot=bool(args.allow_itinerary_snapshot),
+                    with_second_trip=bool(args.with_second_trip),
                 )
             )
             print(json.dumps(result, ensure_ascii=False))
             return 0
+
+        if args.action == "add-second-fictional-trip":
+            result = asyncio.run(_add_second_fictional_trip(args.database))
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
 
         if args.action == "receive":
             raw_bytes = _read_raw_input(args.input)
