@@ -427,6 +427,116 @@ for (const [folder, version] of [
   console.log("Itinerary-day-snapshot candidate 0.1.0-candidate.1 manifest, canonical digests, and bundle checks passed.");
 }
 
+{
+  const scopeDir = path.join(root, "contracts", "exchange-scope-candidate");
+  const expectedScopeFiles = [
+    "SPEC.md",
+    "canonical-digests.json",
+    "normative-vectors.json",
+    "result-mapping.json",
+  ];
+  assert(existsSync(scopeDir), "Registered contract directory missing: contracts/exchange-scope-candidate");
+  const scopeManifest = JSON.parse(readFileSync(path.join(scopeDir, "manifest.json"), "utf8"));
+  assert.equal(scopeManifest.contract_id, "travelflow.exchange-scope-candidate");
+  assert.equal(scopeManifest.contract_version, "0.1.0-candidate.1");
+  assert.equal(scopeManifest.status, "candidate");
+  assert.equal(scopeManifest.shared_contract_version, null);
+  assert.deepEqual(Object.keys(scopeManifest.files).sort(), expectedScopeFiles);
+  const actualScopeEntries = readdirSync(scopeDir, { withFileTypes: true }).map((entry) => {
+    assert(!entry.isSymbolicLink(), `Contract cannot contain symlink: contracts/exchange-scope-candidate/${entry.name}`);
+    assert(!entry.isDirectory(), `Contract cannot contain unexpected subdir: contracts/exchange-scope-candidate/${entry.name}`);
+    return entry.name;
+  }).sort();
+  assert.deepEqual(actualScopeEntries, [...expectedScopeFiles, "manifest.json"].sort());
+  for (const [name, expectedSha] of Object.entries(scopeManifest.files)) {
+    const actualSha = createHash("sha256").update(readFileSync(path.join(scopeDir, name))).digest("hex");
+    assert.equal(actualSha, expectedSha, `Contract digest mismatch: contracts/exchange-scope-candidate/${name}`);
+  }
+  const scopeDigests = JSON.parse(readFileSync(path.join(scopeDir, "canonical-digests.json"), "utf8"));
+  const scopeNormative = JSON.parse(readFileSync(path.join(scopeDir, "normative-vectors.json"), "utf8"));
+  const scopeMapping = JSON.parse(readFileSync(path.join(scopeDir, "result-mapping.json"), "utf8"));
+  assert.equal(scopeDigests.contract_id, scopeManifest.contract_id);
+  assert.equal(scopeNormative.contract_id, scopeManifest.contract_id);
+  assert.equal(scopeMapping.contract_id, scopeManifest.contract_id);
+  const scopeComputed = new Map();
+  for (const item of scopeDigests.cases) {
+    const wrapped = {
+      canonical_profile: scopeDigests.canonical_profile,
+      channel: item.channel,
+      intent: sortUtf16(JSON.parse(item.raw_json)),
+    };
+    const encoded = Buffer.from(JSON.stringify(wrapped), "utf8");
+    const actualSha = createHash("sha256").update(encoded).digest("hex");
+    assert.equal(encoded.toString("utf8"), item.canonical_json, `Exchange-scope canonical JSON mismatch: ${item.id}`);
+    assert.equal(encoded.toString("hex"), item.canonical_utf8_hex, `Exchange-scope canonical hex mismatch: ${item.id}`);
+    assert.equal(actualSha, item.sha256, `Exchange-scope canonical SHA-256 mismatch: ${item.id}`);
+    scopeComputed.set(item.id, actualSha);
+  }
+  for (const rel of scopeDigests.relations) {
+    const unique = new Set(rel.ids.map((id) => scopeComputed.get(id)));
+    if (rel.relation === "same") assert.equal(unique.size, 1);
+    else assert.equal(unique.size, rel.ids.length);
+  }
+  assert.equal(scopeMapping.outcomes.rejected_unauthenticated.http_status, 401);
+  assert.equal(scopeMapping.outcomes.rejected_not_authorized.http_status, 403);
+  assert.equal(scopeMapping.outcomes.rejected_revoked.http_status, 403);
+  assert.equal(scopeMapping.outcomes.rejected_target_not_found.http_status, 404);
+  assert.equal(scopeMapping.outcomes.rejected_target_unavailable.http_status, 409);
+  assert(scopeNormative.scenarios.length >= 10);
+  const expectedPermKeys = [
+    "can_lookup_receipt",
+    "can_read_expense_snapshot",
+    "can_read_itinerary_snapshot",
+    "can_write",
+  ];
+  for (const sc of scopeNormative.scenarios) {
+    assert(sc.expected.business_outcome in scopeMapping.outcomes, `Unmapped scope outcome: ${sc.id}`);
+    assert.equal(
+      sc.expected.http_status,
+      scopeMapping.outcomes[sc.expected.business_outcome].http_status,
+      `HTTP status mismatch in ${sc.id}`,
+    );
+    const resp = sc.expected.response;
+    if (resp.ok === true) {
+      assert.equal(resp.access_mode, "read_only", `Exchange scope must stay read_only: ${sc.id}`);
+      const scObj = resp.scope;
+      assert(scObj && typeof scObj === "object", `Missing scope payload in ${sc.id}`);
+      for (const field of [
+        "paired_device_id",
+        "source_device_id",
+        "dataset_id",
+        "travel_id",
+        "travel_title",
+        "branch_id",
+        "branch_title",
+      ]) {
+        assert(typeof scObj[field] === "string" && scObj[field].trim().length > 0, `Invalid scope.${field} in ${sc.id}`);
+      }
+      assert.deepEqual(Object.keys(scObj.permissions).sort(), expectedPermKeys, `Permission keys mismatch in ${sc.id}`);
+      for (const permKey of expectedPermKeys) {
+        assert.equal(typeof scObj.permissions[permKey], "boolean", `Permission ${permKey} must be strict boolean in ${sc.id}`);
+      }
+      const { scope_sha256: expectedHash, ...bodyWithoutHash } = scObj;
+      const wrapped = {
+        canonical_profile: scopeNormative.canonical_profile,
+        channel: "exchange_scope",
+        intent: sortUtf16(bodyWithoutHash),
+      };
+      const recomputedHash = createHash("sha256").update(Buffer.from(JSON.stringify(wrapped), "utf8")).digest("hex");
+      assert.equal(expectedHash, recomputedHash, `Scope SHA-256 mismatch in ${sc.id}`);
+    } else {
+      assert.equal(resp.ok, false, `Invalid ok value in ${sc.id}`);
+      assert(!("scope" in resp), `Rejected exchange scope must not include scope payload: ${sc.id}`);
+      assert.equal(
+        resp.error,
+        scopeMapping.outcomes[sc.expected.business_outcome].desktop.error,
+        `Rejected error code mismatch in ${sc.id}`,
+      );
+    }
+  }
+  console.log("Exchange-scope candidate 0.1.0-candidate.1 manifest, canonical digests, and bundle checks passed.");
+}
+
 // 摘要一致不代表版本不可改：同时更新内容与摘要也必须被基线比较拒绝。
 if (baseline && !/^0{40}$/.test(baseline)) {
   const git = (...parameters) => execFileSync("git", parameters, { cwd: root, maxBuffer: 4 * 1024 * 1024 });

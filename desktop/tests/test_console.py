@@ -859,6 +859,18 @@ class ConsoleTests(unittest.TestCase):
         biz_a_id = "biz-multi-phone-a"
         headers_a = pair_device(dev_a_id, "Multi Trip Phone A", pairing_bj)
 
+        # Before trip authorization, GET /exchange/scope returns 403 exchange_not_authorized.
+        st_a_sc_pre, res_a_sc_pre = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/scope",
+            expected_cert_sha256=pin,
+            headers=headers_a,
+        )
+        self.assertEqual(st_a_sc_pre, 403)
+        self.assertEqual(res_a_sc_pre, {"ok": False, "error": "exchange_not_authorized"})
+
         console_request(
             record,
             "/api/sync-authorize",
@@ -873,6 +885,34 @@ class ConsoleTests(unittest.TestCase):
         )
         snap = self._wait_idle(record)
         self.assertIsNone(snap["error"])
+
+        # After auth, GET /exchange/scope returns 北京三日游 / 主方案 and exact permissions.
+        st_a_sc, res_a_sc = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/scope",
+            expected_cert_sha256=pin,
+            headers=headers_a,
+        )
+        self.assertEqual(st_a_sc, 200)
+        self.assertEqual(res_a_sc["access_mode"], "read_only")
+        self.assertEqual(res_a_sc["scope"]["dataset_id"], dataset_id)
+        self.assertEqual(res_a_sc["scope"]["travel_id"], bj_travel_id)
+        self.assertEqual(res_a_sc["scope"]["travel_title"], "北京三日游")
+        self.assertEqual(res_a_sc["scope"]["branch_id"], bj_main_branch_id)
+        self.assertEqual(res_a_sc["scope"]["branch_title"], "主方案")
+        self.assertEqual(res_a_sc["scope"]["source_device_id"], biz_a_id)
+        self.assertEqual(
+            res_a_sc["scope"]["permissions"],
+            {
+                "can_write": True,
+                "can_lookup_receipt": True,
+                "can_read_expense_snapshot": True,
+                "can_read_itinerary_snapshot": True,
+            },
+        )
+        bj_scope_sha = res_a_sc["scope"]["scope_sha256"]
 
         # Device A reads ONLY 北京三日游 / 主方案.
         st_a_exp, res_a_exp = pinned_https_request(
@@ -1053,12 +1093,25 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(snap["sync"]["trip"]["day_count"], 2)
 
         # Device A's existing grant STILL points to 北京三日游 / 主方案, and Device A STILL reads
-        # 北京三日游 / 主方案 and still sees its pending 北京三日游 outbound patch!
+        # 北京三日游 / 主方案 (including GET /exchange/scope!) and still sees its pending patch!
         grant_a = snap["sync"]["exchange_grants"][0]
         self.assertEqual(grant_a["travel_id"], bj_travel_id)
         self.assertEqual(grant_a["branch_id"], bj_main_branch_id)
         self.assertEqual(grant_a["travel_title"], "北京三日游")
         self.assertEqual(grant_a["branch_title"], "主方案")
+
+        st_a_sc_sw, res_a_sc_sw = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/scope",
+            expected_cert_sha256=pin,
+            headers=headers_a,
+        )
+        self.assertEqual(st_a_sc_sw, 200)
+        self.assertEqual(res_a_sc_sw["scope"]["travel_id"], bj_travel_id)
+        self.assertEqual(res_a_sc_sw["scope"]["branch_id"], bj_main_branch_id)
+        self.assertEqual(res_a_sc_sw["scope"]["scope_sha256"], bj_scope_sha)
 
         st_a_after_sw, res_a_after_sw = pinned_https_request(
             host,
@@ -1203,7 +1256,23 @@ class ConsoleTests(unittest.TestCase):
         snap = self._wait_idle(record)
         self.assertIsNone(snap["error"])
 
-        # Device A now reads ONLY 杭州两日游 / 西溪备选 (4200 cents, 1 day).
+        # Device A now reads ONLY 杭州两日游 / 西溪备选 (4200 cents, 1 day) and GET /exchange/scope
+        # reflects the explicitly rebound target!
+        st_a_sc_fork, res_a_sc_fork = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/scope",
+            expected_cert_sha256=pin,
+            headers=headers_a,
+        )
+        self.assertEqual(st_a_sc_fork, 200)
+        self.assertEqual(res_a_sc_fork["scope"]["travel_id"], hz_travel_id)
+        self.assertEqual(res_a_sc_fork["scope"]["travel_title"], "杭州两日游")
+        self.assertEqual(res_a_sc_fork["scope"]["branch_id"], hz_fork_branch_id)
+        self.assertEqual(res_a_sc_fork["scope"]["branch_title"], "西溪备选")
+        hz_fork_scope_sha = res_a_sc_fork["scope"]["scope_sha256"]
+        self.assertNotEqual(hz_fork_scope_sha, bj_scope_sha)
         st_a_fork, res_a_fork = pinned_https_request(
             host,
             port,
@@ -1350,6 +1419,20 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(snap2["sync"]["pairing"]["trip"]["travel_id"], hz_travel_id)
         self.assertEqual(snap2["sync"]["pairing"]["trip"]["branch_id"], hz_fork_branch_id)
         self.assertEqual(set(snap2["sync"]["pairing"]["trip"].keys()), expected_trip_keys)
+
+        # After console reopen + service restart, Device A's GET /exchange/scope stays identical.
+        st_a_sc_re, res_a_sc_re = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/scope",
+            expected_cert_sha256=pin,
+            headers=headers_a,
+        )
+        self.assertEqual(st_a_sc_re, 200)
+        self.assertEqual(res_a_sc_re["scope"]["scope_sha256"], hz_fork_scope_sha)
+        self.assertEqual(res_a_sc_re["scope"]["travel_title"], "杭州两日游")
+        self.assertEqual(res_a_sc_re["scope"]["branch_title"], "西溪备选")
 
     @unittest.skipUnless(
         sync_backend_python() is not None,
@@ -1661,7 +1744,21 @@ class ConsoleTests(unittest.TestCase):
         )
         self.assertIn("已归档", self._wait_idle(record2)["error"] or "")
 
-        # Device A's existing grant and pending outbound patch STILL work after reopen!
+        # Device A's existing grant, GET /exchange/scope, and pending outbound patch STILL work!
+        st_a_sc_ok, res_a_sc_ok = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/scope",
+            expected_cert_sha256=pin,
+            headers=headers_a,
+        )
+        self.assertEqual(st_a_sc_ok, 200)
+        self.assertEqual(res_a_sc_ok["scope"]["travel_id"], bj_travel_id)
+        self.assertEqual(res_a_sc_ok["scope"]["travel_title"], "北京三日游")
+        self.assertEqual(res_a_sc_ok["scope"]["branch_id"], bj_main_branch_id)
+        self.assertEqual(res_a_sc_ok["scope"]["branch_title"], "主方案")
+
         st_a_exp, res_a_exp = pinned_https_request(
             host,
             port,
