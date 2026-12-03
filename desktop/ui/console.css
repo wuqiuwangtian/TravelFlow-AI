@@ -35,6 +35,7 @@ textarea { min-width: 0; width: 100%; background: var(--tf-surface); color: var(
 .sync-badge-danger { border-color: var(--tf-danger-line); background: var(--tf-danger-soft); color: var(--tf-danger); }
 .sync-grant-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: end; }
 .sync-snapshot-check { margin: 4px 0; font-size: 13px; }
+.sync-target-preview { padding: 8px 12px; border-radius: var(--tf-radius); background: var(--tf-paper); border: 1px solid var(--tf-line); font-size: 13px; margin: 0; }
 .sync-sources { display: grid; gap: 8px; padding: 10px 12px; border: 1px dashed var(--tf-line); border-radius: var(--tf-radius); background: var(--tf-paper); }
 .sync-source-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 13px; }
 .sync-source-btn { min-height: 32px; padding: 4px 10px; font-size: 13px; }
