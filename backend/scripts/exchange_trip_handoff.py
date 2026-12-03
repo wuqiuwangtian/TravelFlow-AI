@@ -64,6 +64,7 @@ from app.services.exchange_receive import (  # noqa: E402
     lookup_exchange_receipt,
     receive_expense_create,
 )
+from app.services.exchange_scope import read_authorized_exchange_scope  # noqa: E402
 from app.services.exchange_snapshot import read_authorized_expense_snapshot  # noqa: E402
 from app.services.itinerary_snapshot import read_authorized_itinerary_snapshot  # noqa: E402
 from app.storage.database import create_connection  # noqa: E402
@@ -557,6 +558,13 @@ async def _init_trip(
                 await _seed_second_fictional_trip_conn(conn)
             await conn.commit()
 
+            # The handoff validator reads application_id from the main file header.
+            # Closing a WAL writer alone need not checkpoint while other readers exist.
+            async with conn.execute("PRAGMA wal_checkpoint(FULL)") as cursor:
+                checkpoint = await cursor.fetchone()
+            if checkpoint is None or checkpoint[0] or checkpoint[1] != checkpoint[2]:
+                raise RuntimeError("Could not persist isolated database header before handoff.")
+
             store = SessionStore(conn)
             versions = await store.list_versions(expected["main_branch"])
             fork_versions = await store.list_versions(expected["fork_branch"])
@@ -1030,6 +1038,38 @@ async def _run_itinerary_snapshot(
         await conn.close()
 
 
+async def _run_exchange_scope(
+    db_path: Path,
+    scope_path: Path,
+    *,
+    travel_id: str,
+    branch_id: str,
+    source_device_id: str,
+    paired_device_id: str,
+) -> dict[str, Any]:
+    """Read authoritative read-only exchange scope from an isolated handoff DB."""
+    resolved_db = _validate_handoff_database(db_path)
+    scope = _load_scope(scope_path)
+    if (
+        source_device_id not in scope.authorized_devices
+        or (travel_id, branch_id) not in scope.authorized_targets
+    ):
+        return {"ok": False, "error": "exchange_not_authorized"}
+
+    return await read_authorized_exchange_scope(
+        resolved_db,
+        paired_device_id=paired_device_id,
+        source_device_id=source_device_id,
+        dataset_id=scope.dataset_id,
+        travel_id=travel_id,
+        branch_id=branch_id,
+        can_write=scope.can_write,
+        can_lookup_receipt=scope.can_lookup_receipt,
+        can_read_expense_snapshot=scope.can_read_expense_snapshot,
+        can_read_itinerary_snapshot=scope.can_read_itinerary_snapshot,
+    )
+
+
 async def _outbound_status(db_path: Path, *, branch_id: str | None = None) -> dict[str, Any]:
     """Read persisted outbound operations (pending vs confirmed) on an isolated handoff DB."""
     resolved_db = _validate_handoff_database(db_path)
@@ -1179,6 +1219,17 @@ def main(argv: list[str] | None = None) -> int:
     itin_p.add_argument("--branch-id", required=True)
     itin_p.add_argument("--source-device-id", required=True)
 
+    scope_p = sub.add_parser(
+        "exchange-scope",
+        help="Read the authoritative read-only authorization scope for one granted branch.",
+    )
+    scope_p.add_argument("--database", type=Path, required=True)
+    scope_p.add_argument("--scope", type=Path, required=True)
+    scope_p.add_argument("--travel-id", required=True)
+    scope_p.add_argument("--branch-id", required=True)
+    scope_p.add_argument("--source-device-id", required=True)
+    scope_p.add_argument("--paired-device-id", default="paired-handoff-device-1")
+
     args = parser.parse_args(argv)
     try:
         if args.action == "init-trip":
@@ -1277,6 +1328,20 @@ def main(argv: list[str] | None = None) -> int:
                     travel_id=args.travel_id,
                     branch_id=args.branch_id,
                     source_device_id=args.source_device_id,
+                )
+            )
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result.get("ok") else 1
+
+        if args.action == "exchange-scope":
+            result = asyncio.run(
+                _run_exchange_scope(
+                    args.database,
+                    args.scope,
+                    travel_id=args.travel_id,
+                    branch_id=args.branch_id,
+                    source_device_id=args.source_device_id,
+                    paired_device_id=args.paired_device_id,
                 )
             )
             print(json.dumps(result, ensure_ascii=False))

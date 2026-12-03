@@ -247,6 +247,19 @@ X-Device-Id: android-paired-1
 - 已授予行程读取：`200 OK`，返回 `access_mode: "read_only"`、当前分支头 `revision_id` / `revision_seq`、源数据 `departure_date`、按源天序与活动序保留的 `days`（含空天、缺失时间留空 `null` 且不推算、每条活动 `mobile_editable: false`）、`summary`、`coverage` 与 `snapshot_sha256`。
 - 未配对：`401 {"ok":false,"error":"unauthorized"}`；已配对未授权旅行：`403 {"ok":false,"error":"exchange_not_authorized"}`；仅有消费同步或消费快照权限而未授予行程读取（含旧授权默认关闭或单独撤销行程权限）：`403 {"ok":false,"error":"unauthorized"}`；已撤销设备：`403 {"ok":false,"error":"device_revoked"}`。
 
+### 2.11 已配对且已授权旅行：只读查询本机权威授权作用域（候选 `0.1.0-candidate.1`）
+
+详见 [contracts/exchange-scope-candidate/SPEC.md](../../../contracts/exchange-scope-candidate/SPEC.md)。已配对且已获桌面授权的手机仅凭自身活跃凭据调用 `GET /exchange/scope`（精确匹配路径，拒绝 URL 查询参数并返回 `404`），查询桌面当前实际授予本机的 `dataset_id`、`travel_id`、`travel_title`、`branch_id`、`branch_title`、`paired_device_id`、`source_device_id`、4 项严格布尔权限及规范化摘要 `scope_sha256`：
+
+```http
+GET /exchange/scope HTTP/1.1
+Authorization: Bearer <device_token>
+X-Device-Id: android-paired-1
+```
+
+- 有效授权：`200 OK`，返回 `access_mode: "read_only"` 与 `scope`；管理页切换所选旅行不会改变旧设备的查询结果，仅显式改绑该设备后才返回新目标；服务重启后结果保持一致。
+- 失败闭合（响应体均不含 `scope` 且绝不泄露其他旅行信息）：未认证 `401 unauthorized`；已配对未授权 `403 exchange_not_authorized`；已撤销设备 `403 device_revoked`；已授权旅行／分支被删除 `404 target_not_found`；已授权旅行已归档或分支无有效版本 `409 target_unavailable`；未启用隔离旅行交换 `503 exchange_not_enabled`。
+
 ## 3. 复跑命令
 
 ### Linux / WSL
@@ -489,6 +502,7 @@ $env:TRAVELFLOW_SYNC_PYTHON = "$env:TEMP\travelflow-win-py313-venv\Scripts\pytho
 | `POST /exchange/expense-create` 与 `POST /exchange/receipt-lookup` | 仅取服务端 `device_exchange_grants` 绑定的 `(travel_id, branch_id)` 构造 `ExchangeReceiveScope` | 发往其他旅行／分支的旧待发或越权请求一律返回 `403 unauthorized`，零写入且不泄露原旅行回执 |
 | `POST /exchange/expense-patch/pull` 与 `/confirm` | 仅按服务端 `device_exchange_grants` 的 `(dataset_id, travel_id, branch_id)` 过滤并校验原新增归属 | 原旅行未确认的待发更正绝不会被另一旅行／分支的授权领取或确认；选旅失效或重开管理器后，既有可用授权的待发更正仍保持完整可领 |
 | `GET /exchange/expense-snapshot` 与 `GET /exchange/itinerary-snapshot` | 仅取服务端 `device_exchange_grants` 绑定的 `(travel_id, branch_id)` 与各自独立权限位，拒绝查询参数（`404`） | 手机只能读取当前授权命中的单一旅行分支，其他旅行／分支数据零混入 |
+| `GET /exchange/scope`（候选 `0.1.0-candidate.1`） | 仅取服务端 `device_exchange_grants` 绑定的权威 `(dataset_id, travel_id, branch_id, source_device_id)`、4 项布尔权限及只读事务内的 `travel_title` / `branch_title`，拒绝查询参数（`404`） | 切换管理页选旅不改变旧设备查询结果；显式改绑后反映新目标；无授权、撤权或目标归档／删除均失败闭合且零泄露其他旅行信息 |
 | `GET /trip/fictional`（早期纯配对原型接口） | 固定读取 `desktop/tests/fixtures/d1/expected.json`（保留既有配对单元测试兼容，不用于业务交换） | 不随选旅改变 |
 
 ### 7.2 跨端兼容边界、当前手机限制与新版手机目标核对方案

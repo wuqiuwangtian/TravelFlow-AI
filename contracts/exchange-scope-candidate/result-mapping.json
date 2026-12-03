@@ -1,0 +1,85 @@
+{
+  "contract_id": "travelflow.exchange-scope-candidate",
+  "contract_version": "0.1.0-candidate.1",
+  "shared_contract_version": null,
+  "outcomes": {
+    "scope_active": {
+      "http_status": 200,
+      "desktop": {
+        "ok": true,
+        "access_mode": "read_only"
+      },
+      "mobile_planned": {
+        "action": "compare_scope_against_local_binding",
+        "allow_send_pending_if_target_matches_and_can_write": true,
+        "preserve_local_cache_and_pending_on_mismatch": true
+      }
+    },
+    "rejected_unauthenticated": {
+      "http_status": 401,
+      "desktop": {
+        "ok": false,
+        "error": "unauthorized"
+      },
+      "mobile_planned": {
+        "action": "require_pairing_and_pause_pending",
+        "preserve_local_cache_and_pending": true
+      }
+    },
+    "rejected_not_authorized": {
+      "http_status": 403,
+      "desktop": {
+        "ok": false,
+        "error": "exchange_not_authorized"
+      },
+      "mobile_planned": {
+        "action": "await_desktop_trip_authorization",
+        "preserve_local_cache_and_pending": true
+      }
+    },
+    "rejected_revoked": {
+      "http_status": 403,
+      "desktop": {
+        "ok": false,
+        "error": "device_revoked"
+      },
+      "mobile_planned": {
+        "action": "stop_sync_and_preserve_local_data",
+        "preserve_local_cache_and_pending": true
+      }
+    },
+    "rejected_target_not_found": {
+      "http_status": 404,
+      "desktop": {
+        "ok": false,
+        "error": "target_not_found"
+      },
+      "mobile_planned": {
+        "action": "pause_pending_and_notify_target_missing",
+        "preserve_local_cache_and_pending": true
+      }
+    },
+    "rejected_target_unavailable": {
+      "http_status": 409,
+      "desktop": {
+        "ok": false,
+        "error": "target_unavailable"
+      },
+      "mobile_planned": {
+        "action": "pause_pending_and_notify_target_unavailable",
+        "preserve_local_cache_and_pending": true
+      }
+    },
+    "rejected_exchange_not_enabled": {
+      "http_status": 503,
+      "desktop": {
+        "ok": false,
+        "error": "exchange_not_enabled"
+      },
+      "mobile_planned": {
+        "action": "pause_pending_and_retry_later",
+        "preserve_local_cache_and_pending": true
+      }
+    }
+  }
+}

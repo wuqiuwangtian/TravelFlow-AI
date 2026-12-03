@@ -1088,17 +1088,22 @@ class LanSyncManager:
         )
 
     def snapshot(self) -> dict[str, Any]:
+        # Only invalidate the pairing observed before polling the service and storage.
+        with self._lock:
+            observed_pairing = self._latest_pairing
         cfg = self._load_config()
         ctx = self._load_context()
         candidates = detect_bind_addresses()
         backend_py = sync_backend_python()
         live_reply = self._control_call("GET", "/control/status", timeout=2.0)
 
-        available_trips = _read_available_trips(self.trip_db)
+        available_trips = _read_available_trips(self.trip_db) if ctx is not None else []
         target_state = _resolve_target_state(self.trip_db, available_trips, cfg, ctx)
         target_unavailable = target_state["status"] == "unavailable"
         resolved_target = target_state["selected_target"]
-        all_sessions, all_branches = _read_all_trip_branch_titles(self.trip_db)
+        all_sessions, all_branches = (
+            _read_all_trip_branch_titles(self.trip_db) if ctx is not None else ({}, {})
+        )
 
         def _enrich_grants(raw_grants: list[dict[str, Any]]) -> list[dict[str, Any]]:
             enriched: list[dict[str, Any]] = []
@@ -1150,7 +1155,7 @@ class LanSyncManager:
             lan_port = int(status.get("lan_port") or 0)
             cert_sha = str(status.get("cert_sha256") or "")
             with self._lock:
-                bundle = self._latest_pairing
+                bundle = observed_pairing if self._latest_pairing is observed_pairing else None
                 if bundle is not None:
                     expired = False
                     try:
@@ -1215,7 +1220,8 @@ class LanSyncManager:
             }
 
         with self._lock:
-            self._latest_pairing = None
+            if self._latest_pairing is observed_pairing:
+                self._latest_pairing = None
         devices, grants = _read_persisted_pairing_db(self.pairing_dir / "pairing.sqlite")
         return {
             "running": False,

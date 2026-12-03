@@ -1,0 +1,65 @@
+{
+  "contract_id": "travelflow.exchange-scope-candidate",
+  "contract_version": "0.1.0-candidate.1",
+  "canonical_profile": "p1-host-intent-c14n-1",
+  "cases": [
+    {
+      "id": "scope_bj_main_write_only",
+      "channel": "exchange_scope",
+      "raw_json": "{\"paired_device_id\":\"android-paired-1\",\"source_device_id\":\"android-business-1\",\"dataset_id\":\"p3-d1-handoff-dataset\",\"travel_id\":\"92ba6a148a17\",\"travel_title\":\"北京三日游\",\"branch_id\":\"f4f921d01f4e\",\"branch_title\":\"主方案\",\"permissions\":{\"can_write\":true,\"can_lookup_receipt\":true,\"can_read_expense_snapshot\":false,\"can_read_itinerary_snapshot\":false}}",
+      "canonical_json": "{\"canonical_profile\":\"p1-host-intent-c14n-1\",\"channel\":\"exchange_scope\",\"intent\":{\"branch_id\":\"f4f921d01f4e\",\"branch_title\":\"主方案\",\"dataset_id\":\"p3-d1-handoff-dataset\",\"paired_device_id\":\"android-paired-1\",\"permissions\":{\"can_lookup_receipt\":true,\"can_read_expense_snapshot\":false,\"can_read_itinerary_snapshot\":false,\"can_write\":true},\"source_device_id\":\"android-business-1\",\"travel_id\":\"92ba6a148a17\",\"travel_title\":\"北京三日游\"}}",
+      "canonical_utf8_hex": "7b2263616e6f6e6963616c5f70726f66696c65223a2270312d686f73742d696e74656e742d6331346e2d31222c226368616e6e656c223a2265786368616e67655f73636f7065222c22696e74656e74223a7b226272616e63685f6964223a22663466393231643031663465222c226272616e63685f7469746c65223a22e4b8bbe696b9e6a188222c22646174617365745f6964223a2270332d64312d68616e646f66662d64617461736574222c227061697265645f6465766963655f6964223a22616e64726f69642d7061697265642d31222c227065726d697373696f6e73223a7b2263616e5f6c6f6f6b75705f72656365697074223a747275652c2263616e5f726561645f657870656e73655f736e617073686f74223a66616c73652c2263616e5f726561645f6974696e65726172795f736e617073686f74223a66616c73652c2263616e5f7772697465223a747275657d2c22736f757263655f6465766963655f6964223a22616e64726f69642d627573696e6573732d31222c2274726176656c5f6964223a22393262613661313438613137222c2274726176656c5f7469746c65223a22e58c97e4baace4b889e697a5e6b8b8227d7d",
+      "sha256": "af6fafcc279176d22ad67a8155b812927414b7f5eec97046321e0477e9e76845"
+    },
+    {
+      "id": "scope_bj_main_write_only_reordered_keys",
+      "channel": "exchange_scope",
+      "raw_json": "{\"permissions\":{\"can_read_itinerary_snapshot\":false,\"can_read_expense_snapshot\":false,\"can_lookup_receipt\":true,\"can_write\":true},\"branch_title\":\"主方案\",\"branch_id\":\"f4f921d01f4e\",\"travel_title\":\"北京三日游\",\"travel_id\":\"92ba6a148a17\",\"dataset_id\":\"p3-d1-handoff-dataset\",\"source_device_id\":\"android-business-1\",\"paired_device_id\":\"android-paired-1\"}",
+      "canonical_json": "{\"canonical_profile\":\"p1-host-intent-c14n-1\",\"channel\":\"exchange_scope\",\"intent\":{\"branch_id\":\"f4f921d01f4e\",\"branch_title\":\"主方案\",\"dataset_id\":\"p3-d1-handoff-dataset\",\"paired_device_id\":\"android-paired-1\",\"permissions\":{\"can_lookup_receipt\":true,\"can_read_expense_snapshot\":false,\"can_read_itinerary_snapshot\":false,\"can_write\":true},\"source_device_id\":\"android-business-1\",\"travel_id\":\"92ba6a148a17\",\"travel_title\":\"北京三日游\"}}",
+      "canonical_utf8_hex": "7b2263616e6f6e6963616c5f70726f66696c65223a2270312d686f73742d696e74656e742d6331346e2d31222c226368616e6e656c223a2265786368616e67655f73636f7065222c22696e74656e74223a7b226272616e63685f6964223a22663466393231643031663465222c226272616e63685f7469746c65223a22e4b8bbe696b9e6a188222c22646174617365745f6964223a2270332d64312d68616e646f66662d64617461736574222c227061697265645f6465766963655f6964223a22616e64726f69642d7061697265642d31222c227065726d697373696f6e73223a7b2263616e5f6c6f6f6b75705f72656365697074223a747275652c2263616e5f726561645f657870656e73655f736e617073686f74223a66616c73652c2263616e5f726561645f6974696e65726172795f736e617073686f74223a66616c73652c2263616e5f7772697465223a747275657d2c22736f757263655f6465766963655f6964223a22616e64726f69642d627573696e6573732d31222c2274726176656c5f6964223a22393262613661313438613137222c2274726176656c5f7469746c65223a22e58c97e4baace4b889e697a5e6b8b8227d7d",
+      "sha256": "af6fafcc279176d22ad67a8155b812927414b7f5eec97046321e0477e9e76845"
+    },
+    {
+      "id": "scope_bj_main_all_permissions",
+      "channel": "exchange_scope",
+      "raw_json": "{\"paired_device_id\":\"android-paired-1\",\"source_device_id\":\"android-business-1\",\"dataset_id\":\"p3-d1-handoff-dataset\",\"travel_id\":\"92ba6a148a17\",\"travel_title\":\"北京三日游\",\"branch_id\":\"f4f921d01f4e\",\"branch_title\":\"主方案\",\"permissions\":{\"can_write\":true,\"can_lookup_receipt\":true,\"can_read_expense_snapshot\":true,\"can_read_itinerary_snapshot\":true}}",
+      "canonical_json": "{\"canonical_profile\":\"p1-host-intent-c14n-1\",\"channel\":\"exchange_scope\",\"intent\":{\"branch_id\":\"f4f921d01f4e\",\"branch_title\":\"主方案\",\"dataset_id\":\"p3-d1-handoff-dataset\",\"paired_device_id\":\"android-paired-1\",\"permissions\":{\"can_lookup_receipt\":true,\"can_read_expense_snapshot\":true,\"can_read_itinerary_snapshot\":true,\"can_write\":true},\"source_device_id\":\"android-business-1\",\"travel_id\":\"92ba6a148a17\",\"travel_title\":\"北京三日游\"}}",
+      "canonical_utf8_hex": "7b2263616e6f6e6963616c5f70726f66696c65223a2270312d686f73742d696e74656e742d6331346e2d31222c226368616e6e656c223a2265786368616e67655f73636f7065222c22696e74656e74223a7b226272616e63685f6964223a22663466393231643031663465222c226272616e63685f7469746c65223a22e4b8bbe696b9e6a188222c22646174617365745f6964223a2270332d64312d68616e646f66662d64617461736574222c227061697265645f6465766963655f6964223a22616e64726f69642d7061697265642d31222c227065726d697373696f6e73223a7b2263616e5f6c6f6f6b75705f72656365697074223a747275652c2263616e5f726561645f657870656e73655f736e617073686f74223a747275652c2263616e5f726561645f6974696e65726172795f736e617073686f74223a747275652c2263616e5f7772697465223a747275657d2c22736f757263655f6465766963655f6964223a22616e64726f69642d627573696e6573732d31222c2274726176656c5f6964223a22393262613661313438613137222c2274726176656c5f7469746c65223a22e58c97e4baace4b889e697a5e6b8b8227d7d",
+      "sha256": "2a746d91ae76fdb9f5c624541dc3d8235731b62b2bf4eb4338e9619d6bde875d"
+    },
+    {
+      "id": "scope_hz_main_rebound",
+      "channel": "exchange_scope",
+      "raw_json": "{\"paired_device_id\":\"android-paired-1\",\"source_device_id\":\"android-business-1\",\"dataset_id\":\"p3-d1-handoff-dataset\",\"travel_id\":\"7e4a9c2b10f5\",\"travel_title\":\"杭州两日游\",\"branch_id\":\"c2d8e1a4b709\",\"branch_title\":\"西湖主方案\",\"permissions\":{\"can_write\":true,\"can_lookup_receipt\":true,\"can_read_expense_snapshot\":true,\"can_read_itinerary_snapshot\":false}}",
+      "canonical_json": "{\"canonical_profile\":\"p1-host-intent-c14n-1\",\"channel\":\"exchange_scope\",\"intent\":{\"branch_id\":\"c2d8e1a4b709\",\"branch_title\":\"西湖主方案\",\"dataset_id\":\"p3-d1-handoff-dataset\",\"paired_device_id\":\"android-paired-1\",\"permissions\":{\"can_lookup_receipt\":true,\"can_read_expense_snapshot\":true,\"can_read_itinerary_snapshot\":false,\"can_write\":true},\"source_device_id\":\"android-business-1\",\"travel_id\":\"7e4a9c2b10f5\",\"travel_title\":\"杭州两日游\"}}",
+      "canonical_utf8_hex": "7b2263616e6f6e6963616c5f70726f66696c65223a2270312d686f73742d696e74656e742d6331346e2d31222c226368616e6e656c223a2265786368616e67655f73636f7065222c22696e74656e74223a7b226272616e63685f6964223a22633264386531613462373039222c226272616e63685f7469746c65223a22e8a5bfe6b996e4b8bbe696b9e6a188222c22646174617365745f6964223a2270332d64312d68616e646f66662d64617461736574222c227061697265645f6465766963655f6964223a22616e64726f69642d7061697265642d31222c227065726d697373696f6e73223a7b2263616e5f6c6f6f6b75705f72656365697074223a747275652c2263616e5f726561645f657870656e73655f736e617073686f74223a747275652c2263616e5f726561645f6974696e65726172795f736e617073686f74223a66616c73652c2263616e5f7772697465223a747275657d2c22736f757263655f6465766963655f6964223a22616e64726f69642d627573696e6573732d31222c2274726176656c5f6964223a22376534613963326231306635222c2274726176656c5f7469746c65223a22e69dade5b79ee4b8a4e697a5e6b8b8227d7d",
+      "sha256": "38169755283aabea6dd5d914c6bc8fe1ce6c0712cd1f9838a4a0327fc0c7d767"
+    },
+    {
+      "id": "scope_hz_fork_readonly",
+      "channel": "exchange_scope",
+      "raw_json": "{\"paired_device_id\":\"android-paired-2\",\"source_device_id\":\"android-business-2\",\"dataset_id\":\"p3-d1-handoff-dataset\",\"travel_id\":\"7e4a9c2b10f5\",\"travel_title\":\"杭州两日游\",\"branch_id\":\"d9f1b3c5e812\",\"branch_title\":\"西溪备选\",\"permissions\":{\"can_write\":false,\"can_lookup_receipt\":false,\"can_read_expense_snapshot\":true,\"can_read_itinerary_snapshot\":true}}",
+      "canonical_json": "{\"canonical_profile\":\"p1-host-intent-c14n-1\",\"channel\":\"exchange_scope\",\"intent\":{\"branch_id\":\"d9f1b3c5e812\",\"branch_title\":\"西溪备选\",\"dataset_id\":\"p3-d1-handoff-dataset\",\"paired_device_id\":\"android-paired-2\",\"permissions\":{\"can_lookup_receipt\":false,\"can_read_expense_snapshot\":true,\"can_read_itinerary_snapshot\":true,\"can_write\":false},\"source_device_id\":\"android-business-2\",\"travel_id\":\"7e4a9c2b10f5\",\"travel_title\":\"杭州两日游\"}}",
+      "canonical_utf8_hex": "7b2263616e6f6e6963616c5f70726f66696c65223a2270312d686f73742d696e74656e742d6331346e2d31222c226368616e6e656c223a2265786368616e67655f73636f7065222c22696e74656e74223a7b226272616e63685f6964223a22643966316233633565383132222c226272616e63685f7469746c65223a22e8a5bfe6baaae5a487e98089222c22646174617365745f6964223a2270332d64312d68616e646f66662d64617461736574222c227061697265645f6465766963655f6964223a22616e64726f69642d7061697265642d32222c227065726d697373696f6e73223a7b2263616e5f6c6f6f6b75705f72656365697074223a66616c73652c2263616e5f726561645f657870656e73655f736e617073686f74223a747275652c2263616e5f726561645f6974696e65726172795f736e617073686f74223a747275652c2263616e5f7772697465223a66616c73657d2c22736f757263655f6465766963655f6964223a22616e64726f69642d627573696e6573732d32222c2274726176656c5f6964223a22376534613963326231306635222c2274726176656c5f7469746c65223a22e69dade5b79ee4b8a4e697a5e6b8b8227d7d",
+      "sha256": "ac2deea47dd7f1af8ac0be36e55929afa13448ca91db072c0bce24f12f974162"
+    }
+  ],
+  "relations": [
+    {
+      "relation": "same",
+      "ids": [
+        "scope_bj_main_write_only",
+        "scope_bj_main_write_only_reordered_keys"
+      ]
+    },
+    {
+      "relation": "different",
+      "ids": [
+        "scope_bj_main_write_only",
+        "scope_bj_main_all_permissions",
+        "scope_hz_main_rebound",
+        "scope_hz_fork_readonly"
+      ]
+    }
+  ]
+}

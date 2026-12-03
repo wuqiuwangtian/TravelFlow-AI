@@ -551,6 +551,26 @@ class _TripExchangeBridge:
         )
         return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=30.0)
 
+    def read_exchange_scope(self, grant: dict[str, Any]) -> dict[str, Any]:
+        """Read the authoritative read-only authorization scope bound to this device's grant."""
+        from app.services.exchange_scope import (  # type: ignore[import-not-found]
+            read_authorized_exchange_scope,
+        )
+
+        coro = read_authorized_exchange_scope(
+            self.trip_db,
+            paired_device_id=str(grant["paired_device_id"]),
+            source_device_id=str(grant["source_device_id"]),
+            dataset_id=str(grant["dataset_id"]),
+            travel_id=str(grant["travel_id"]),
+            branch_id=str(grant["branch_id"]),
+            can_write=bool(grant.get("can_write")),
+            can_lookup_receipt=bool(grant.get("can_lookup_receipt")),
+            can_read_expense_snapshot=bool(grant.get("can_read_expense_snapshot")),
+            can_read_itinerary_snapshot=bool(grant.get("can_read_itinerary_snapshot")),
+        )
+        return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=30.0)
+
     def pull_outbound_patches(self, grant: dict[str, Any]) -> dict[str, Any]:
         """Prepare & return pending expense.patch raw commands owned by this grant's device."""
         fault = self._consume_fault()
@@ -935,7 +955,13 @@ def _exchange_http_status(result: dict[str, Any]) -> int:
         return 403
     if err == "target_not_found":
         return 404
-    if err in ("intent_conflict", "baseline_conflict", "entity_exists", "invalid_target_state"):
+    if err in (
+        "intent_conflict",
+        "baseline_conflict",
+        "entity_exists",
+        "invalid_target_state",
+        "target_unavailable",
+    ):
         return 409
     return 400
 
@@ -982,6 +1008,22 @@ def _make_lan_handler(
                 if self._authenticate_paired_device() is None:
                     return
                 _send_json(self, 200, {"ok": True, "trip": coordinator.fictional_trip})
+                return
+            if self.path == "/exchange/scope":
+                device_id = self._authenticate_paired_device()
+                if device_id is None:
+                    return
+                if exchange_bridge is None:
+                    _send_json(self, 503, {"ok": False, "error": "exchange_not_enabled"})
+                    return
+                grant = coordinator.store.get_exchange_grant(
+                    device_id, self.headers["Authorization"][len("Bearer ") :]
+                )
+                if grant is None:
+                    _send_json(self, 403, {"ok": False, "error": "exchange_not_authorized"})
+                    return
+                result = exchange_bridge.read_exchange_scope(grant)
+                _send_json(self, _exchange_http_status(result), result)
                 return
             if self.path == "/exchange/expense-snapshot":
                 device_id = self._authenticate_paired_device()

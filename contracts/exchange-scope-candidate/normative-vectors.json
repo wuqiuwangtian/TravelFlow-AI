@@ -1,0 +1,349 @@
+{
+  "contract_id": "travelflow.exchange-scope-candidate",
+  "contract_version": "0.1.0-candidate.1",
+  "shared_contract_version": null,
+  "canonical_profile": "p1-host-intent-c14n-1",
+  "scenarios": [
+    {
+      "id": "ES01_bj_main_default_write_only",
+      "description": "Default single-trip grant with write + receipt lookup enabled and both read snapshots OFF.",
+      "input": {
+        "auth_state": "active_grant",
+        "db_state": "two_trips_active",
+        "grant": {
+          "paired_device_id": "android-paired-1",
+          "source_device_id": "android-business-1",
+          "dataset_id": "p3-d1-handoff-dataset",
+          "travel_id": "92ba6a148a17",
+          "travel_title": "北京三日游",
+          "branch_id": "f4f921d01f4e",
+          "branch_title": "主方案",
+          "permissions": {
+            "can_write": true,
+            "can_lookup_receipt": true,
+            "can_read_expense_snapshot": false,
+            "can_read_itinerary_snapshot": false
+          }
+        }
+      },
+      "expected": {
+        "business_outcome": "scope_active",
+        "http_status": 200,
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.exchange-scope-candidate",
+          "contract_version": "0.1.0-candidate.1",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "scope": {
+            "paired_device_id": "android-paired-1",
+            "source_device_id": "android-business-1",
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "92ba6a148a17",
+            "travel_title": "北京三日游",
+            "branch_id": "f4f921d01f4e",
+            "branch_title": "主方案",
+            "permissions": {
+              "can_write": true,
+              "can_lookup_receipt": true,
+              "can_read_expense_snapshot": false,
+              "can_read_itinerary_snapshot": false
+            },
+            "scope_sha256": "af6fafcc279176d22ad67a8155b812927414b7f5eec97046321e0477e9e76845"
+          }
+        }
+      }
+    },
+    {
+      "id": "ES02_bj_main_all_read_write",
+      "description": "Default trip grant with write, receipt lookup, expense snapshot, and itinerary snapshot all enabled.",
+      "input": {
+        "auth_state": "active_grant",
+        "db_state": "two_trips_active",
+        "grant": {
+          "paired_device_id": "android-paired-1",
+          "source_device_id": "android-business-1",
+          "dataset_id": "p3-d1-handoff-dataset",
+          "travel_id": "92ba6a148a17",
+          "travel_title": "北京三日游",
+          "branch_id": "f4f921d01f4e",
+          "branch_title": "主方案",
+          "permissions": {
+            "can_write": true,
+            "can_lookup_receipt": true,
+            "can_read_expense_snapshot": true,
+            "can_read_itinerary_snapshot": true
+          }
+        }
+      },
+      "expected": {
+        "business_outcome": "scope_active",
+        "http_status": 200,
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.exchange-scope-candidate",
+          "contract_version": "0.1.0-candidate.1",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "scope": {
+            "paired_device_id": "android-paired-1",
+            "source_device_id": "android-business-1",
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "92ba6a148a17",
+            "travel_title": "北京三日游",
+            "branch_id": "f4f921d01f4e",
+            "branch_title": "主方案",
+            "permissions": {
+              "can_write": true,
+              "can_lookup_receipt": true,
+              "can_read_expense_snapshot": true,
+              "can_read_itinerary_snapshot": true
+            },
+            "scope_sha256": "2a746d91ae76fdb9f5c624541dc3d8235731b62b2bf4eb4338e9619d6bde875d"
+          }
+        }
+      }
+    },
+    {
+      "id": "ES03_hz_main_after_explicit_rebind",
+      "description": "Second fictional trip primary branch after explicit desktop re-bind (expense snapshot ON, itinerary OFF).",
+      "input": {
+        "auth_state": "active_grant",
+        "db_state": "two_trips_active",
+        "grant": {
+          "paired_device_id": "android-paired-1",
+          "source_device_id": "android-business-1",
+          "dataset_id": "p3-d1-handoff-dataset",
+          "travel_id": "7e4a9c2b10f5",
+          "travel_title": "杭州两日游",
+          "branch_id": "c2d8e1a4b709",
+          "branch_title": "西湖主方案",
+          "permissions": {
+            "can_write": true,
+            "can_lookup_receipt": true,
+            "can_read_expense_snapshot": true,
+            "can_read_itinerary_snapshot": false
+          }
+        }
+      },
+      "expected": {
+        "business_outcome": "scope_active",
+        "http_status": 200,
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.exchange-scope-candidate",
+          "contract_version": "0.1.0-candidate.1",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "scope": {
+            "paired_device_id": "android-paired-1",
+            "source_device_id": "android-business-1",
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "7e4a9c2b10f5",
+            "travel_title": "杭州两日游",
+            "branch_id": "c2d8e1a4b709",
+            "branch_title": "西湖主方案",
+            "permissions": {
+              "can_write": true,
+              "can_lookup_receipt": true,
+              "can_read_expense_snapshot": true,
+              "can_read_itinerary_snapshot": false
+            },
+            "scope_sha256": "38169755283aabea6dd5d914c6bc8fe1ce6c0712cd1f9838a4a0327fc0c7d767"
+          }
+        }
+      }
+    },
+    {
+      "id": "ES04_hz_fork_readonly_snapshots_only",
+      "description": "Second fictional trip fork branch with read-only snapshots enabled and write/lookup disabled.",
+      "input": {
+        "auth_state": "active_grant",
+        "db_state": "two_trips_active",
+        "grant": {
+          "paired_device_id": "android-paired-2",
+          "source_device_id": "android-business-2",
+          "dataset_id": "p3-d1-handoff-dataset",
+          "travel_id": "7e4a9c2b10f5",
+          "travel_title": "杭州两日游",
+          "branch_id": "d9f1b3c5e812",
+          "branch_title": "西溪备选",
+          "permissions": {
+            "can_write": false,
+            "can_lookup_receipt": false,
+            "can_read_expense_snapshot": true,
+            "can_read_itinerary_snapshot": true
+          }
+        }
+      },
+      "expected": {
+        "business_outcome": "scope_active",
+        "http_status": 200,
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.exchange-scope-candidate",
+          "contract_version": "0.1.0-candidate.1",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "scope": {
+            "paired_device_id": "android-paired-2",
+            "source_device_id": "android-business-2",
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "7e4a9c2b10f5",
+            "travel_title": "杭州两日游",
+            "branch_id": "d9f1b3c5e812",
+            "branch_title": "西溪备选",
+            "permissions": {
+              "can_write": false,
+              "can_lookup_receipt": false,
+              "can_read_expense_snapshot": true,
+              "can_read_itinerary_snapshot": true
+            },
+            "scope_sha256": "ac2deea47dd7f1af8ac0be36e55929afa13448ca91db072c0bce24f12f974162"
+          }
+        }
+      }
+    },
+    {
+      "id": "ES05_unauthenticated_401",
+      "description": "Missing or invalid bearer credential returns 401 unauthorized without leaking any trip info.",
+      "input": {
+        "auth_state": "unauthenticated",
+        "db_state": "two_trips_active"
+      },
+      "expected": {
+        "business_outcome": "rejected_unauthenticated",
+        "http_status": 401,
+        "response": {
+          "ok": false,
+          "error": "unauthorized"
+        }
+      }
+    },
+    {
+      "id": "ES06_paired_without_grant_403",
+      "description": "Paired device without trip authorization returns 403 exchange_not_authorized without leaking any trip info.",
+      "input": {
+        "auth_state": "paired_without_grant",
+        "db_state": "two_trips_active"
+      },
+      "expected": {
+        "business_outcome": "rejected_not_authorized",
+        "http_status": 403,
+        "response": {
+          "ok": false,
+          "error": "exchange_not_authorized"
+        }
+      }
+    },
+    {
+      "id": "ES07_revoked_device_403",
+      "description": "Revoked device returns 403 device_revoked without leaking any trip info.",
+      "input": {
+        "auth_state": "revoked",
+        "db_state": "two_trips_active"
+      },
+      "expected": {
+        "business_outcome": "rejected_revoked",
+        "http_status": 403,
+        "response": {
+          "ok": false,
+          "error": "device_revoked"
+        }
+      }
+    },
+    {
+      "id": "ES08_deleted_branch_404",
+      "description": "Granted branch deleted from isolated DB returns 404 target_not_found with zero other-trip leakage.",
+      "input": {
+        "auth_state": "active_grant",
+        "db_state": "granted_branch_deleted",
+        "grant": {
+          "paired_device_id": "android-paired-2",
+          "source_device_id": "android-business-2",
+          "dataset_id": "p3-d1-handoff-dataset",
+          "travel_id": "7e4a9c2b10f5",
+          "travel_title": "杭州两日游",
+          "branch_id": "d9f1b3c5e812",
+          "branch_title": "西溪备选",
+          "permissions": {
+            "can_write": false,
+            "can_lookup_receipt": false,
+            "can_read_expense_snapshot": true,
+            "can_read_itinerary_snapshot": true
+          }
+        }
+      },
+      "expected": {
+        "business_outcome": "rejected_target_not_found",
+        "http_status": 404,
+        "response": {
+          "ok": false,
+          "error": "target_not_found"
+        }
+      }
+    },
+    {
+      "id": "ES09_archived_trip_409",
+      "description": "Granted trip archived (archived=1) returns 409 target_unavailable with zero other-trip leakage.",
+      "input": {
+        "auth_state": "active_grant",
+        "db_state": "granted_trip_archived",
+        "grant": {
+          "paired_device_id": "android-paired-1",
+          "source_device_id": "android-business-1",
+          "dataset_id": "p3-d1-handoff-dataset",
+          "travel_id": "7e4a9c2b10f5",
+          "travel_title": "杭州两日游",
+          "branch_id": "c2d8e1a4b709",
+          "branch_title": "西湖主方案",
+          "permissions": {
+            "can_write": true,
+            "can_lookup_receipt": true,
+            "can_read_expense_snapshot": true,
+            "can_read_itinerary_snapshot": false
+          }
+        }
+      },
+      "expected": {
+        "business_outcome": "rejected_target_unavailable",
+        "http_status": 409,
+        "response": {
+          "ok": false,
+          "error": "target_unavailable"
+        }
+      }
+    },
+    {
+      "id": "ES10_branch_without_head_409",
+      "description": "Granted branch missing any committed version/plan returns 409 target_unavailable with zero other-trip leakage.",
+      "input": {
+        "auth_state": "active_grant",
+        "db_state": "granted_branch_without_head",
+        "grant": {
+          "paired_device_id": "android-paired-2",
+          "source_device_id": "android-business-2",
+          "dataset_id": "p3-d1-handoff-dataset",
+          "travel_id": "7e4a9c2b10f5",
+          "travel_title": "杭州两日游",
+          "branch_id": "d9f1b3c5e812",
+          "branch_title": "西溪备选",
+          "permissions": {
+            "can_write": false,
+            "can_lookup_receipt": false,
+            "can_read_expense_snapshot": true,
+            "can_read_itinerary_snapshot": true
+          }
+        }
+      },
+      "expected": {
+        "business_outcome": "rejected_target_unavailable",
+        "http_status": 409,
+        "response": {
+          "ok": false,
+          "error": "target_unavailable"
+        }
+      }
+    }
+  ]
+}
