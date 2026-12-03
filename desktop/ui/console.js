@@ -82,10 +82,12 @@ function renderSync(busy) {
   byId("sync-env-hint").textContent = sync.windows_native
     ? "当前为 Windows 原生环境，仅开放隔离虚构测试旅行（北京三日游），不读取个人数据库或 .env；配对设备 ID 与业务来源 ID 相互独立，批准配对后仍需核对业务来源 ID 并单独授权旅行。"
     : "当前处于非 Windows 原生环境，仍可启动隔离虚构测试旅行同步服务；物理手机局域网直连请使用 Windows 原生环境。";
+  const targetUnavailable = Boolean(sync.target_unavailable);
+  const targetError = sync.target_error || "";
   byId("sync-fields").disabled = busy || Boolean(sync.running);
   byId("sync-start").disabled = busy || Boolean(sync.running) || !sync.backend_python_ready;
   byId("sync-stop").disabled = busy || !sync.running;
-  byId("sync-open-pairing").disabled = busy || !sync.running;
+  byId("sync-open-pairing").disabled = busy || !sync.running || targetUnavailable;
   const savedPort = Number(sync.config?.port || 0);
   byId("sync-state").textContent = !connected
     ? "管理连接未确认，同步服务状态暂不可操作；请等待重新核对。"
@@ -104,12 +106,24 @@ function renderSync(busy) {
   byId("sync-cert").textContent = sync.cert_sha256 || "尚未生成（首次启动时创建）";
   const trip = sync.trip;
   const availableTrips = Array.isArray(sync.available_trips) ? sync.available_trips : [];
-  byId("sync-trip").textContent = trip
-    ? `${trip.title}（${trip.branch_title || trip.branch_id}） · 旅行 ${trip.travel_id} · 分支 ${trip.branch_id} · 数据集 ${trip.dataset_id}`
-    : "首次启动时自动初始化隔离测试旅行（北京三日游）";
-  byId("sync-ledger").textContent = trip && trip.expense_count !== null
-    ? `${trip.expense_count} 笔消费 · 共 ${formatYuan(trip.paid_cents)} · 分支头 ${trip.head_revision_id} · 待发更正 ${trip.pending_outbound_count} / 已确认 ${trip.confirmed_outbound_count}`
-    : "尚未初始化";
+  byId("sync-trip").textContent = targetUnavailable
+    ? (targetError || "当前已选中的旅行已归档或分支不可用，请重新选择可用旅行与分支。")
+    : trip
+      ? `${trip.title}（${trip.branch_title || trip.branch_id}） · 旅行 ${trip.travel_id} · 分支 ${trip.branch_id} · 数据集 ${trip.dataset_id}`
+      : "首次启动时自动初始化隔离测试旅行（北京三日游）";
+  byId("sync-ledger").textContent = targetUnavailable
+    ? "当前选中目标不可用，请先重新选择可用旅行与分支"
+    : trip && trip.expense_count !== null
+      ? `${trip.expense_count} 笔消费 · 共 ${formatYuan(trip.paid_cents)} · 分支头 ${trip.head_revision_id} · 待发更正 ${trip.pending_outbound_count} / 已确认 ${trip.confirmed_outbound_count}`
+      : "尚未初始化";
+
+  const targetErrEl = byId("sync-target-error");
+  if (targetErrEl) {
+    targetErrEl.hidden = !targetUnavailable;
+    targetErrEl.textContent = targetUnavailable
+      ? (targetError || "当前已选中的旅行已归档或分支不可用，请重新选择可用旅行与分支。")
+      : "";
+  }
 
   const targetBox = byId("sync-target-box");
   if (targetBox) {
@@ -178,14 +192,24 @@ function renderSync(busy) {
     }
   }
 
-  const showPairing = connected && Boolean(sync.running) && Boolean(sync.pairing);
+  const showPairing = connected && Boolean(sync.running) && Boolean(sync.pairing) && !targetUnavailable;
   byId("sync-pairing-box").hidden = !showPairing;
   if (showPairing) {
     const pairTrip = sync.pairing.trip;
     const pairTargetEl = byId("sync-pair-target");
     if (pairTargetEl) {
+      let pairBranchTitle = pairTrip?.branch_title || "";
+      if (!pairBranchTitle && pairTrip) {
+        if (trip && trip.travel_id === pairTrip.travel_id && trip.branch_id === pairTrip.branch_id) {
+          pairBranchTitle = trip.branch_title || "";
+        } else {
+          const matchedTrip = availableTrips.find((t) => t.travel_id === pairTrip.travel_id);
+          const matchedBr = matchedTrip?.branches?.find((b) => b.branch_id === pairTrip.branch_id);
+          pairBranchTitle = matchedBr?.title || "";
+        }
+      }
       pairTargetEl.textContent = pairTrip
-        ? `${pairTrip.title} / ${pairTrip.branch_title || pairTrip.branch_id}（旅行 ${pairTrip.travel_id} · 分支 ${pairTrip.branch_id}）`
+        ? `${pairTrip.title} / ${pairBranchTitle || pairTrip.branch_id}（旅行 ${pairTrip.travel_id} · 分支 ${pairTrip.branch_id}）`
         : "—";
     }
     byId("sync-pair-endpoint").textContent = `https://${sync.pairing.lan_host}:${sync.pairing.lan_port}`;
@@ -254,6 +278,8 @@ function renderSync(busy) {
       selectedBranchId: trip?.branch_id || null,
       selectedTripTitle: trip?.title || null,
       selectedBranchTitle: trip?.branch_title || null,
+      targetUnavailable,
+      targetError,
       defaultSources: trip?.default_source_devices || [],
       receiptSources: trip?.receipt_source_devices || [],
     });
@@ -320,7 +346,15 @@ function renderSync(busy) {
           const targetDiffers = Boolean(
             grant && trip && (grant.travel_id !== trip.travel_id || grant.branch_id !== trip.branch_id)
           );
-          if (trip) {
+          if (targetUnavailable) {
+            const unavailWarn = el(
+              "p",
+              "sync-warn",
+              targetError || "当前已选中的旅行已归档或分支不可用，已暂停新授权；请先在上方重新选择可用旅行与分支。"
+            );
+            unavailWarn.dataset.targetUnavailableWarn = "true";
+            card.appendChild(unavailWarn);
+          } else if (trip) {
             const preview = el(
               "p",
               "sync-target-preview",

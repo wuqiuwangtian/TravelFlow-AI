@@ -4,6 +4,7 @@ import json
 import os
 import secrets
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -12,6 +13,7 @@ import unittest
 import urllib.error
 import urllib.request
 import webbrowser
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -215,6 +217,32 @@ class ConsoleTests(unittest.TestCase):
         port1 = pairing["lan_port"]
         pin = pairing["cert_sha256"]
         trip = pairing["trip"]
+        expected_trip_keys = {
+            "title",
+            "dataset_id",
+            "travel_id",
+            "branch_id",
+            "current_revision_id",
+        }
+        # Default single-trip path MUST preserve the exact 5-field trip payload readable by 1cb57ff
+        # on first start, re-generation (open-pairing), and copied pairing_json.
+        self.assertEqual(set(trip.keys()), expected_trip_keys)
+        self.assertEqual(
+            set(json.loads(sync["pairing_json"])["trip"].keys()),
+            expected_trip_keys,
+        )
+        console_request(record, "/api/sync-open-pairing", {"ttl_seconds": 120})
+        snap = self._wait_idle(record)
+        self.assertIsNone(snap["error"])
+        sync = snap["sync"]
+        pairing = sync["pairing"]
+        self.assertIsNotNone(pairing)
+        trip = pairing["trip"]
+        self.assertEqual(set(trip.keys()), expected_trip_keys)
+        self.assertEqual(
+            set(json.loads(sync["pairing_json"])["trip"].keys()),
+            expected_trip_keys,
+        )
         # First auto-selected port must be persisted immediately for reuse on restart.
         self.assertGreater(port1, 0)
         self.assertEqual(sync["config"]["port"], port1)
@@ -812,10 +840,21 @@ class ConsoleTests(unittest.TestCase):
             }
 
         # 1. Pair Device A on 北京三日游 / 主方案 and explicitly authorize with both read snapshots.
+        expected_trip_keys = {
+            "title",
+            "dataset_id",
+            "travel_id",
+            "branch_id",
+            "current_revision_id",
+        }
         pairing_bj = snap["sync"]["pairing"]
         self.assertEqual(pairing_bj["trip"]["travel_id"], bj_travel_id)
         self.assertEqual(pairing_bj["trip"]["branch_id"], bj_main_branch_id)
-        self.assertEqual(pairing_bj["trip"]["branch_title"], "主方案")
+        self.assertEqual(set(pairing_bj["trip"].keys()), expected_trip_keys)
+        self.assertEqual(
+            set(json.loads(snap["sync"]["pairing_json"])["trip"].keys()),
+            expected_trip_keys,
+        )
         dev_a_id = "paired-multi-dev-a"
         biz_a_id = "biz-multi-phone-a"
         headers_a = pair_device(dev_a_id, "Multi Trip Phone A", pairing_bj)
@@ -994,7 +1033,7 @@ class ConsoleTests(unittest.TestCase):
             },
         )
         snap_bad_auth = self._wait_idle(record)
-        self.assertIn("不存在于当前隔离副本中", snap_bad_auth["error"] or "")
+        self.assertIn("不存在或已不可用", snap_bad_auth["error"] or "")
 
         # 2. Switch console target to 杭州两日游 / 西湖主方案.
         #    Old pairing bundle MUST be invalidated; Device A's grant MUST NOT auto-transfer!
@@ -1058,7 +1097,8 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(pairing_hz["trip"]["travel_id"], hz_travel_id)
         self.assertEqual(pairing_hz["trip"]["branch_id"], hz_main_branch_id)
         self.assertEqual(pairing_hz["trip"]["title"], "杭州两日游")
-        self.assertEqual(pairing_hz["trip"]["branch_title"], "西湖主方案")
+        self.assertEqual(set(pairing_hz["trip"].keys()), expected_trip_keys)
+        self.assertEqual(snap["sync"]["trip"]["branch_title"], "西湖主方案")
 
         dev_b_id = "paired-multi-dev-b"
         biz_b_id = "biz-multi-phone-b"
@@ -1309,7 +1349,364 @@ class ConsoleTests(unittest.TestCase):
         self.assertIsNone(snap2["error"])
         self.assertEqual(snap2["sync"]["pairing"]["trip"]["travel_id"], hz_travel_id)
         self.assertEqual(snap2["sync"]["pairing"]["trip"]["branch_id"], hz_fork_branch_id)
-        self.assertEqual(snap2["sync"]["pairing"]["trip"]["branch_title"], "西溪备选")
+        self.assertEqual(set(snap2["sync"]["pairing"]["trip"].keys()), expected_trip_keys)
+
+    @unittest.skipUnless(
+        sync_backend_python() is not None,
+        "backend .venv python not available for LAN sync subprocess",
+    )
+    def test_console_unavailable_selected_target_blocks_substitute_pairing_and_preserves_grants(
+        self,
+    ):
+        """Archived trip or unavailable branch must never silently fall back to another target.
+
+        Verifies both branch removal and trip archival (including across full console reopen):
+        1. Prompt re-selection (`target_unavailable=True`, `target_error` set, `trip=None`).
+        2. Stop generating substitute pairing bundles (`pairing=None`, `sync-open-pairing` rejected,
+           reopen + `sync-start` does NOT generate a substitute pairing bundle).
+        3. Reject authorization requests missing an explicit valid target (`sync-authorize` without
+           `travel_id`/`branch_id` or pointing to the unavailable target).
+        4. Preserve existing grants and pending outbound patches across full console reopen.
+        5. Explicitly re-selecting an available trip/branch restores normal 5-field pairing.
+        """
+        backend_py = sync_backend_python()
+        assert backend_py is not None
+        handoff_script = (
+            Path(__file__).resolve().parents[2] / "backend" / "scripts" / "exchange_trip_handoff.py"
+        )
+        expected_trip_keys = {
+            "title",
+            "dataset_id",
+            "travel_id",
+            "branch_id",
+            "current_revision_id",
+        }
+
+        record = open_console(self.folder, browser=False)
+        console_request(record, "/api/sync-start", {"bind_host": "127.0.0.1", "port": 0})
+        snap = self._wait_idle(record)
+        self.assertIsNone(snap["error"])
+        sync = snap["sync"]
+        host = sync["lan_host"]
+        port = sync["lan_port"]
+        pin = sync["cert_sha256"]
+        trip_db = self.folder / "lan-sync" / "trip" / "travel.sqlite"
+
+        # Seed second fictional trip (杭州两日游: 西湖主方案 + 西溪备选).
+        seeded = subprocess.run(
+            [
+                str(backend_py),
+                str(handoff_script),
+                "add-second-fictional-trip",
+                "--database",
+                str(trip_db),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        hz = json.loads(seeded.stdout)["second_trip"]
+        hz_travel_id = hz["travel_id"]
+        hz_main_branch_id = hz["main_branch_id"]
+        hz_fork_branch_id = hz["fork_branch_id"]
+
+        snap = console_request(record, "/api/state")
+        bj_trip = snap["sync"]["trip"]
+        bj_travel_id = bj_trip["travel_id"]
+        bj_main_branch_id = bj_trip["branch_id"]
+        dataset_id = bj_trip["dataset_id"]
+
+        # Pair & authorize Device A on 北京三日游 / 主方案, and enqueue a pending outbound patch.
+        pairing_bj = snap["sync"]["pairing"]
+        self.assertEqual(set(pairing_bj["trip"].keys()), expected_trip_keys)
+        dev_a_id = "paired-unavail-dev-a"
+        biz_a_id = "biz-unavail-phone-a"
+        nonce = secrets.token_hex(12)
+        st_req, req = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/pair/request",
+            expected_cert_sha256=pin,
+            body={
+                "pairing_session_id": pairing_bj["pairing_session_id"],
+                "pairing_code": pairing_bj["pairing_code"],
+                "device_id": dev_a_id,
+                "device_name": "Unavailable Target Phone A",
+                "client_nonce": nonce,
+            },
+        )
+        self.assertEqual(st_req, 200)
+        sas = compute_sas_code(
+            pairing_code=pairing_bj["pairing_code"],
+            cert_sha256=pin,
+            pairing_session_id=pairing_bj["pairing_session_id"],
+            device_id=dev_a_id,
+            client_nonce=nonce,
+            server_nonce=req["server_nonce"],
+        )
+        console_request(
+            record, "/api/sync-approve", {"request_id": req["request_id"], "sas_code": sas}
+        )
+        self.assertIsNone(self._wait_idle(record)["error"])
+        st_done, done = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/pair/complete",
+            expected_cert_sha256=pin,
+            body={
+                "request_id": req["request_id"],
+                "device_id": dev_a_id,
+                "client_nonce": nonce,
+                "sas_code": sas,
+            },
+        )
+        self.assertEqual(st_done, 200)
+        headers_a = {
+            "Authorization": f"Bearer {done['device_token']}",
+            "X-Device-Id": dev_a_id,
+        }
+        console_request(
+            record,
+            "/api/sync-authorize",
+            {
+                "device_id": dev_a_id,
+                "source_device_id": biz_a_id,
+                "travel_id": bj_travel_id,
+                "branch_id": bj_main_branch_id,
+                "can_read_expense_snapshot": True,
+                "can_read_itinerary_snapshot": True,
+            },
+        )
+        self.assertIsNone(self._wait_idle(record)["error"])
+
+        create_raw = json.dumps(
+            {
+                "profile": "p1-host-control-1",
+                "kind": "expense.create",
+                "operation": {
+                    "dataset_id": dataset_id,
+                    "source_device_id": biz_a_id,
+                    "operation_id": "op-unavail-bj-1",
+                },
+                "target": {
+                    "travel_id": bj_travel_id,
+                    "branch_id": bj_main_branch_id,
+                    "entity_id": "bj-unavail-metro-1",
+                },
+                "expected_revision_id": bj_trip["head_revision_id"],
+                "payload": {
+                    "title": "北京地铁",
+                    "amount_cents": 1723,
+                    "currency": "CNY",
+                    "paid_on": None,
+                    "category": "transport",
+                    "day": None,
+                    "activity_id": None,
+                    "notes": "归档失效保护实测",
+                    "receipt_ids": [],
+                    "allow_shared_receipts": False,
+                    "budget_item_id": None,
+                    "settles_budget": False,
+                },
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        st_ac, res_ac = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-create",
+            expected_cert_sha256=pin,
+            raw_body=create_raw,
+            headers=headers_a,
+        )
+        self.assertEqual(st_ac, 200)
+        bj_v_created = res_ac["receipt"]["result_revision_id"]
+
+        subprocess.run(
+            [
+                str(backend_py),
+                str(handoff_script),
+                "edit-expense",
+                "--database",
+                str(trip_db),
+                "--version-id",
+                bj_v_created,
+                "--expense-id",
+                "bj-unavail-metro-1",
+                "--amount",
+                "21.50",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        # Case 1: Explicitly select 杭州两日游 / 西溪备选, open pairing, then make that branch
+        # unavailable (delete its branch/version rows in isolated DB).
+        console_request(
+            record,
+            "/api/sync-select-target",
+            {"travel_id": hz_travel_id, "branch_id": hz_fork_branch_id},
+        )
+        self.assertIsNone(self._wait_idle(record)["error"])
+        console_request(record, "/api/sync-open-pairing", {})
+        snap_fork_ok = self._wait_idle(record)
+        self.assertIsNone(snap_fork_ok["error"])
+        self.assertIsNotNone(snap_fork_ok["sync"]["pairing"])
+
+        with closing(sqlite3.connect(trip_db)) as db:
+            db.execute(
+                "DELETE FROM plans WHERE version_id IN "
+                "(SELECT id FROM versions WHERE branch_id = ?)",
+                (hz_fork_branch_id,),
+            )
+            db.execute("DELETE FROM versions WHERE branch_id = ?", (hz_fork_branch_id,))
+            db.execute("DELETE FROM branches WHERE id = ?", (hz_fork_branch_id,))
+            db.commit()
+
+        snap_br_dead = console_request(record, "/api/state")
+        self.assertTrue(snap_br_dead["sync"]["target_unavailable"])
+        self.assertIn("重新选择", snap_br_dead["sync"]["target_error"] or "")
+        self.assertIsNone(snap_br_dead["sync"]["trip"])
+        self.assertIsNone(snap_br_dead["sync"]["pairing"])
+        self.assertIsNone(snap_br_dead["sync"]["pairing_json"])
+        self.assertEqual(len(snap_br_dead["sync"]["exchange_grants"]), 1)
+        self.assertEqual(snap_br_dead["sync"]["exchange_grants"][0]["travel_id"], bj_travel_id)
+
+        # open-pairing and missing-target authorize MUST both be rejected (no silent fallback!).
+        console_request(record, "/api/sync-open-pairing", {})
+        snap_op_rej = self._wait_idle(record)
+        self.assertIn("重新选择", snap_op_rej["error"] or "")
+        self.assertIsNone(snap_op_rej["sync"]["pairing"])
+
+        console_request(
+            record,
+            "/api/sync-authorize",
+            {"device_id": dev_a_id, "source_device_id": biz_a_id},
+        )
+        snap_auth_rej = self._wait_idle(record)
+        self.assertIn("重新选择", snap_auth_rej["error"] or "")
+        self.assertEqual(snap_auth_rej["sync"]["exchange_grants"][0]["travel_id"], bj_travel_id)
+
+        # Case 2: Explicitly select 杭州两日游 / 西湖主方案, then archive 杭州两日游 (archived = 1).
+        console_request(
+            record,
+            "/api/sync-select-target",
+            {"travel_id": hz_travel_id, "branch_id": hz_main_branch_id},
+        )
+        self.assertIsNone(self._wait_idle(record)["error"])
+        console_request(record, "/api/sync-open-pairing", {})
+        self.assertIsNone(self._wait_idle(record)["error"])
+
+        with closing(sqlite3.connect(trip_db)) as db:
+            db.execute("UPDATE sessions SET archived = 1 WHERE id = ?", (hz_travel_id,))
+            db.commit()
+
+        snap_arch = console_request(record, "/api/state")
+        self.assertTrue(snap_arch["sync"]["target_unavailable"])
+        self.assertIn("已归档", snap_arch["sync"]["target_error"] or "")
+        self.assertIn("重新选择", snap_arch["sync"]["target_error"] or "")
+        self.assertIsNone(snap_arch["sync"]["trip"])
+        self.assertIsNone(snap_arch["sync"]["pairing"])
+        self.assertIsNone(snap_arch["sync"]["pairing_json"])
+
+        console_request(record, "/api/sync-open-pairing", {})
+        snap_arch_op = self._wait_idle(record)
+        self.assertIn("已归档", snap_arch_op["error"] or "")
+        self.assertIsNone(snap_arch_op["sync"]["pairing"])
+
+        console_request(
+            record,
+            "/api/sync-authorize",
+            {"device_id": dev_a_id, "source_device_id": biz_a_id},
+        )
+        snap_arch_auth = self._wait_idle(record)
+        self.assertIn("已归档", snap_arch_auth["error"] or "")
+
+        # Close and reopen the entire console: unavailable target MUST persist, NO substitute
+        # pairing bundle on sync-start, missing-target authorize STILL rejected, AND existing
+        # Device A grant + pending outbound patch remain completely preserved and functional!
+        close_console(self.folder)
+        record2 = open_console(self.folder, browser=False)
+        snap_re = console_request(record2, "/api/state")
+        self.assertFalse(snap_re["sync"]["running"])
+        self.assertTrue(snap_re["sync"]["target_unavailable"])
+        self.assertIn("已归档", snap_re["sync"]["target_error"] or "")
+        self.assertIsNone(snap_re["sync"]["trip"])
+        self.assertIsNone(snap_re["sync"]["pairing"])
+        self.assertEqual(len(snap_re["sync"]["exchange_grants"]), 1)
+        self.assertEqual(snap_re["sync"]["exchange_grants"][0]["travel_id"], bj_travel_id)
+        self.assertEqual(snap_re["sync"]["exchange_grants"][0]["branch_id"], bj_main_branch_id)
+
+        console_request(record2, "/api/sync-start", {})
+        snap_re_start = self._wait_idle(record2)
+        self.assertIsNone(snap_re_start["error"])
+        self.assertTrue(snap_re_start["sync"]["running"])
+        self.assertEqual(snap_re_start["sync"]["lan_port"], port)
+        self.assertEqual(snap_re_start["sync"]["cert_sha256"], pin)
+        self.assertTrue(snap_re_start["sync"]["target_unavailable"])
+        self.assertIsNone(snap_re_start["sync"]["trip"])
+        self.assertIsNone(snap_re_start["sync"]["pairing"])
+        self.assertIsNone(snap_re_start["sync"]["pairing_json"])
+
+        console_request(record2, "/api/sync-open-pairing", {})
+        self.assertIn("已归档", self._wait_idle(record2)["error"] or "")
+        console_request(
+            record2,
+            "/api/sync-authorize",
+            {"device_id": dev_a_id, "source_device_id": biz_a_id},
+        )
+        self.assertIn("已归档", self._wait_idle(record2)["error"] or "")
+
+        # Device A's existing grant and pending outbound patch STILL work after reopen!
+        st_a_exp, res_a_exp = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/expense-snapshot",
+            expected_cert_sha256=pin,
+            headers=headers_a,
+        )
+        self.assertEqual(st_a_exp, 200)
+        self.assertEqual(res_a_exp["snapshot"]["travel_id"], bj_travel_id)
+        self.assertEqual(res_a_exp["snapshot"]["ledger_summary"]["paid_cents"], 8635 + 2150)
+
+        st_a_pull, res_a_pull = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-patch/pull",
+            expected_cert_sha256=pin,
+            raw_body=b"{}",
+            headers=headers_a,
+        )
+        self.assertEqual(st_a_pull, 200)
+        self.assertEqual(len(res_a_pull["items"]), 1)
+        self.assertEqual(res_a_pull["items"][0]["entity_id"], "bj-unavail-metro-1")
+
+        # Explicitly re-selecting 北京三日游 / 主方案 clears the block & restores 5-field pairing.
+        console_request(
+            record2,
+            "/api/sync-select-target",
+            {"travel_id": bj_travel_id, "branch_id": bj_main_branch_id},
+        )
+        snap_rec = self._wait_idle(record2)
+        self.assertIsNone(snap_rec["error"])
+        self.assertFalse(snap_rec["sync"]["target_unavailable"])
+        self.assertEqual(snap_rec["sync"]["trip"]["travel_id"], bj_travel_id)
+
+        console_request(record2, "/api/sync-open-pairing", {})
+        snap_rec_pair = self._wait_idle(record2)
+        self.assertIsNone(snap_rec_pair["error"])
+        self.assertIsNotNone(snap_rec_pair["sync"]["pairing"])
+        self.assertEqual(set(snap_rec_pair["sync"]["pairing"]["trip"].keys()), expected_trip_keys)
+        self.assertEqual(
+            set(json.loads(snap_rec_pair["sync"]["pairing_json"])["trip"].keys()),
+            expected_trip_keys,
+        )
 
 
 if __name__ == "__main__":

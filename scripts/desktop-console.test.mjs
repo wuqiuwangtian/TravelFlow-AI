@@ -436,9 +436,29 @@ test('management UI selects target trip/branch, previews target before auth, and
         pairing_session_id: 'sess-bj',
         pairing_code: '123456',
         expires_at: '2026-12-03T12:00:00Z',
-        trip: { title: '北京三日游', branch_title: '主方案', travel_id: '92ba6a148a17', branch_id: 'f4f921d01f4e' },
+        trip: {
+          title: '北京三日游',
+          dataset_id: 'p3-d1-handoff-dataset',
+          travel_id: '92ba6a148a17',
+          branch_id: 'f4f921d01f4e',
+          current_revision_id: 'rev-bj-1',
+        },
       },
-      pairing_json: '{}',
+      pairing_json: JSON.stringify({
+        lan_host: '127.0.0.1',
+        lan_port: 18443,
+        cert_sha256: 'c'.repeat(64),
+        pairing_session_id: 'sess-bj',
+        pairing_code: '123456',
+        expires_at: '2026-12-03T12:00:00Z',
+        trip: {
+          title: '北京三日游',
+          dataset_id: 'p3-d1-handoff-dataset',
+          travel_id: '92ba6a148a17',
+          branch_id: 'f4f921d01f4e',
+          current_revision_id: 'rev-bj-1',
+        },
+      }),
       pending_requests: [],
       devices: [
         { device_id: 'dev-a', device_name: 'Phone A', status: 'active', paired_at: '2026-12-03T00:00:00Z', revoked_at: null },
@@ -477,6 +497,7 @@ test('management UI selects target trip/branch, previews target before auth, and
       },
     },
   };
+  const copied = [];
   const context = vm.createContext({
     document: {
       getElementById: node,
@@ -488,6 +509,7 @@ test('management UI selects target trip/branch, previews target before auth, and
       addEventListener() {},
     },
     window: { confirm: () => true, addEventListener() {} },
+    navigator: { clipboard: { writeText: async (txt) => { copied.push(txt); } } },
     location: { hash: '#fixture' },
     history: { replaceState() {} },
     sessionStorage: { setItem() {} },
@@ -524,11 +546,19 @@ test('management UI selects target trip/branch, previews target before auth, and
   await tick();
   await vm.runInContext('refresh()', context);
 
-  // 1. Target selector shows 2 trips & 2 branches for 北京三日游, and pre-auth target preview matches.
+  // 1. Target selector shows 2 trips & 2 branches for 北京三日游, pairing copy preserves exact
+  //    5-field trip payload readable by 1cb57ff, while desktop UI still displays branch_title.
   assert.equal(node('sync-target-box').hidden, false);
   assert.equal(node('sync-trip-select').children.length, 2);
   assert.equal(node('sync-branch-select').children.length, 2);
   assert.match(node('sync-pair-target').textContent, /北京三日游 \/ 主方案/);
+  node('sync-copy-pairing').click();
+  await tick();
+  assert.equal(copied.length, 1);
+  assert.deepEqual(
+    Object.keys(JSON.parse(copied[0]).trip).sort(),
+    ['branch_id', 'current_revision_id', 'dataset_id', 'title', 'travel_id'],
+  );
   const list = node('sync-devices-list');
   const preview1 = findAll(list, (n) => Boolean(n.dataset?.authorizeTarget))[0];
   assert.ok(preview1, 'pre-auth target preview must render');
@@ -582,4 +612,25 @@ test('management UI selects target trip/branch, previews target before auth, and
       can_read_itinerary_snapshot: false,
     },
   });
+
+  // 5. When the explicitly selected trip is archived or its branch becomes unavailable:
+  //    UI prompts re-selection, disables pairing generation & authorization, hides pairing box,
+  //    keeps existing grants visible, and keeps apply-target enabled for re-selection.
+  fixture.sync.trip = null;
+  fixture.sync.pairing = null;
+  fixture.sync.pairing_json = null;
+  fixture.sync.target_unavailable = true;
+  fixture.sync.target_error = '已选中的旅行「杭州两日游」（7e4a9c2b10f5）已归档，请重新选择可用旅行与分支。';
+  fixture.sync.available_trips = [availableTrips[0]];
+  await vm.runInContext('refresh()', context);
+  assert.equal(node('sync-target-error').hidden, false);
+  assert.match(node('sync-target-error').textContent, /已归档/);
+  assert.equal(node('sync-open-pairing').disabled, true);
+  assert.equal(node('sync-pairing-box').hidden, true);
+  assert.equal(node('sync-copy-pairing').disabled, true);
+  assert.equal(node('sync-apply-target').disabled, false);
+  const unavailWarn = findAll(list, (n) => n.dataset?.targetUnavailableWarn === 'true')[0];
+  assert.ok(unavailWarn, 'unavailable target warning must render in active device card');
+  const authBtnDisabled = findAll(list, (n) => n.dataset?.action === 'sync-authorize')[0];
+  assert.equal(authBtnDisabled.disabled, true);
 });
