@@ -20,6 +20,7 @@ import hmac
 import http.client
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -40,6 +41,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 FICTIONAL_EXPECTED_JSON = REPO_ROOT / "desktop" / "tests" / "fixtures" / "d1" / "expected.json"
 PROTOCOL_VERSION = "travelflow-lan-pairing/0-draft"
 DEFAULT_PAIRING_TTL_SECONDS = 120
+SCOPE_VERSION_V1 = "0.1.0-candidate.1"
+SCOPE_VERSION_V2 = "0.1.0-candidate.2"
+SUPPORTED_SCOPE_VERSIONS = frozenset({SCOPE_VERSION_V1, SCOPE_VERSION_V2})
+GRANT_VERSION_RE = re.compile(r"^gv-[0-9a-f]{12}-[1-9][0-9]*$")
 
 PAIRING_SCHEMA = """
 CREATE TABLE IF NOT EXISTS paired_devices (
@@ -49,6 +54,12 @@ CREATE TABLE IF NOT EXISTS paired_devices (
     status TEXT NOT NULL CHECK (status IN ('active', 'revoked')),
     paired_at TEXT NOT NULL,
     revoked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS grant_version_state (
+    paired_device_id TEXT PRIMARY KEY,
+    last_grant_seq INTEGER NOT NULL DEFAULT 0,
+    epoch_token TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS device_exchange_grants (
@@ -61,6 +72,7 @@ CREATE TABLE IF NOT EXISTS device_exchange_grants (
     can_lookup_receipt INTEGER NOT NULL DEFAULT 1,
     can_read_expense_snapshot INTEGER NOT NULL DEFAULT 0,
     can_read_itinerary_snapshot INTEGER NOT NULL DEFAULT 0,
+    grant_version TEXT NOT NULL DEFAULT '',
     granted_at TEXT NOT NULL
 );
 """
@@ -196,7 +208,54 @@ class PairingStore:
                     "ALTER TABLE device_exchange_grants "
                     "ADD COLUMN can_read_itinerary_snapshot INTEGER NOT NULL DEFAULT 0"
                 )
+            if "grant_version" not in cols:
+                db.execute(
+                    "ALTER TABLE device_exchange_grants "
+                    "ADD COLUMN grant_version TEXT NOT NULL DEFAULT ''"
+                )
+            # Backfill stable monotonic grant_version for any legacy rows missing one.
+            db.execute("BEGIN IMMEDIATE")
+            legacy_rows = db.execute(
+                "SELECT paired_device_id FROM device_exchange_grants WHERE grant_version = ''"
+            ).fetchall()
+            for legacy_row in legacy_rows:
+                gv = self._allocate_next_grant_version(db, str(legacy_row[0]))
+                db.execute(
+                    "UPDATE device_exchange_grants SET grant_version = ? "
+                    "WHERE paired_device_id = ? AND grant_version = ''",
+                    (gv, str(legacy_row[0])),
+                )
+            db.execute("COMMIT")
         _chmod_0600(self.db_path)
+
+    @staticmethod
+    def _allocate_next_grant_version(db: sqlite3.Connection, paired_device_id: str) -> str:
+        """Allocate a strictly monotonic per-device grant_version inside an open transaction.
+
+        grant_version_state is intentionally NOT cascaded on device_exchange_grants deletion so
+        A -> B -> A rebinds and revoke -> re-pair -> re-authorize cycles never reuse a version.
+        """
+        row = db.execute(
+            "SELECT last_grant_seq, epoch_token FROM grant_version_state "
+            "WHERE paired_device_id = ?",
+            (paired_device_id,),
+        ).fetchone()
+        if row is None:
+            epoch_token = secrets.token_hex(6)
+            next_seq = 1
+            db.execute(
+                "INSERT INTO grant_version_state(paired_device_id, last_grant_seq, epoch_token) "
+                "VALUES (?, ?, ?)",
+                (paired_device_id, next_seq, epoch_token),
+            )
+        else:
+            next_seq = int(row[0]) + 1
+            epoch_token = str(row[1])
+            db.execute(
+                "UPDATE grant_version_state SET last_grant_seq = ? WHERE paired_device_id = ?",
+                (next_seq, paired_device_id),
+            )
+        return f"gv-{epoch_token}-{next_seq}"
 
     def save_paired_device(self, device_id: str, device_name: str, token_sha256: str) -> None:
         now = datetime.now(UTC).isoformat()
@@ -281,12 +340,13 @@ class PairingStore:
             if dev is None or dev["status"] != "active":
                 db.execute("ROLLBACK")
                 return None
+            grant_version = self._allocate_next_grant_version(db, paired_device_id)
             db.execute(
                 "INSERT INTO device_exchange_grants("
                 "paired_device_id, dataset_id, source_device_id, travel_id, branch_id, "
                 "can_write, can_lookup_receipt, can_read_expense_snapshot, "
-                "can_read_itinerary_snapshot, granted_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "can_read_itinerary_snapshot, grant_version, granted_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(paired_device_id) DO UPDATE SET "
                 "dataset_id = excluded.dataset_id, "
                 "source_device_id = excluded.source_device_id, "
@@ -296,6 +356,7 @@ class PairingStore:
                 "can_lookup_receipt = excluded.can_lookup_receipt, "
                 "can_read_expense_snapshot = excluded.can_read_expense_snapshot, "
                 "can_read_itinerary_snapshot = excluded.can_read_itinerary_snapshot, "
+                "grant_version = excluded.grant_version, "
                 "granted_at = excluded.granted_at",
                 (
                     paired_device_id,
@@ -307,6 +368,7 @@ class PairingStore:
                     1 if can_lookup_receipt else 0,
                     1 if can_read_expense_snapshot else 0,
                     1 if can_read_itinerary_snapshot else 0,
+                    grant_version,
                     now,
                 ),
             )
@@ -325,19 +387,22 @@ class PairingStore:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("BEGIN IMMEDIATE")
-            cur = db.execute(
-                "UPDATE device_exchange_grants "
-                "SET can_read_expense_snapshot = ? "
-                "WHERE paired_device_id = ? "
-                "  AND EXISTS ("
-                "    SELECT 1 FROM paired_devices "
-                "    WHERE device_id = ? AND status = 'active'"
-                "  )",
-                (1 if allow else 0, paired_device_id, paired_device_id),
-            )
-            if cur.rowcount == 0:
+            exists = db.execute(
+                "SELECT 1 FROM device_exchange_grants g "
+                "JOIN paired_devices d ON d.device_id = g.paired_device_id "
+                "WHERE g.paired_device_id = ? AND d.status = 'active'",
+                (paired_device_id,),
+            ).fetchone()
+            if exists is None:
                 db.execute("ROLLBACK")
                 return None
+            grant_version = self._allocate_next_grant_version(db, paired_device_id)
+            db.execute(
+                "UPDATE device_exchange_grants "
+                "SET can_read_expense_snapshot = ?, grant_version = ? "
+                "WHERE paired_device_id = ?",
+                (1 if allow else 0, grant_version, paired_device_id),
+            )
             row = db.execute(
                 "SELECT * FROM device_exchange_grants WHERE paired_device_id = ?",
                 (paired_device_id,),
@@ -353,19 +418,22 @@ class PairingStore:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("BEGIN IMMEDIATE")
-            cur = db.execute(
-                "UPDATE device_exchange_grants "
-                "SET can_read_itinerary_snapshot = ? "
-                "WHERE paired_device_id = ? "
-                "  AND EXISTS ("
-                "    SELECT 1 FROM paired_devices "
-                "    WHERE device_id = ? AND status = 'active'"
-                "  )",
-                (1 if allow else 0, paired_device_id, paired_device_id),
-            )
-            if cur.rowcount == 0:
+            exists = db.execute(
+                "SELECT 1 FROM device_exchange_grants g "
+                "JOIN paired_devices d ON d.device_id = g.paired_device_id "
+                "WHERE g.paired_device_id = ? AND d.status = 'active'",
+                (paired_device_id,),
+            ).fetchone()
+            if exists is None:
                 db.execute("ROLLBACK")
                 return None
+            grant_version = self._allocate_next_grant_version(db, paired_device_id)
+            db.execute(
+                "UPDATE device_exchange_grants "
+                "SET can_read_itinerary_snapshot = ?, grant_version = ? "
+                "WHERE paired_device_id = ?",
+                (1 if allow else 0, grant_version, paired_device_id),
+            )
             row = db.execute(
                 "SELECT * FROM device_exchange_grants WHERE paired_device_id = ?",
                 (paired_device_id,),
@@ -551,7 +619,9 @@ class _TripExchangeBridge:
         )
         return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=30.0)
 
-    def read_exchange_scope(self, grant: dict[str, Any]) -> dict[str, Any]:
+    def read_exchange_scope(
+        self, grant: dict[str, Any], *, contract_version: str = SCOPE_VERSION_V1
+    ) -> dict[str, Any]:
         """Read the authoritative read-only authorization scope bound to this device's grant."""
         from app.services.exchange_scope import (  # type: ignore[import-not-found]
             read_authorized_exchange_scope,
@@ -568,6 +638,8 @@ class _TripExchangeBridge:
             can_lookup_receipt=bool(grant.get("can_lookup_receipt")),
             can_read_expense_snapshot=bool(grant.get("can_read_expense_snapshot")),
             can_read_itinerary_snapshot=bool(grant.get("can_read_itinerary_snapshot")),
+            contract_version=contract_version,
+            grant_version=str(grant.get("grant_version") or ""),
         )
         return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=30.0)
 
@@ -685,9 +757,59 @@ class PairingCoordinator:
         self.cert_sha256 = cert_sha256
         self.fictional_trip = _load_fictional_trip()
         self._lock = threading.Lock()
+        self._device_locks_guard = threading.Lock()
+        self._device_locks: dict[str, threading.RLock] = {}
         self._sessions: dict[str, dict[str, Any]] = {}
         self._requests: dict[str, dict[str, Any]] = {}
         self._observed_source_devices: dict[str, dict[str, Any]] = {}
+
+    def device_exchange_lock(self, device_id: str) -> threading.RLock:
+        """Return the per-device RLock serializing exchange operations with grant mutations."""
+        with self._device_locks_guard:
+            lock = self._device_locks.get(device_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._device_locks[device_id] = lock
+            return lock
+
+    def bind_exchange_grant(
+        self,
+        *,
+        paired_device_id: str,
+        dataset_id: str,
+        source_device_id: str,
+        travel_id: str,
+        branch_id: str,
+        can_write: bool = True,
+        can_lookup_receipt: bool = True,
+        can_read_expense_snapshot: bool = False,
+        can_read_itinerary_snapshot: bool = False,
+    ) -> dict[str, Any] | None:
+        """Atomically rebind a device grant serialized against in-flight exchange requests."""
+        with self.device_exchange_lock(paired_device_id):
+            return self.store.bind_exchange_grant(
+                paired_device_id=paired_device_id,
+                dataset_id=dataset_id,
+                source_device_id=source_device_id,
+                travel_id=travel_id,
+                branch_id=branch_id,
+                can_write=can_write,
+                can_lookup_receipt=can_lookup_receipt,
+                can_read_expense_snapshot=can_read_expense_snapshot,
+                can_read_itinerary_snapshot=can_read_itinerary_snapshot,
+            )
+
+    def set_snapshot_read_permission(
+        self, paired_device_id: str, *, allow: bool
+    ) -> dict[str, Any] | None:
+        with self.device_exchange_lock(paired_device_id):
+            return self.store.set_snapshot_read_permission(paired_device_id, allow=allow)
+
+    def set_itinerary_snapshot_permission(
+        self, paired_device_id: str, *, allow: bool
+    ) -> dict[str, Any] | None:
+        with self.device_exchange_lock(paired_device_id):
+            return self.store.set_itinerary_snapshot_permission(paired_device_id, allow=allow)
 
     def open_pairing_session(
         self, ttl_seconds: int = DEFAULT_PAIRING_TTL_SECONDS
@@ -798,8 +920,9 @@ class PairingCoordinator:
     def revoke_device(self, device_id: str) -> bool:
         """Revoke active paired credential AND invalidate any in-flight requests for device_id."""
         invalidated_pending = False
-        with self._lock:
-            # Serialize persistent revocation and pending-request invalidation with claim.
+        with self.device_exchange_lock(device_id), self._lock:
+            # Serialize persistent revocation and pending-request invalidation with claim
+            # and any in-flight /exchange/* operations for this device.
             revoked_active = self.store.revoke_device(device_id)
             self._observed_source_devices.pop(device_id, None)
             for req in self._requests.values():
@@ -824,7 +947,7 @@ class PairingCoordinator:
         assert isinstance(request_id, str) and isinstance(device_id, str)
         assert isinstance(client_nonce, str) and isinstance(sas_code, str)
 
-        with self._lock:
+        with self.device_exchange_lock(device_id), self._lock:
             req = self._requests.get(request_id)
             if req is None:
                 return 404, {"ok": False, "error": "request_not_found"}
@@ -961,6 +1084,7 @@ def _exchange_http_status(result: dict[str, Any]) -> int:
         "entity_exists",
         "invalid_target_state",
         "target_unavailable",
+        "grant_version_mismatch",
     ):
         return 409
     return 400
@@ -974,7 +1098,7 @@ def _make_lan_handler(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _authenticate_paired_device(self) -> str | None:
+        def _authenticate_paired_device(self) -> tuple[str, str] | None:
             auth = self.headers.get("Authorization", "")
             device_id = self.headers.get("X-Device-Id", "")
             if not auth.startswith("Bearer ") or not device_id:
@@ -988,7 +1112,50 @@ def _make_lan_handler(
             if verdict != "active":
                 _send_json(self, 401, {"ok": False, "error": "unauthorized"})
                 return None
-            return device_id
+            return device_id, token
+
+        def _parse_scope_version(self) -> tuple[str | None, str | None]:
+            values = self.headers.get_all("X-Exchange-Scope-Version")
+            if not values:
+                return SCOPE_VERSION_V1, None
+            if len(values) != 1:
+                return None, "unsupported_scope_version"
+            raw = values[0]
+            if raw not in SUPPORTED_SCOPE_VERSIONS:
+                return None, "unsupported_scope_version"
+            return raw, None
+
+        def _parse_expected_grant_version(self) -> tuple[str | None, str | None]:
+            values = self.headers.get_all("X-Exchange-Grant-Version")
+            if not values:
+                return None, None
+            if len(values) != 1:
+                return None, "invalid_grant_version"
+            raw = values[0]
+            if not isinstance(raw, str) or len(raw) > 64 or not GRANT_VERSION_RE.match(raw):
+                return None, "invalid_grant_version"
+            return raw, None
+
+        def _authorize_exchange_locked(
+            self,
+            device_id: str,
+            token: str,
+            *,
+            expected_grant_version: str | None = None,
+        ) -> tuple[dict[str, Any] | None, tuple[int, dict[str, Any]] | None]:
+            verdict = coordinator.store.verify_bearer(device_id, token)
+            if verdict == "revoked":
+                return None, (403, {"ok": False, "error": "device_revoked"})
+            if verdict != "active":
+                return None, (401, {"ok": False, "error": "unauthorized"})
+            grant = coordinator.store.get_exchange_grant(device_id, token)
+            if grant is None:
+                return None, (403, {"ok": False, "error": "exchange_not_authorized"})
+            if expected_grant_version is not None:
+                actual_gv = str(grant.get("grant_version") or "")
+                if not actual_gv or not hmac.compare_digest(actual_gv, expected_grant_version):
+                    return None, (409, {"ok": False, "error": "grant_version_mismatch"})
+            return grant, None
 
         def do_GET(self) -> None:
             if self.path == "/health":
@@ -1010,57 +1177,78 @@ def _make_lan_handler(
                 _send_json(self, 200, {"ok": True, "trip": coordinator.fictional_trip})
                 return
             if self.path == "/exchange/scope":
-                device_id = self._authenticate_paired_device()
-                if device_id is None:
+                auth_info = self._authenticate_paired_device()
+                if auth_info is None:
+                    return
+                device_id, token = auth_info
+                scope_version, scope_err = self._parse_scope_version()
+                if scope_err is not None or scope_version is None:
+                    _send_json(self, 400, {"ok": False, "error": "unsupported_scope_version"})
                     return
                 if exchange_bridge is None:
                     _send_json(self, 503, {"ok": False, "error": "exchange_not_enabled"})
                     return
-                grant = coordinator.store.get_exchange_grant(
-                    device_id, self.headers["Authorization"][len("Bearer ") :]
-                )
-                if grant is None:
-                    _send_json(self, 403, {"ok": False, "error": "exchange_not_authorized"})
-                    return
-                result = exchange_bridge.read_exchange_scope(grant)
+                with coordinator.device_exchange_lock(device_id):
+                    grant, err_resp = self._authorize_exchange_locked(device_id, token)
+                    if err_resp is not None or grant is None:
+                        assert err_resp is not None
+                        _send_json(self, err_resp[0], err_resp[1])
+                        return
+                    result = exchange_bridge.read_exchange_scope(
+                        grant, contract_version=scope_version
+                    )
                 _send_json(self, _exchange_http_status(result), result)
                 return
             if self.path == "/exchange/expense-snapshot":
-                device_id = self._authenticate_paired_device()
-                if device_id is None:
+                auth_info = self._authenticate_paired_device()
+                if auth_info is None:
                     return
+                device_id, token = auth_info
                 if exchange_bridge is None:
                     _send_json(self, 503, {"ok": False, "error": "exchange_not_enabled"})
                     return
-                grant = coordinator.store.get_exchange_grant(
-                    device_id, self.headers["Authorization"][len("Bearer ") :]
-                )
-                if grant is None:
-                    _send_json(self, 403, {"ok": False, "error": "exchange_not_authorized"})
+                expected_gv, gv_err = self._parse_expected_grant_version()
+                if gv_err is not None:
+                    _send_json(self, 400, {"ok": False, "error": gv_err})
                     return
-                if not bool(grant.get("can_read_expense_snapshot")):
-                    _send_json(self, 403, {"ok": False, "error": "unauthorized"})
-                    return
-                result = exchange_bridge.read_expense_snapshot(grant)
+                with coordinator.device_exchange_lock(device_id):
+                    grant, err_resp = self._authorize_exchange_locked(
+                        device_id, token, expected_grant_version=expected_gv
+                    )
+                    if err_resp is not None or grant is None:
+                        assert err_resp is not None
+                        _send_json(self, err_resp[0], err_resp[1])
+                        return
+                    if not bool(grant.get("can_read_expense_snapshot")):
+                        _send_json(self, 403, {"ok": False, "error": "unauthorized"})
+                        return
+                    result = exchange_bridge.read_expense_snapshot(grant)
                 _send_json(self, _exchange_http_status(result), result)
                 return
             if self.path == "/exchange/itinerary-snapshot":
-                device_id = self._authenticate_paired_device()
-                if device_id is None:
+                auth_info = self._authenticate_paired_device()
+                if auth_info is None:
                     return
+                device_id, token = auth_info
                 if exchange_bridge is None:
                     _send_json(self, 503, {"ok": False, "error": "exchange_not_enabled"})
                     return
-                grant = coordinator.store.get_exchange_grant(
-                    device_id, self.headers["Authorization"][len("Bearer ") :]
-                )
-                if grant is None:
-                    _send_json(self, 403, {"ok": False, "error": "exchange_not_authorized"})
+                expected_gv, gv_err = self._parse_expected_grant_version()
+                if gv_err is not None:
+                    _send_json(self, 400, {"ok": False, "error": gv_err})
                     return
-                if not bool(grant.get("can_read_itinerary_snapshot")):
-                    _send_json(self, 403, {"ok": False, "error": "unauthorized"})
-                    return
-                result = exchange_bridge.read_itinerary_snapshot(grant)
+                with coordinator.device_exchange_lock(device_id):
+                    grant, err_resp = self._authorize_exchange_locked(
+                        device_id, token, expected_grant_version=expected_gv
+                    )
+                    if err_resp is not None or grant is None:
+                        assert err_resp is not None
+                        _send_json(self, err_resp[0], err_resp[1])
+                        return
+                    if not bool(grant.get("can_read_itinerary_snapshot")):
+                        _send_json(self, 403, {"ok": False, "error": "unauthorized"})
+                        return
+                    result = exchange_bridge.read_itinerary_snapshot(grant)
                 _send_json(self, _exchange_http_status(result), result)
                 return
             _send_json(self, 404, {"ok": False, "error": "not_found"})
@@ -1072,58 +1260,74 @@ def _make_lan_handler(
                 "/exchange/expense-patch/pull",
                 "/exchange/expense-patch/confirm",
             ):
-                device_id = self._authenticate_paired_device()
-                if device_id is None:
+                auth_info = self._authenticate_paired_device()
+                if auth_info is None:
                     return
+                device_id, token = auth_info
                 if exchange_bridge is None:
                     _send_json(self, 503, {"ok": False, "error": "exchange_not_enabled"})
+                    return
+                expected_gv, gv_err = self._parse_expected_grant_version()
+                if gv_err is not None:
+                    _send_json(self, 400, {"ok": False, "error": gv_err})
                     return
                 raw_bytes = _read_raw_body(self)
                 if raw_bytes is None:
                     _send_json(self, 400, {"ok": False, "error": "invalid_body"})
                     return
-                grant = coordinator.store.get_exchange_grant(
-                    device_id, self.headers["Authorization"][len("Bearer ") :]
-                )
-                if grant is None:
-                    if self.path in ("/exchange/expense-create", "/exchange/receipt-lookup"):
-                        coordinator.record_observed_source_device(device_id, raw_bytes, self.path)
-                    _send_json(self, 403, {"ok": False, "error": "exchange_not_authorized"})
-                    return
-                try:
-                    if self.path == "/exchange/expense-create":
-                        result = exchange_bridge.receive_expense_create(raw_bytes, grant)
-                        if not result.get("ok") and result.get("error") == "unauthorized":
+                parsed_confirm: dict[str, Any] | None = None
+                if self.path == "/exchange/expense-patch/confirm":
+                    try:
+                        parsed = json.loads(raw_bytes.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        _send_json(self, 400, {"ok": False, "error": "invalid_json"})
+                        return
+                    if not isinstance(parsed, dict):
+                        _send_json(self, 400, {"ok": False, "error": "invalid_json"})
+                        return
+                    parsed_confirm = parsed
+                with coordinator.device_exchange_lock(device_id):
+                    grant, err_resp = self._authorize_exchange_locked(
+                        device_id, token, expected_grant_version=expected_gv
+                    )
+                    if err_resp is not None or grant is None:
+                        assert err_resp is not None
+                        if err_resp[1].get("error") == "exchange_not_authorized" and self.path in (
+                            "/exchange/expense-create",
+                            "/exchange/receipt-lookup",
+                        ):
                             coordinator.record_observed_source_device(
                                 device_id, raw_bytes, self.path
                             )
-                    elif self.path == "/exchange/receipt-lookup":
-                        result = exchange_bridge.lookup_receipt(raw_bytes, grant)
-                        if not result.get("ok") and result.get("error") == "unauthorized":
-                            coordinator.record_observed_source_device(
-                                device_id, raw_bytes, self.path
-                            )
-                    elif self.path == "/exchange/expense-patch/pull":
-                        if not bool(grant["can_write"]):
-                            _send_json(self, 403, {"ok": False, "error": "unauthorized"})
-                            return
-                        result = exchange_bridge.pull_outbound_patches(grant)
-                    else:
-                        if not bool(grant["can_write"]):
-                            _send_json(self, 403, {"ok": False, "error": "unauthorized"})
-                            return
-                        try:
-                            parsed = json.loads(raw_bytes.decode("utf-8"))
-                        except (UnicodeDecodeError, json.JSONDecodeError):
-                            _send_json(self, 400, {"ok": False, "error": "invalid_json"})
-                            return
-                        if not isinstance(parsed, dict):
-                            _send_json(self, 400, {"ok": False, "error": "invalid_json"})
-                            return
-                        result = exchange_bridge.confirm_outbound_patch(parsed, grant)
-                except _DropReplyAfterCommit:
-                    self.close_connection = True
-                    return
+                        _send_json(self, err_resp[0], err_resp[1])
+                        return
+                    try:
+                        if self.path == "/exchange/expense-create":
+                            result = exchange_bridge.receive_expense_create(raw_bytes, grant)
+                            if not result.get("ok") and result.get("error") == "unauthorized":
+                                coordinator.record_observed_source_device(
+                                    device_id, raw_bytes, self.path
+                                )
+                        elif self.path == "/exchange/receipt-lookup":
+                            result = exchange_bridge.lookup_receipt(raw_bytes, grant)
+                            if not result.get("ok") and result.get("error") == "unauthorized":
+                                coordinator.record_observed_source_device(
+                                    device_id, raw_bytes, self.path
+                                )
+                        elif self.path == "/exchange/expense-patch/pull":
+                            if not bool(grant["can_write"]):
+                                _send_json(self, 403, {"ok": False, "error": "unauthorized"})
+                                return
+                            result = exchange_bridge.pull_outbound_patches(grant)
+                        else:
+                            if not bool(grant["can_write"]):
+                                _send_json(self, 403, {"ok": False, "error": "unauthorized"})
+                                return
+                            assert parsed_confirm is not None
+                            result = exchange_bridge.confirm_outbound_patch(parsed_confirm, grant)
+                    except _DropReplyAfterCommit:
+                        self.close_connection = True
+                        return
                 _send_json(self, _exchange_http_status(result), result)
                 return
 
@@ -1256,7 +1460,7 @@ def _make_control_handler(
                 ):
                     _send_json(self, 400, {"ok": False, "error": "invalid_grant"})
                     return
-                grant = coordinator.store.bind_exchange_grant(
+                grant = coordinator.bind_exchange_grant(
                     paired_device_id=body["device_id"],
                     dataset_id=body["dataset_id"],
                     source_device_id=body["source_device_id"],
@@ -1282,7 +1486,7 @@ def _make_control_handler(
                 ):
                     _send_json(self, 400, {"ok": False, "error": "invalid_grant"})
                     return
-                grant = coordinator.store.set_snapshot_read_permission(device_id, allow=allow)
+                grant = coordinator.set_snapshot_read_permission(device_id, allow=allow)
                 if grant is None:
                     _send_json(self, 404, {"ok": False, "error": "exchange_grant_not_found"})
                     return
@@ -1298,7 +1502,7 @@ def _make_control_handler(
                 ):
                     _send_json(self, 400, {"ok": False, "error": "invalid_grant"})
                     return
-                grant = coordinator.store.set_itinerary_snapshot_permission(device_id, allow=allow)
+                grant = coordinator.set_itinerary_snapshot_permission(device_id, allow=allow)
                 if grant is None:
                     _send_json(self, 404, {"ok": False, "error": "exchange_grant_not_found"})
                     return

@@ -1046,6 +1046,8 @@ async def _run_exchange_scope(
     branch_id: str,
     source_device_id: str,
     paired_device_id: str,
+    contract_version: str = "0.1.0-candidate.1",
+    grant_version: str | None = None,
 ) -> dict[str, Any]:
     """Read authoritative read-only exchange scope from an isolated handoff DB."""
     resolved_db = _validate_handoff_database(db_path)
@@ -1067,6 +1069,8 @@ async def _run_exchange_scope(
         can_lookup_receipt=scope.can_lookup_receipt,
         can_read_expense_snapshot=scope.can_read_expense_snapshot,
         can_read_itinerary_snapshot=scope.can_read_itinerary_snapshot,
+        contract_version=contract_version,
+        grant_version=grant_version,
     )
 
 
@@ -1229,6 +1233,8 @@ def main(argv: list[str] | None = None) -> int:
     scope_p.add_argument("--branch-id", required=True)
     scope_p.add_argument("--source-device-id", required=True)
     scope_p.add_argument("--paired-device-id", default="paired-handoff-device-1")
+    scope_p.add_argument("--contract-version", default="0.1.0-candidate.1")
+    scope_p.add_argument("--grant-version", default=None)
 
     args = parser.parse_args(argv)
     try:
@@ -1342,6 +1348,8 @@ def main(argv: list[str] | None = None) -> int:
                     branch_id=args.branch_id,
                     source_device_id=args.source_device_id,
                     paired_device_id=args.paired_device_id,
+                    contract_version=args.contract_version,
+                    grant_version=args.grant_version,
                 )
             )
             print(json.dumps(result, ensure_ascii=False))

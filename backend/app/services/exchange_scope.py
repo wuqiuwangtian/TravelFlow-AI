@@ -1,11 +1,14 @@
 """Read-only authoritative exchange scope query for an authorized paired device.
 
-Contract candidate: travelflow.exchange-scope-candidate 0.1.0-candidate.1
+Contract candidates:
+- travelflow.exchange-scope-candidate 0.1.0-candidate.1 (legacy mobile protocol)
+- travelflow.exchange-scope-candidate 0.1.0-candidate.2 (grant-version-bound exchange)
 - Reads ONLY the single (travel_id, branch_id) bound to the authenticated paired
   device's active desktop grant inside a single read-only SQLite WAL transaction.
 - Returns dataset_id, travel_id, travel_title, branch_id, branch_title,
-  paired_device_id, source_device_id, explicit boolean permissions, and a
-  deterministic canonical SHA-256 digest (scope_sha256).
+  paired_device_id, source_device_id, explicit boolean permissions, optional
+  monotonic grant_version (in 0.1.0-candidate.2), and a deterministic canonical
+  SHA-256 digest (scope_sha256).
 - Fails closed without leaking any other trip/branch information when the
   granted session is missing/archived or the granted branch is missing or has
   no committed head version/plan.
@@ -15,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -25,8 +29,18 @@ from app.services.exchange_receive import CANONICAL_PROFILE
 
 EXCHANGE_SCOPE_CONTRACT_ID = "travelflow.exchange-scope-candidate"
 EXCHANGE_SCOPE_CONTRACT_VERSION = "0.1.0-candidate.1"
+EXCHANGE_SCOPE_CONTRACT_VERSION_V2 = "0.1.0-candidate.2"
+SUPPORTED_EXCHANGE_SCOPE_VERSIONS = frozenset(
+    {EXCHANGE_SCOPE_CONTRACT_VERSION, EXCHANGE_SCOPE_CONTRACT_VERSION_V2}
+)
+GRANT_VERSION_RE = re.compile(r"^gv-[0-9a-f]{12}-[1-9][0-9]*$")
 MAX_SAFE_INTEGER = (1 << 53) - 1
 MIN_SAFE_INTEGER = -MAX_SAFE_INTEGER
+
+
+def is_valid_grant_version(value: Any) -> TypeGuard[str]:
+    """Return True iff value is a strictly formatted monotonic grant version token."""
+    return isinstance(value, str) and len(value) <= 64 and bool(GRANT_VERSION_RE.match(value))
 
 
 def _is_non_empty_str(value: Any, *, max_len: int = 256) -> TypeGuard[str]:
@@ -75,8 +89,12 @@ async def read_authorized_exchange_scope(
     can_lookup_receipt: bool,
     can_read_expense_snapshot: bool,
     can_read_itinerary_snapshot: bool,
+    contract_version: str = EXCHANGE_SCOPE_CONTRACT_VERSION,
+    grant_version: str | None = None,
 ) -> dict[str, Any]:
     """Read authoritative read-only scope for one paired device's active desktop grant."""
+    if contract_version not in SUPPORTED_EXCHANGE_SCOPE_VERSIONS:
+        return {"ok": False, "error": "unsupported_scope_version"}
     if not all(
         _is_non_empty_str(v)
         for v in (paired_device_id, source_device_id, dataset_id, travel_id, branch_id)
@@ -90,6 +108,10 @@ async def read_authorized_exchange_scope(
             can_read_expense_snapshot,
             can_read_itinerary_snapshot,
         )
+    ):
+        return {"ok": False, "error": "target_unavailable"}
+    if contract_version == EXCHANGE_SCOPE_CONTRACT_VERSION_V2 and not is_valid_grant_version(
+        grant_version
     ):
         return {"ok": False, "error": "target_unavailable"}
 
@@ -152,11 +174,14 @@ async def read_authorized_exchange_scope(
                     "can_read_itinerary_snapshot": can_read_itinerary_snapshot,
                 },
             }
+            if contract_version == EXCHANGE_SCOPE_CONTRACT_VERSION_V2:
+                assert grant_version is not None
+                scope_body["grant_version"] = grant_version
             scope_sha256 = compute_scope_sha256(scope_body)
             return {
                 "ok": True,
                 "contract_id": EXCHANGE_SCOPE_CONTRACT_ID,
-                "contract_version": EXCHANGE_SCOPE_CONTRACT_VERSION,
+                "contract_version": contract_version,
                 "shared_contract_version": None,
                 "access_mode": "read_only",
                 "scope": {

@@ -192,11 +192,13 @@ def _read_persisted_pairing_db(db_path: Path) -> tuple[list[dict[str, Any]], lis
                 if "can_read_itinerary_snapshot" in grant_cols
                 else "0 AS can_read_itinerary_snapshot"
             )
+            gv_col = "grant_version" if "grant_version" in grant_cols else "'' AS grant_version"
             grants = [
                 dict(row)
                 for row in db.execute(
                     f"SELECT paired_device_id, dataset_id, source_device_id, travel_id, "
-                    f"branch_id, can_write, can_lookup_receipt, {snap_col}, {itin_col}, granted_at "
+                    f"branch_id, can_write, can_lookup_receipt, {snap_col}, {itin_col}, "
+                    f"{gv_col}, granted_at "
                     f"FROM device_exchange_grants ORDER BY granted_at, paired_device_id"
                 ).fetchall()
             ]

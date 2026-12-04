@@ -537,6 +537,131 @@ for (const [folder, version] of [
   console.log("Exchange-scope candidate 0.1.0-candidate.1 manifest, canonical digests, and bundle checks passed.");
 }
 
+{
+  const scope2Dir = path.join(root, "contracts", "exchange-scope-candidate.2");
+  const expectedScope2Files = [
+    "SPEC.md",
+    "canonical-digests.json",
+    "normative-vectors.json",
+    "result-mapping.json",
+  ];
+  assert(existsSync(scope2Dir), "Registered contract directory missing: contracts/exchange-scope-candidate.2");
+  const scope2Manifest = JSON.parse(readFileSync(path.join(scope2Dir, "manifest.json"), "utf8"));
+  assert.equal(scope2Manifest.contract_id, "travelflow.exchange-scope-candidate");
+  assert.equal(scope2Manifest.contract_version, "0.1.0-candidate.2");
+  assert.equal(scope2Manifest.status, "candidate");
+  assert.equal(scope2Manifest.shared_contract_version, null);
+  assert.deepEqual(Object.keys(scope2Manifest.files).sort(), expectedScope2Files);
+  const actualScope2Entries = readdirSync(scope2Dir, { withFileTypes: true }).map((entry) => {
+    assert(!entry.isSymbolicLink(), `Contract cannot contain symlink: contracts/exchange-scope-candidate.2/${entry.name}`);
+    assert(!entry.isDirectory(), `Contract cannot contain unexpected subdir: contracts/exchange-scope-candidate.2/${entry.name}`);
+    return entry.name;
+  }).sort();
+  assert.deepEqual(actualScope2Entries, [...expectedScope2Files, "manifest.json"].sort());
+  for (const [name, expectedSha] of Object.entries(scope2Manifest.files)) {
+    const actualSha = createHash("sha256").update(readFileSync(path.join(scope2Dir, name))).digest("hex");
+    assert.equal(actualSha, expectedSha, `Contract digest mismatch: contracts/exchange-scope-candidate.2/${name}`);
+  }
+  const scope2Digests = JSON.parse(readFileSync(path.join(scope2Dir, "canonical-digests.json"), "utf8"));
+  const scope2Normative = JSON.parse(readFileSync(path.join(scope2Dir, "normative-vectors.json"), "utf8"));
+  const scope2Mapping = JSON.parse(readFileSync(path.join(scope2Dir, "result-mapping.json"), "utf8"));
+  assert.equal(scope2Digests.contract_id, scope2Manifest.contract_id);
+  assert.equal(scope2Normative.contract_id, scope2Manifest.contract_id);
+  assert.equal(scope2Mapping.contract_id, scope2Manifest.contract_id);
+  const scope2Computed = new Map();
+  for (const item of scope2Digests.cases) {
+    const wrapped = {
+      canonical_profile: scope2Digests.canonical_profile,
+      channel: item.channel,
+      intent: sortUtf16(JSON.parse(item.raw_json)),
+    };
+    const encoded = Buffer.from(JSON.stringify(wrapped), "utf8");
+    const actualSha = createHash("sha256").update(encoded).digest("hex");
+    assert.equal(encoded.toString("utf8"), item.canonical_json, `Exchange-scope.2 canonical JSON mismatch: ${item.id}`);
+    assert.equal(encoded.toString("hex"), item.canonical_utf8_hex, `Exchange-scope.2 canonical hex mismatch: ${item.id}`);
+    assert.equal(actualSha, item.sha256, `Exchange-scope.2 canonical SHA-256 mismatch: ${item.id}`);
+    scope2Computed.set(item.id, actualSha);
+  }
+  for (const rel of scope2Digests.relations) {
+    const unique = new Set(rel.ids.map((id) => scope2Computed.get(id)));
+    if (rel.relation === "same") assert.equal(unique.size, 1);
+    else assert.equal(unique.size, rel.ids.length);
+  }
+  const requiredRoutes = [
+    "GET /exchange/expense-snapshot",
+    "GET /exchange/itinerary-snapshot",
+    "POST /exchange/expense-create",
+    "POST /exchange/expense-patch/confirm",
+    "POST /exchange/expense-patch/pull",
+    "POST /exchange/receipt-lookup",
+  ];
+  assert.deepEqual([...scope2Normative.covered_business_routes].sort(), requiredRoutes);
+  assert.equal(scope2Mapping.outcomes.rejected_grant_version_mismatch.http_status, 409);
+  assert.equal(scope2Mapping.outcomes.rejected_grant_version_mismatch.desktop.error, "grant_version_mismatch");
+  assert.equal(scope2Mapping.outcomes.rejected_invalid_grant_version.http_status, 400);
+  assert.equal(scope2Mapping.outcomes.rejected_unsupported_scope_version.http_status, 400);
+  const gvRe = /^gv-[0-9a-f]{12}-[1-9][0-9]*$/;
+  const expectedPermKeys = [
+    "can_lookup_receipt",
+    "can_read_expense_snapshot",
+    "can_read_itinerary_snapshot",
+    "can_write",
+  ];
+  assert(scope2Normative.scenarios.length >= 12);
+  let gv01Val = null;
+  let gv04Val = null;
+  for (const sc of scope2Normative.scenarios) {
+    assert(sc.expected.business_outcome in scope2Mapping.outcomes, `Unmapped scope.2 outcome: ${sc.id}`);
+    assert.equal(
+      sc.expected.http_status,
+      scope2Mapping.outcomes[sc.expected.business_outcome].http_status,
+      `HTTP status mismatch in ${sc.id}`,
+    );
+    const resp = sc.expected.response;
+    if (sc.expected.business_outcome === "scope_active_v2") {
+      assert.equal(resp.ok, true);
+      assert.equal(resp.access_mode, "read_only");
+      assert.equal(resp.contract_version, "0.1.0-candidate.2");
+      const scObj = resp.scope;
+      assert(gvRe.test(scObj.grant_version), `Invalid grant_version format in ${sc.id}`);
+      if (sc.id === "GV01_scope_v2_bj_main") gv01Val = scObj.grant_version;
+      if (sc.id === "GV04_scope_v2_aba_non_reuse") gv04Val = scObj.grant_version;
+      assert.deepEqual(Object.keys(scObj.permissions).sort(), expectedPermKeys);
+      for (const permKey of expectedPermKeys) {
+        assert.equal(typeof scObj.permissions[permKey], "boolean");
+      }
+      const { scope_sha256: expectedHash, ...bodyWithoutHash } = scObj;
+      const wrapped = {
+        canonical_profile: scope2Normative.canonical_profile,
+        channel: "exchange_scope",
+        intent: sortUtf16(bodyWithoutHash),
+      };
+      const recomputedHash = createHash("sha256").update(Buffer.from(JSON.stringify(wrapped), "utf8")).digest("hex");
+      assert.equal(expectedHash, recomputedHash, `Scope.2 SHA-256 mismatch in ${sc.id}`);
+    } else if (sc.expected.business_outcome === "scope_legacy_v1_compat") {
+      assert.equal(resp.contract_version, "0.1.0-candidate.1");
+      assert(!("grant_version" in resp.scope), `Legacy v1 compat scope must not include grant_version: ${sc.id}`);
+    } else if (resp.ok === false) {
+      assert(!("scope" in resp), `Rejected response must not leak scope: ${sc.id}`);
+      assert(!("snapshot" in resp), `Rejected response must not leak snapshot: ${sc.id}`);
+      assert(!("receipt" in resp), `Rejected response must not leak receipt: ${sc.id}`);
+      assert(!("items" in resp), `Rejected response must not leak items: ${sc.id}`);
+      assert.equal(
+        resp.error,
+        scope2Mapping.outcomes[sc.expected.business_outcome].desktop.error,
+        `Rejected error code mismatch in ${sc.id}`,
+      );
+      if (sc.expected.side_effects) {
+        assert.equal(sc.expected.side_effects.reads_new_trip, false, `Rejected scenario cannot read new trip: ${sc.id}`);
+        assert.equal(sc.expected.side_effects.writes_ledger, false, `Rejected scenario cannot write ledger: ${sc.id}`);
+        assert.equal(sc.expected.side_effects.advances_outbox, false, `Rejected scenario cannot advance outbox: ${sc.id}`);
+      }
+    }
+  }
+  assert(gv01Val && gv04Val && gv01Val !== gv04Val, "A -> B -> A must never reuse old grant_version");
+  console.log("Exchange-scope candidate 0.1.0-candidate.2 manifest, canonical digests, and bundle checks passed.");
+}
+
 // 摘要一致不代表版本不可改：同时更新内容与摘要也必须被基线比较拒绝。
 if (baseline && !/^0{40}$/.test(baseline)) {
   const git = (...parameters) => execFileSync("git", parameters, { cwd: root, maxBuffer: 4 * 1024 * 1024 });

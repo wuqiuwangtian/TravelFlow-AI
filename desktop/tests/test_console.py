@@ -927,6 +927,20 @@ class ConsoleTests(unittest.TestCase):
         )
         bj_scope_sha = res_a_sc["scope"]["scope_sha256"]
 
+        # Also check v2 scope returns monotonic grant_version and stays stable across target switch.
+        st_a_sc2, res_a_sc2 = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/scope",
+            expected_cert_sha256=pin,
+            headers={**headers_a, "X-Exchange-Scope-Version": "0.1.0-candidate.2"},
+        )
+        self.assertEqual(st_a_sc2, 200)
+        self.assertEqual(res_a_sc2["contract_version"], "0.1.0-candidate.2")
+        bj_grant_version = res_a_sc2["scope"]["grant_version"]
+        self.assertTrue(bj_grant_version.startswith("gv-"))
+
         # Device A reads ONLY 北京三日游 / 主方案.
         st_a_exp, res_a_exp = pinned_https_request(
             host,
@@ -1126,6 +1140,18 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(res_a_sc_sw["scope"]["branch_id"], bj_main_branch_id)
         self.assertEqual(res_a_sc_sw["scope"]["scope_sha256"], bj_scope_sha)
 
+        # Target selection switch on console MUST NOT change Device A's grant_version.
+        st_a_sc2_sw, res_a_sc2_sw = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/scope",
+            expected_cert_sha256=pin,
+            headers={**headers_a, "X-Exchange-Scope-Version": "0.1.0-candidate.2"},
+        )
+        self.assertEqual(st_a_sc2_sw, 200)
+        self.assertEqual(res_a_sc2_sw["scope"]["grant_version"], bj_grant_version)
+
         st_a_after_sw, res_a_after_sw = pinned_https_request(
             host,
             port,
@@ -1286,6 +1312,29 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(res_a_sc_fork["scope"]["branch_title"], "西溪备选")
         hz_fork_scope_sha = res_a_sc_fork["scope"]["scope_sha256"]
         self.assertNotEqual(hz_fork_scope_sha, bj_scope_sha)
+
+        # Explicit re-bind advances grant_version; stale bj_grant_version is rejected with 409!
+        st_a_sc2_fork, res_a_sc2_fork = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/scope",
+            expected_cert_sha256=pin,
+            headers={**headers_a, "X-Exchange-Scope-Version": "0.1.0-candidate.2"},
+        )
+        self.assertEqual(st_a_sc2_fork, 200)
+        hz_fork_grant_version = res_a_sc2_fork["scope"]["grant_version"]
+        self.assertNotEqual(hz_fork_grant_version, bj_grant_version)
+        st_a_stale_snap, res_a_stale_snap = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/expense-snapshot",
+            expected_cert_sha256=pin,
+            headers={**headers_a, "X-Exchange-Grant-Version": bj_grant_version},
+        )
+        self.assertEqual(st_a_stale_snap, 409)
+        self.assertEqual(res_a_stale_snap, {"ok": False, "error": "grant_version_mismatch"})
         st_a_fork, res_a_fork = pinned_https_request(
             host,
             port,
@@ -1446,6 +1495,37 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(res_a_sc_re["scope"]["scope_sha256"], hz_fork_scope_sha)
         self.assertEqual(res_a_sc_re["scope"]["travel_title"], "杭州两日游")
         self.assertEqual(res_a_sc_re["scope"]["branch_title"], "西溪备选")
+
+        # Persisted grant_version survives console reopen + service restart; old version stays 409.
+        st_a_sc2_re, res_a_sc2_re = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/scope",
+            expected_cert_sha256=pin,
+            headers={**headers_a, "X-Exchange-Scope-Version": "0.1.0-candidate.2"},
+        )
+        self.assertEqual(st_a_sc2_re, 200)
+        self.assertEqual(res_a_sc2_re["scope"]["grant_version"], hz_fork_grant_version)
+        st_a_re_ok, _ = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/expense-snapshot",
+            expected_cert_sha256=pin,
+            headers={**headers_a, "X-Exchange-Grant-Version": hz_fork_grant_version},
+        )
+        self.assertEqual(st_a_re_ok, 200)
+        st_a_re_stale, res_a_re_stale = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/expense-snapshot",
+            expected_cert_sha256=pin,
+            headers={**headers_a, "X-Exchange-Grant-Version": bj_grant_version},
+        )
+        self.assertEqual(st_a_re_stale, 409)
+        self.assertEqual(res_a_re_stale, {"ok": False, "error": "grant_version_mismatch"})
 
     @unittest.skipUnless(
         sync_backend_python() is not None,
