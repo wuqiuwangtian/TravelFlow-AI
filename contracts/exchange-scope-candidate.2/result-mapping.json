@@ -136,6 +136,28 @@
         "action": "pause_pending_and_retry_later",
         "preserve_local_cache_and_pending": true
       }
+    },
+    "rejected_device_exchange_busy": {
+      "http_status": 503,
+      "desktop": {
+        "ok": false,
+        "error": "device_exchange_busy"
+      },
+      "mobile_planned": {
+        "action": "retry_after_inflight_transaction_settles",
+        "preserve_local_cache_and_pending": true
+      }
+    },
+    "rejected_exchange_timeout": {
+      "http_status": 504,
+      "desktop": {
+        "ok": false,
+        "error": "exchange_timeout"
+      },
+      "mobile_planned": {
+        "action": "reconcile_receipt_or_recheck_scope_before_retry",
+        "preserve_local_cache_and_pending": true
+      }
     }
   }
 }

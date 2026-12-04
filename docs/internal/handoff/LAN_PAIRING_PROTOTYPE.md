@@ -260,8 +260,9 @@ X-Exchange-Scope-Version: 0.1.0-candidate.2
 
 - **版本协商兼容现有手机**：省略 `X-Exchange-Scope-Version` 或传入 `0.1.0-candidate.1` 时，返回原 8 字段响应（兼容 `e2f5405`）；传入 `0.1.0-candidate.2` 时，响应 `scope` 额外包含按设备严格单调递增、持久化在 `pairing.sqlite` 的 `grant_version`（格式 `gv-<12位hex>-<seq>`，纳入 `scope_sha256`）；未知版本返回 `400 unsupported_scope_version`。
 - **业务请求携带本次核对的授权版本（`X-Exchange-Grant-Version`）**：新版手机可在全部 6 类业务入口（`POST /exchange/expense-create`、`POST /exchange/receipt-lookup`、`GET /exchange/expense-snapshot`、`GET /exchange/itinerary-snapshot`、`POST /exchange/expense-patch/pull`、`POST /exchange/expense-patch/confirm`）携带 `X-Exchange-Grant-Version: <grant_version>`，无需修改冻结 0.1.0 命令／查询／回执 JSON 原字节。
-  - 服务端按 `paired_device_id` 串行化全部 `/exchange/*` 业务执行与改绑／撤权／权限变更，先校验 `grant_version` 再读取数据、写入账本或推进 `exchange_outbound_operations`。
-  - 核对后立即改绑（含 **A → B → A**）或权限变更时，旧版本立即返回 `409 {"ok":false,"error":"grant_version_mismatch"}`（零读取、零写入、零队列推进）；立即撤权返回 `403 device_revoked`；空值／非法格式／重复头返回 `400 invalid_grant_version`；单纯旅行或分支改名、管理页仅切换目标选择及服务重启均保持 `grant_version` 不变；省略该头的旧手机继续按原协议运行。
+  - 服务端对同一 `state_dir` 启用跨进程排他单实例文件锁（`server.lock`），防止重复启动干扰运行中服务；并对同一 `paired_device_id` 使用事务绑定租约（`_DeviceExchangeGate`），将全部 `/exchange/*` 业务执行与改绑／撤权／权限变更严格线性化——租约仅在异步业务事务实际 `COMMIT` 或 `ROLLBACK` 后释放（即使 HTTP 等待超时返回 `504 exchange_timeout` 也不提前放行改绑／撤权；控制面等待超时返回 `503 device_exchange_busy`）。
+  - 统一错误优先级：认证（`401`）→ 撤权（`403 device_revoked`）→ 未启用交换（`503 exchange_not_enabled`，优先于版本头格式检查，覆盖全部 7 个 `/exchange/*` 入口）→ 版本头格式无效（`400 unsupported_scope_version` / `400 invalid_grant_version`）→ 授权与版本校验（`403 exchange_not_authorized` / `409 grant_version_mismatch`）。
+  - 核对后立即改绑（含 **A → B → A**）或权限变更时，旧版本立即返回 `409 {"ok":false,"error":"grant_version_mismatch"}`（零读取、零写入、零队列推进）；立即撤权返回 `403 device_revoked`；单纯旅行或分支改名、管理页仅切换目标选择及服务重启均保持 `grant_version` 不变；省略该头的旧手机继续按原协议运行。
 - 失败闭合（响应体均不含 `scope` 且绝不泄露其他旅行信息）：未认证 `401 unauthorized`；已配对未授权 `403 exchange_not_authorized`；已撤销设备 `403 device_revoked`；已授权旅行／分支被删除 `404 target_not_found`；已授权旅行已归档或分支无有效版本 `409 target_unavailable`；未启用隔离旅行交换 `503 exchange_not_enabled`。
 
 ## 3. 复跑命令

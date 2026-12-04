@@ -34,23 +34,27 @@
   - **管理页仅切换所选目标**（`/api/sync-select-target`）：不修改既有设备授权行与 `grant_version`。
   - **服务重启／管理器重开**：`grant_version` 持久化在 `pairing.sqlite`，重启前后完全一致，有效版本继续可用、已失效旧版本继续被拒。
 
-## 3. 并发先后顺序与失败闭合规则
+## 3. 并发先后顺序、单实例保护与失败闭合规则
 
-服务端对同一 `paired_device_id` 使用按设备串行锁（`device_exchange_lock(device_id)`），将全部 7 个 `/exchange/*` 请求（凭据复验 → 授权与 `grant_version` 核对 → 权限校验 → 数据库读取／写入／队列推进）与全部授权变更操作（`bind-exchange`、`revoke`、`snapshot-permission`、`itinerary-snapshot-permission`、`pair/complete`）严格线性化：
-
-- **先业务后改绑／撤销**：若业务请求先进入锁，则在原授权与原 `grant_version` 下完整执行并提交后，改绑／撤销才生效；绝不会在同一请求中途跨越到新旅行。
-- **先改绑／撤销后业务**：若改绑／撤销先进入锁并提交，则随后进入锁的旧业务请求立即按下列顺序失败闭合，**无任何业务载荷、无账本写入、无 `exchange_outbound_operations` 状态推进（`unsent` 仍保持 `unsent`）、无 `observed_source_devices` 副作用**：
+- **跨进程单实例保护（`server.lock`）**：同一配对状态目录（`state_dir`）在服务端启动前先获取非阻塞排他文件锁（POSIX `flock` / Windows `msvcrt.locking`，拒绝符号链接）。重复启动立即失败退出且不改写运行中实例的 `control.json`、`pairing.sqlite` 或监听端口；原实例正常退出或进程终止后锁自动释放，可正常重启。
+- **按设备事务租约（`_DeviceExchangeGate`）**：服务端对同一 `paired_device_id` 使用与线程解耦的排他租约，将全部 7 个 `/exchange/*` 业务请求（凭据复验 → 授权与 `grant_version` 核对 → 权限校验 → 数据库事务执行）与全部授权变更操作（`bind-exchange`、`revoke`、`snapshot-permission`、`itinerary-snapshot-permission`、`pair/complete`）严格线性化：
+  - **仅在业务事务实际提交或回滚后才释放租约**：业务租约在提交给异步桥接协程时移交至协程自身，由协程 `finally:` 块在 SQLite 事务实际 `COMMIT` 或 `ROLLBACK` 之后释放。即使 HTTP 处理线程等待超时返回 `504 exchange_timeout`，租约也不会提前释放，同一设备的改绑或撤权必须等待该事务真正提交或回滚后才能继续执行。
+  - **控制面等待超时保护**：若改绑或撤权在等待在途业务事务时超过等待上限，失败闭合返回 `503 {"ok": false, "error": "device_exchange_busy"}` 且不修改 `pairing.sqlite`，待在途事务完成后可重试。
+- **先业务后改绑／撤销**：若业务请求先进入租约，则在原授权与原 `grant_version` 下完成实际提交或回滚后，改绑／撤销才生效；绝不会在同一请求中途跨越到新旅行。
+- **先改绑／撤销后业务**：若改绑／撤销先进入租约并提交，则随后进入的旧业务请求立即按下列统一优先级失败闭合，**无任何业务载荷、无账本写入、无 `exchange_outbound_operations` 状态推进（`unsent` 仍保持 `unsent`）、无 `observed_source_devices` 副作用**：
 
 | 优先级 | 条件 | HTTP 状态 | 响应体 |
 | --- | --- | --- | --- |
 | 1 | 缺少或错误 Bearer / `X-Device-Id` | `401` | `{"ok": false, "error": "unauthorized"}` |
 | 2 | 设备已撤销 | `403` | `{"ok": false, "error": "device_revoked"}` |
-| 3 | 服务未启用隔离旅行交换 | `503` | `{"ok": false, "error": "exchange_not_enabled"}` |
+| 3 | 服务未启用隔离旅行交换（优先于版本头格式检查，覆盖全部 7 个 `/exchange/*` 入口） | `503` | `{"ok": false, "error": "exchange_not_enabled"}` |
 | 4 | `GET /exchange/scope` 携带未知或重复 `X-Exchange-Scope-Version` | `400` | `{"ok": false, "error": "unsupported_scope_version"}` |
 | 5 | 业务请求携带空值、非法格式或重复 `X-Exchange-Grant-Version` | `400` | `{"ok": false, "error": "invalid_grant_version"}` |
-| 6 | 已配对但当前无有效旅行授权 | `403` | `{"ok": false, "error": "exchange_not_authorized"}` |
-| 7 | 业务请求携带的 `X-Exchange-Grant-Version` 与服务端当前 `grant_version` 不一致 | `409` | `{"ok": false, "error": "grant_version_mismatch"}` |
-| 8 | 仅限未携带 `X-Exchange-Grant-Version` 的旧版手机客户端 | 按既有原协议放行校验 | 保持与 `e2f5405` / `1cb57ff` 完全兼容 |
+| 6 | 等待同设备在途业务事务释放租约超时 | `503` | `{"ok": false, "error": "device_exchange_busy"}` |
+| 7 | 已配对但当前无有效旅行授权 | `403` | `{"ok": false, "error": "exchange_not_authorized"}` |
+| 8 | 业务请求携带的 `X-Exchange-Grant-Version` 与服务端当前 `grant_version` 不一致 | `409` | `{"ok": false, "error": "grant_version_mismatch"}` |
+| 9 | 业务请求 HTTP 等待在途事务超时（租约仍由在途事务持有直至提交或回滚） | `504` | `{"ok": false, "error": "exchange_timeout"}` |
+| 10 | 仅限未携带 `X-Exchange-Grant-Version` 的旧版手机客户端 | 按既有原协议放行校验 | 保持与 `e2f5405` / `1cb57ff` 完全兼容 |
 
 ## 4. `0.1.0-candidate.2` 规范化摘要（`scope_sha256`）
 

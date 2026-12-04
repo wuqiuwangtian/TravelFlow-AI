@@ -36,6 +36,7 @@ _PAIRING_ERROR_MESSAGES = {
     "active_device_not_found": "该设备尚未完成配对或已被撤销，无法授权旅行。",
     "exchange_grant_not_found": "该设备尚未授权隔离旅行，请先授权旅行后再调整快照读取权限。",
     "invalid_grant": "旅行授权参数无效，请核对业务设备标识。",
+    "device_exchange_busy": "该设备当前有正在提交的同步事务，请稍后重试。",
     "unauthorized": "本地同步控制凭据校验失败，请重新启动同步服务。",
 }
 
@@ -253,6 +254,8 @@ def _translate_start_failure(host: str, port: int, detail: str, log_path: Path) 
         )
     if "10049" in lower or "cannot assign requested address" in lower:
         return f"监听地址 {host} 当前不可用，请核对当前本机 IPv4 地址。"
+    if "state_dir_already_locked" in lower or "已有正在运行的同步服务" in detail:
+        return "同一配对状态目录已有正在运行的同步服务实例，请勿重复启动。"
     return f"同步服务启动超时或异常退出，请查看日志：{log_path}"
 
 

@@ -47,6 +47,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from desktop.lan_pairing import (  # noqa: E402
     ForegroundPairingServer,
+    StateDirAlreadyLocked,
     compute_sas_code,
     pinned_https_request,
 )
@@ -244,6 +245,20 @@ def _outbound_delivery_states(trip_db: Path, branch_id: str) -> list[tuple[str, 
             (branch_id,),
         ).fetchall()
     return [(str(r[0]), str(r[1])) for r in rows]
+
+
+def _branch_expenses(trip_db: Path, branch_id: str) -> tuple[str, list[tuple[str, int]]]:
+    with closing(sqlite3.connect(trip_db)) as db:
+        row = db.execute(
+            "SELECT v.id, p.itinerary FROM versions v "
+            "JOIN plans p ON p.version_id = v.id "
+            "WHERE v.branch_id = ? ORDER BY v.seq DESC LIMIT 1",
+            (branch_id,),
+        ).fetchone()
+    assert row is not None
+    itinerary = json.loads(row[1] or "{}")
+    expenses = [(str(e["id"]), int(e["amount_cents"])) for e in (itinerary.get("expenses") or [])]
+    return str(row[0]), expenses
 
 
 def _confirm_body_for_pull_item(item: dict[str, Any], *, mobile_rev: str) -> dict[str, Any]:
@@ -1122,14 +1137,16 @@ def test_concurrent_rebind_and_revoke_linearize_with_exchange_requests(tmp_path:
         hdr_a = {**base_hdr, "X-Exchange-Grant-Version": gv_a}
 
         barrier = threading.Barrier(7)
+        results_lock = threading.Lock()
+        errors: list[BaseException] = []
         snap_results: list[tuple[int, dict[str, Any]]] = []
         pull_results: list[tuple[int, dict[str, Any]]] = []
         rebind_status: list[int] = []
 
         def _worker_snap() -> None:
-            barrier.wait()
-            snap_results.append(
-                pinned_https_request(
+            try:
+                barrier.wait(timeout=15.0)
+                res = pinned_https_request(
                     host,
                     port,
                     "GET",
@@ -1137,12 +1154,16 @@ def test_concurrent_rebind_and_revoke_linearize_with_exchange_requests(tmp_path:
                     expected_cert_sha256=pin,
                     headers=hdr_a,
                 )
-            )
+                with results_lock:
+                    snap_results.append(res)
+            except BaseException as exc:  # pragma: no cover - asserted empty below
+                with results_lock:
+                    errors.append(exc)
 
         def _worker_pull() -> None:
-            barrier.wait()
-            pull_results.append(
-                pinned_https_request(
+            try:
+                barrier.wait(timeout=15.0)
+                res = pinned_https_request(
                     host,
                     port,
                     "POST",
@@ -1151,26 +1172,35 @@ def test_concurrent_rebind_and_revoke_linearize_with_exchange_requests(tmp_path:
                     raw_body=b"{}",
                     headers=hdr_a,
                 )
-            )
+                with results_lock:
+                    pull_results.append(res)
+            except BaseException as exc:  # pragma: no cover - asserted empty below
+                with results_lock:
+                    errors.append(exc)
 
         def _worker_rebind() -> None:
-            barrier.wait()
-            st, _ = _control_post(
-                state_dir,
-                "/control/devices/bind-exchange",
-                {
-                    "device_id": paired_id,
-                    "dataset_id": dataset_id,
-                    "source_device_id": biz_id,
-                    "travel_id": hz_tid,
-                    "branch_id": hz_bid,
-                    "can_write": True,
-                    "can_lookup_receipt": True,
-                    "can_read_expense_snapshot": True,
-                    "can_read_itinerary_snapshot": True,
-                },
-            )
-            rebind_status.append(st)
+            try:
+                barrier.wait(timeout=15.0)
+                st, _ = _control_post(
+                    state_dir,
+                    "/control/devices/bind-exchange",
+                    {
+                        "device_id": paired_id,
+                        "dataset_id": dataset_id,
+                        "source_device_id": biz_id,
+                        "travel_id": hz_tid,
+                        "branch_id": hz_bid,
+                        "can_write": True,
+                        "can_lookup_receipt": True,
+                        "can_read_expense_snapshot": True,
+                        "can_read_itinerary_snapshot": True,
+                    },
+                )
+                with results_lock:
+                    rebind_status.append(st)
+            except BaseException as exc:  # pragma: no cover - asserted empty below
+                with results_lock:
+                    errors.append(exc)
 
         threads = [
             threading.Thread(target=_worker_snap),
@@ -1187,6 +1217,9 @@ def test_concurrent_rebind_and_revoke_linearize_with_exchange_requests(tmp_path:
             t.join(timeout=30.0)
             assert not t.is_alive()
 
+        assert errors == []
+        assert len(snap_results) == 3
+        assert len(pull_results) == 3
         assert rebind_status == [200]
         # Every snapshot worker either read ONLY Trip A (200) or failed closed (409)!
         for st, bd in snap_results:
@@ -1204,5 +1237,712 @@ def test_concurrent_rebind_and_revoke_linearize_with_exchange_requests(tmp_path:
                 assert bd == {"ok": False, "error": "grant_version_mismatch"}
         # Crucially, Trip B's `unsent` outbound patch was NEVER touched or advanced!
         assert [s for _, s in _outbound_delivery_states(trip_db, hz_bid)] == ["unsent"]
+
+        # Second concurrent race: revoke racing against Trip B snapshot & pull using gv_b!
+        st_sc_b, bd_sc_b = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/scope",
+            expected_cert_sha256=pin,
+            headers={**base_hdr, "X-Exchange-Scope-Version": EXCHANGE_SCOPE_CONTRACT_VERSION_V2},
+        )
+        assert st_sc_b == 200
+        gv_b = bd_sc_b["scope"]["grant_version"]
+        hdr_b = {**base_hdr, "X-Exchange-Grant-Version": gv_b}
+
+        barrier2 = threading.Barrier(5)
+        errors2: list[BaseException] = []
+        snap_results2: list[tuple[int, dict[str, Any]]] = []
+        revoke_status: list[int] = []
+
+        def _worker_snap_b() -> None:
+            try:
+                barrier2.wait(timeout=15.0)
+                res = pinned_https_request(
+                    host,
+                    port,
+                    "GET",
+                    "/exchange/expense-snapshot",
+                    expected_cert_sha256=pin,
+                    headers=hdr_b,
+                )
+                with results_lock:
+                    snap_results2.append(res)
+            except BaseException as exc:  # pragma: no cover - asserted empty below
+                with results_lock:
+                    errors2.append(exc)
+
+        def _worker_revoke() -> None:
+            try:
+                barrier2.wait(timeout=15.0)
+                st, _ = _control_post(
+                    state_dir, "/control/devices/revoke", {"device_id": paired_id}
+                )
+                with results_lock:
+                    revoke_status.append(st)
+            except BaseException as exc:  # pragma: no cover - asserted empty below
+                with results_lock:
+                    errors2.append(exc)
+
+        threads2 = [
+            threading.Thread(target=_worker_snap_b),
+            threading.Thread(target=_worker_snap_b),
+            threading.Thread(target=_worker_snap_b),
+            threading.Thread(target=_worker_snap_b),
+            threading.Thread(target=_worker_revoke),
+        ]
+        for t in threads2:
+            t.start()
+        for t in threads2:
+            t.join(timeout=30.0)
+            assert not t.is_alive()
+
+        assert errors2 == []
+        assert len(snap_results2) == 4
+        assert revoke_status == [200]
+        for st, bd in snap_results2:
+            if st == 200:
+                assert bd["snapshot"]["travel_id"] == hz_tid
+            else:
+                assert st == 403
+                assert bd == {"ok": False, "error": "device_revoked"}
+    finally:
+        srv.stop()
+
+
+def test_state_dir_cross_process_single_instance_lock_and_clean_restart(tmp_path: Path) -> None:
+    """Duplicate startup on same state_dir fails cleanly without disturbing the running server."""
+    trip_dir = tmp_path / "trip"
+    state_dir = tmp_path / "pairing-state"
+    init_res = _init_two_trip_isolated_db(trip_dir)
+    trip_db = trip_dir / "travel.sqlite"
+
+    srv1 = ForegroundPairingServer(state_dir, bind_host="127.0.0.1", port=0, trip_db=trip_db)
+    info1 = srv1.start()
+    host = str(info1["lan_host"])
+    port = int(info1["lan_port"])
+    pin = str(info1["cert_sha256"])
+    try:
+        hdr = _pair_device(srv1, info1, device_id="paired-lock-1", device_name="Lock Phone")
+        st_bind, _ = _control_post(
+            state_dir,
+            "/control/devices/bind-exchange",
+            {
+                "device_id": "paired-lock-1",
+                "dataset_id": init_res["dataset_id"],
+                "source_device_id": "biz-lock-1",
+                "travel_id": init_res["travel_id"],
+                "branch_id": init_res["branch_id"],
+                "can_write": True,
+                "can_lookup_receipt": True,
+                "can_read_expense_snapshot": True,
+                "can_read_itinerary_snapshot": True,
+            },
+        )
+        assert st_bind == 200
+        control_before = (state_dir / "control.json").read_bytes()
+
+        # 1. Cross-process duplicate `desktop.lan_pairing serve` MUST fail without touching srv1.
+        dup_proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "desktop.lan_pairing",
+                "serve",
+                "--state-dir",
+                str(state_dir),
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--trip-db",
+                str(trip_db),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+        assert dup_proc.returncode != 0
+        assert "state_dir_already_locked" in dup_proc.stderr
+
+        # 2. In-process duplicate ForegroundPairingServer also raises StateDirAlreadyLocked.
+        try:
+            ForegroundPairingServer(state_dir, bind_host="127.0.0.1", port=0, trip_db=trip_db)
+            raise AssertionError("Expected StateDirAlreadyLocked")
+        except StateDirAlreadyLocked:
+            pass
+
+        # 3. Running server #1 is completely unaffected: control.json intact, /exchange/scope 200!
+        assert (state_dir / "control.json").read_bytes() == control_before
+        st_ok, bd_ok = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/scope",
+            expected_cert_sha256=pin,
+            headers={**hdr, "X-Exchange-Scope-Version": EXCHANGE_SCOPE_CONTRACT_VERSION_V2},
+        )
+        assert st_ok == 200
+        gv1 = bd_ok["scope"]["grant_version"]
+    finally:
+        srv1.stop()
+
+    # 4. After srv1 exits, restarting on exact same state_dir and port succeeds cleanly!
+    srv2 = ForegroundPairingServer(state_dir, bind_host=host, port=port, trip_db=trip_db)
+    info2 = srv2.start()
+    try:
+        assert info2["cert_sha256"] == pin
+        assert info2["lan_port"] == port
+        st_re, bd_re = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/scope",
+            expected_cert_sha256=pin,
+            headers={**hdr, "X-Exchange-Scope-Version": EXCHANGE_SCOPE_CONTRACT_VERSION_V2},
+        )
+        assert st_re == 200
+        assert bd_re["scope"]["grant_version"] == gv1
+    finally:
+        srv2.stop()
+
+
+def test_controllable_pause_business_first_control_first_and_timeouts(tmp_path: Path) -> None:
+    """Deterministic pause proofs for business-first, control-first, and wait-timeout cases."""
+    trip_dir = tmp_path / "trip"
+    state_dir = tmp_path / "pairing-state"
+    init_res = _init_two_trip_isolated_db(trip_dir)
+    trip_db = trip_dir / "travel.sqlite"
+
+    dataset_id = init_res["dataset_id"]
+    bj_tid = init_res["travel_id"]
+    bj_bid = init_res["branch_id"]
+    bj_head = init_res["current_revision_id"]
+    hz = init_res["second_trip"]
+    hz_tid = hz["travel_id"]
+    hz_bid = hz["main_branch_id"]
+    hz_head = hz["main_revision_id"]
+
+    paired_id = "paired-pause-1"
+    biz_id = "biz-pause-1"
+
+    # Mutable pause controls shared with hooks.
+    tx_pause_kind: list[str | None] = [None]
+    tx_raise_error: list[bool] = [False]
+    tx_entered = threading.Event()
+    tx_resume = threading.Event()
+
+    mut_pause_kind: list[str | None] = [None]
+    mut_entered = threading.Event()
+    mut_resume = threading.Event()
+
+    def _before_commit(kind: str) -> None:
+        if tx_pause_kind[0] == kind:
+            tx_entered.set()
+            assert tx_resume.wait(timeout=15.0)
+            if tx_raise_error[0]:
+                raise RuntimeError("simulated_rollback_before_commit")
+
+    def _on_mutation(kind: str, _device_id: str) -> None:
+        if mut_pause_kind[0] == kind:
+            mut_entered.set()
+            assert mut_resume.wait(timeout=15.0)
+
+    srv = ForegroundPairingServer(
+        state_dir,
+        bind_host="127.0.0.1",
+        port=0,
+        trip_db=trip_db,
+        op_timeout=10.0,
+        request_lock_timeout=10.0,
+        control_lock_timeout=10.0,
+        before_commit_hook=_before_commit,
+        mutation_hook=_on_mutation,
+    )
+    info = srv.start()
+    host = str(info["lan_host"])
+    port = int(info["lan_port"])
+    pin = str(info["cert_sha256"])
+    try:
+        base_hdr = _pair_device(srv, info, device_id=paired_id, device_name="Pause Phone")
+        v2_hdr = {**base_hdr, "X-Exchange-Scope-Version": EXCHANGE_SCOPE_CONTRACT_VERSION_V2}
+
+        # Seed Trip B with a real `unsent` outbound patch.
+        _control_post(
+            state_dir,
+            "/control/devices/bind-exchange",
+            {
+                "device_id": paired_id,
+                "dataset_id": dataset_id,
+                "source_device_id": biz_id,
+                "travel_id": hz_tid,
+                "branch_id": hz_bid,
+                "can_write": True,
+                "can_lookup_receipt": True,
+                "can_read_expense_snapshot": True,
+                "can_read_itinerary_snapshot": True,
+            },
+        )
+        st_hc, res_hc = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-create",
+            expected_cert_sha256=pin,
+            raw_body=_expense_create_bytes(
+                dataset_id=dataset_id,
+                source_device_id=biz_id,
+                operation_id="op-pause-hz-seed",
+                travel_id=hz_tid,
+                branch_id=hz_bid,
+                entity_id="hz-pause-seed",
+                expected_revision_id=hz_head,
+                title="杭州快艇",
+                amount_cents=2000,
+            ),
+            headers=base_hdr,
+        )
+        assert st_hc == 200
+        hz_edit = _edit_expense_amount(
+            trip_db,
+            version_id=res_hc["receipt"]["result_revision_id"],
+            expense_id="hz-pause-seed",
+            amount="24.00",
+        )
+        hz_head = hz_edit["version_id"]
+        assert [s for _, s in _outbound_delivery_states(trip_db, hz_bid)] == ["unsent"]
+
+        # Bind to Trip A and capture gv_1.
+        _control_post(
+            state_dir,
+            "/control/devices/bind-exchange",
+            {
+                "device_id": paired_id,
+                "dataset_id": dataset_id,
+                "source_device_id": biz_id,
+                "travel_id": bj_tid,
+                "branch_id": bj_bid,
+                "can_write": True,
+                "can_lookup_receipt": True,
+                "can_read_expense_snapshot": True,
+                "can_read_itinerary_snapshot": True,
+            },
+        )
+        st_sc1, bd_sc1 = pinned_https_request(
+            host, port, "GET", "/exchange/scope", expected_cert_sha256=pin, headers=v2_hdr
+        )
+        assert st_sc1 == 200
+        gv_1 = bd_sc1["scope"]["grant_version"]
+
+        # --- Case 1: Business first (pause before COMMIT; rebind MUST wait until COMMIT!) ---
+        tx_pause_kind[0] = "expense_create"
+        tx_raise_error[0] = False
+        tx_entered.clear()
+        tx_resume.clear()
+
+        biz_res: list[tuple[int, dict[str, Any]]] = []
+        ctrl_res: list[tuple[int, dict[str, Any]]] = []
+        t_errors: list[BaseException] = []
+        ctrl_done = threading.Event()
+
+        def _run_biz_create() -> None:
+            try:
+                biz_res.append(
+                    pinned_https_request(
+                        host,
+                        port,
+                        "POST",
+                        "/exchange/expense-create",
+                        expected_cert_sha256=pin,
+                        raw_body=_expense_create_bytes(
+                            dataset_id=dataset_id,
+                            source_device_id=biz_id,
+                            operation_id="op-pause-bj-first",
+                            travel_id=bj_tid,
+                            branch_id=bj_bid,
+                            entity_id="bj-pause-first",
+                            expected_revision_id=bj_head,
+                            title="先提交消费",
+                            amount_cents=1723,
+                        ),
+                        headers={**base_hdr, "X-Exchange-Grant-Version": gv_1},
+                        timeout=15.0,
+                    )
+                )
+            except BaseException as exc:
+                t_errors.append(exc)
+
+        def _run_ctrl_rebind() -> None:
+            try:
+                ctrl_res.append(
+                    _control_post(
+                        state_dir,
+                        "/control/devices/bind-exchange",
+                        {
+                            "device_id": paired_id,
+                            "dataset_id": dataset_id,
+                            "source_device_id": biz_id,
+                            "travel_id": hz_tid,
+                            "branch_id": hz_bid,
+                            "can_write": True,
+                            "can_lookup_receipt": True,
+                            "can_read_expense_snapshot": True,
+                            "can_read_itinerary_snapshot": True,
+                        },
+                    )
+                )
+            except BaseException as exc:
+                t_errors.append(exc)
+            finally:
+                ctrl_done.set()
+
+        tb = threading.Thread(target=_run_biz_create)
+        tb.start()
+        assert tx_entered.wait(timeout=10.0)
+
+        tc = threading.Thread(target=_run_ctrl_rebind)
+        tc.start()
+        # Rebind MUST remain blocked while business tx has not yet committed!
+        assert not ctrl_done.wait(timeout=0.25)
+        _, bj_before_commit = _branch_expenses(trip_db, bj_bid)
+        assert "bj-pause-first" not in [eid for eid, _ in bj_before_commit]
+
+        tx_resume.set()
+        tb.join(timeout=15.0)
+        tc.join(timeout=15.0)
+        tx_pause_kind[0] = None
+        assert t_errors == []
+        assert len(biz_res) == 1 and biz_res[0][0] == 200
+        assert len(ctrl_res) == 1 and ctrl_res[0][0] == 200
+        bj_head, bj_after_commit = _branch_expenses(trip_db, bj_bid)
+        assert ("bj-pause-first", 1723) in bj_after_commit
+        assert [s for _, s in _outbound_delivery_states(trip_db, hz_bid)] == ["unsent"]
+
+        # --- Case 2: Control first (rebind B -> A holds gate; stale gv_2 business waits -> 409) ---
+        st_sc2, bd_sc2 = pinned_https_request(
+            host, port, "GET", "/exchange/scope", expected_cert_sha256=pin, headers=v2_hdr
+        )
+        assert st_sc2 == 200
+        gv_2 = bd_sc2["scope"]["grant_version"]
+
+        mut_pause_kind[0] = "bind_exchange"
+        mut_entered.clear()
+        mut_resume.clear()
+        ctrl2_res: list[tuple[int, dict[str, Any]]] = []
+        biz2_pull: list[tuple[int, dict[str, Any]]] = []
+        biz2_create: list[tuple[int, dict[str, Any]]] = []
+        t2_errors: list[BaseException] = []
+
+        def _run_ctrl_first() -> None:
+            try:
+                ctrl2_res.append(
+                    _control_post(
+                        state_dir,
+                        "/control/devices/bind-exchange",
+                        {
+                            "device_id": paired_id,
+                            "dataset_id": dataset_id,
+                            "source_device_id": biz_id,
+                            "travel_id": bj_tid,
+                            "branch_id": bj_bid,
+                            "can_write": True,
+                            "can_lookup_receipt": True,
+                            "can_read_expense_snapshot": True,
+                            "can_read_itinerary_snapshot": True,
+                        },
+                    )
+                )
+            except BaseException as exc:
+                t2_errors.append(exc)
+
+        def _run_stale_pull() -> None:
+            try:
+                biz2_pull.append(
+                    pinned_https_request(
+                        host,
+                        port,
+                        "POST",
+                        "/exchange/expense-patch/pull",
+                        expected_cert_sha256=pin,
+                        raw_body=b"{}",
+                        headers={**base_hdr, "X-Exchange-Grant-Version": gv_2},
+                        timeout=15.0,
+                    )
+                )
+            except BaseException as exc:
+                t2_errors.append(exc)
+
+        def _run_stale_create() -> None:
+            try:
+                biz2_create.append(
+                    pinned_https_request(
+                        host,
+                        port,
+                        "POST",
+                        "/exchange/expense-create",
+                        expected_cert_sha256=pin,
+                        raw_body=_expense_create_bytes(
+                            dataset_id=dataset_id,
+                            source_device_id=biz_id,
+                            operation_id="op-pause-ctrl-first-stale",
+                            travel_id=hz_tid,
+                            branch_id=hz_bid,
+                            entity_id="hz-ctrl-first-stale",
+                            expected_revision_id=hz_head,
+                            title="改绑先行应被拒",
+                            amount_cents=555,
+                        ),
+                        headers={**base_hdr, "X-Exchange-Grant-Version": gv_2},
+                        timeout=15.0,
+                    )
+                )
+            except BaseException as exc:
+                t2_errors.append(exc)
+
+        tc2 = threading.Thread(target=_run_ctrl_first)
+        tc2.start()
+        assert mut_entered.wait(timeout=10.0)
+
+        tp2 = threading.Thread(target=_run_stale_pull)
+        tcr2 = threading.Thread(target=_run_stale_create)
+        tp2.start()
+        tcr2.start()
+        mut_resume.set()
+        tc2.join(timeout=15.0)
+        tp2.join(timeout=15.0)
+        tcr2.join(timeout=15.0)
+        mut_pause_kind[0] = None
+
+        assert t2_errors == []
+        assert len(ctrl2_res) == 1 and ctrl2_res[0][0] == 200
+        assert biz2_pull == [(409, {"ok": False, "error": "grant_version_mismatch"})]
+        assert biz2_create == [(409, {"ok": False, "error": "grant_version_mismatch"})]
+        assert [s for _, s in _outbound_delivery_states(trip_db, hz_bid)] == ["unsent"]
+        _, hz_exp_after_ctrl = _branch_expenses(trip_db, hz_bid)
+        assert "hz-ctrl-first-stale" not in [eid for eid, _ in hz_exp_after_ctrl]
+
+        # --- Case 3a: Business HTTP wait times out (504) while tx paused -> rebind STILL waits
+        #     until tx actually commits, then completes! ---
+        assert srv.exchange_bridge is not None
+        srv.exchange_bridge.op_timeout = 0.2
+        st_sc3, bd_sc3 = pinned_https_request(
+            host, port, "GET", "/exchange/scope", expected_cert_sha256=pin, headers=v2_hdr
+        )
+        assert st_sc3 == 200
+        gv_3 = bd_sc3["scope"]["grant_version"]
+
+        tx_pause_kind[0] = "expense_create"
+        tx_raise_error[0] = False
+        tx_entered.clear()
+        tx_resume.clear()
+
+        st_504, bd_504 = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-create",
+            expected_cert_sha256=pin,
+            raw_body=_expense_create_bytes(
+                dataset_id=dataset_id,
+                source_device_id=biz_id,
+                operation_id="op-pause-timeout-commit",
+                travel_id=bj_tid,
+                branch_id=bj_bid,
+                entity_id="bj-timeout-commit",
+                expected_revision_id=bj_head,
+                title="超时后实际提交",
+                amount_cents=1111,
+            ),
+            headers={**base_hdr, "X-Exchange-Grant-Version": gv_3},
+            timeout=10.0,
+        )
+        assert tx_entered.is_set()
+        assert st_504 == 504
+        assert bd_504 == {"ok": False, "error": "exchange_timeout"}
+
+        rebind_after_504_done = threading.Event()
+        rebind_after_504_res: list[tuple[int, dict[str, Any]]] = []
+        t3_errors: list[BaseException] = []
+
+        def _rebind_after_504() -> None:
+            try:
+                rebind_after_504_res.append(
+                    _control_post(
+                        state_dir,
+                        "/control/devices/bind-exchange",
+                        {
+                            "device_id": paired_id,
+                            "dataset_id": dataset_id,
+                            "source_device_id": biz_id,
+                            "travel_id": hz_tid,
+                            "branch_id": hz_bid,
+                            "can_write": True,
+                            "can_lookup_receipt": True,
+                            "can_read_expense_snapshot": True,
+                            "can_read_itinerary_snapshot": True,
+                        },
+                    )
+                )
+            except BaseException as exc:
+                t3_errors.append(exc)
+            finally:
+                rebind_after_504_done.set()
+
+        tr3 = threading.Thread(target=_rebind_after_504)
+        tr3.start()
+        # Even AFTER HTTP returned 504, rebind MUST NOT complete while tx is still uncommitted!
+        assert not rebind_after_504_done.wait(timeout=0.25)
+
+        tx_resume.set()
+        tr3.join(timeout=15.0)
+        tx_pause_kind[0] = None
+        assert t3_errors == []
+        assert len(rebind_after_504_res) == 1 and rebind_after_504_res[0][0] == 200
+        bj_head, bj_after_504 = _branch_expenses(trip_db, bj_bid)
+        assert ("bj-timeout-commit", 1111) in bj_after_504
+        assert [s for _, s in _outbound_delivery_states(trip_db, hz_bid)] == ["unsent"]
+
+        # --- Case 3b: Business HTTP wait times out (504) + tx ROLLS BACK -> revoke waits until
+        #     rollback completes, zero expense persisted, outbox untouched! ---
+        st_sc4, bd_sc4 = pinned_https_request(
+            host, port, "GET", "/exchange/scope", expected_cert_sha256=pin, headers=v2_hdr
+        )
+        assert st_sc4 == 200
+        gv_4 = bd_sc4["scope"]["grant_version"]
+
+        # Also verify Case 3c first (control lock timeout -> 503 device_exchange_busy without
+        # mutating grant!), then release rollback and verify revoke completes!
+        srv.coordinator.control_lock_timeout = 0.2
+        tx_pause_kind[0] = "expense_create"
+        tx_raise_error[0] = True
+        tx_entered.clear()
+        tx_resume.clear()
+
+        st_504_rb, bd_504_rb = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-create",
+            expected_cert_sha256=pin,
+            raw_body=_expense_create_bytes(
+                dataset_id=dataset_id,
+                source_device_id=biz_id,
+                operation_id="op-pause-timeout-rollback",
+                travel_id=hz_tid,
+                branch_id=hz_bid,
+                entity_id="hz-timeout-rollback",
+                expected_revision_id=hz_head,
+                title="超时后回滚不可入账",
+                amount_cents=2222,
+            ),
+            headers={**base_hdr, "X-Exchange-Grant-Version": gv_4},
+            timeout=10.0,
+        )
+        assert tx_entered.is_set()
+        assert st_504_rb == 504
+        assert bd_504_rb == {"ok": False, "error": "exchange_timeout"}
+
+        # Control revoke with short 0.2s timeout returns 503 device_exchange_busy and keeps grant!
+        st_busy, bd_busy = _control_post(
+            state_dir, "/control/devices/revoke", {"device_id": paired_id}
+        )
+        assert st_busy == 503
+        assert bd_busy == {"ok": False, "error": "device_exchange_busy"}
+        assert srv.store.get_exchange_grant(paired_id, base_hdr["Authorization"][7:]) is not None
+
+        # Now increase control timeout, start revoke waiting for rollback, then trigger rollback!
+        srv.coordinator.control_lock_timeout = 10.0
+        rev_done = threading.Event()
+        rev_res: list[tuple[int, dict[str, Any]]] = []
+        t4_errors: list[BaseException] = []
+
+        def _revoke_after_rb() -> None:
+            try:
+                rev_res.append(
+                    _control_post(state_dir, "/control/devices/revoke", {"device_id": paired_id})
+                )
+            except BaseException as exc:
+                t4_errors.append(exc)
+            finally:
+                rev_done.set()
+
+        trev = threading.Thread(target=_revoke_after_rb)
+        trev.start()
+        assert not rev_done.wait(timeout=0.25)
+
+        tx_resume.set()
+        trev.join(timeout=15.0)
+        tx_pause_kind[0] = None
+        tx_raise_error[0] = False
+        assert t4_errors == []
+        assert len(rev_res) == 1 and rev_res[0][0] == 200
+        _, hz_after_rb = _branch_expenses(trip_db, hz_bid)
+        assert "hz-timeout-rollback" not in [eid for eid, _ in hz_after_rb]
+        assert [s for _, s in _outbound_delivery_states(trip_db, hz_bid)] == ["unsent"]
+    finally:
+        srv.stop()
+
+
+def test_exchange_not_enabled_precedes_invalid_version_headers_across_all_routes(
+    tmp_path: Path,
+) -> None:
+    """When exchange is disabled, ALL 7 /exchange/* routes return 503 even with bad headers."""
+    state_dir = tmp_path / "state-no-db"
+    srv = ForegroundPairingServer(state_dir, bind_host="127.0.0.1", port=0)
+    info = srv.start()
+    host = str(info["lan_host"])
+    port = int(info["lan_port"])
+    pin = str(info["cert_sha256"])
+    try:
+        hdr = _pair_device(srv, info, device_id="paired-prio-1", device_name="Priority Phone")
+        # 1. GET /exchange/scope with unsupported scope version -> 503 exchange_not_enabled!
+        st_sc, bd_sc = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/scope",
+            expected_cert_sha256=pin,
+            headers={**hdr, "X-Exchange-Scope-Version": "0.1.0-candidate.9"},
+        )
+        assert st_sc == 503
+        assert bd_sc == {"ok": False, "error": "exchange_not_enabled"}
+
+        # 2. All 6 business endpoints with malformed X-Exchange-Grant-Version -> 503!
+        bad_gv_hdr = {**hdr, "X-Exchange-Grant-Version": "not-valid"}
+        for method, route, body in (
+            ("GET", "/exchange/expense-snapshot", None),
+            ("GET", "/exchange/itinerary-snapshot", None),
+            ("POST", "/exchange/expense-create", b"{}"),
+            ("POST", "/exchange/receipt-lookup", b"{}"),
+            ("POST", "/exchange/expense-patch/pull", b"{}"),
+            ("POST", "/exchange/expense-patch/confirm", b"{}"),
+        ):
+            st, bd = pinned_https_request(
+                host,
+                port,
+                method,
+                route,
+                expected_cert_sha256=pin,
+                raw_body=body,
+                headers=bad_gv_hdr,
+            )
+            assert st == 503, route
+            assert bd == {"ok": False, "error": "exchange_not_enabled"}, route
+
+        # 3. Revoked device takes priority over exchange_not_enabled & invalid headers -> 403!
+        assert srv.coordinator.revoke_device("paired-prio-1")
+        st_rev, bd_rev = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/scope",
+            expected_cert_sha256=pin,
+            headers={**hdr, "X-Exchange-Scope-Version": "0.1.0-candidate.9"},
+        )
+        assert st_rev == 403
+        assert bd_rev == {"ok": False, "error": "device_revoked"}
     finally:
         srv.stop()

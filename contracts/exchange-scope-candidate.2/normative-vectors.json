@@ -465,6 +465,32 @@
           "ok": true
         }
       }
+    },
+    {
+      "id": "GV13_exchange_not_enabled_precedes_invalid_version_headers_503",
+      "description": "When exchange is not enabled (--trip-db omitted), all 7 /exchange/* endpoints consistently return 503 exchange_not_enabled even if X-Exchange-Scope-Version or X-Exchange-Grant-Version is invalid.",
+      "input": {
+        "routes": [
+          "GET /exchange/scope",
+          "POST /exchange/expense-create",
+          "POST /exchange/receipt-lookup",
+          "GET /exchange/expense-snapshot",
+          "GET /exchange/itinerary-snapshot",
+          "POST /exchange/expense-patch/pull",
+          "POST /exchange/expense-patch/confirm"
+        ],
+        "exchange_enabled": false,
+        "scope_version_header": "0.1.0-candidate.9",
+        "sent_grant_version": "not-a-valid-gv"
+      },
+      "expected": {
+        "business_outcome": "rejected_exchange_not_enabled",
+        "http_status": 503,
+        "response": {
+          "ok": false,
+          "error": "exchange_not_enabled"
+        }
+      }
     }
   ]
 }
