@@ -12,6 +12,7 @@ import hashlib
 import http.client
 import ipaddress
 import json
+import math
 import os
 import socket
 import sqlite3
@@ -280,6 +281,24 @@ def _is_state_dir_locked(pairing_dir: Path) -> bool:
         return False
     finally:
         os.close(fd)
+
+
+def _terminate_is_hard_kill() -> bool:
+    """True on Windows where Popen.terminate() invokes Win32 TerminateProcess (hard kill)."""
+    return os.name == "nt"
+
+
+def _parse_positive_float_env(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(val) or val <= 0:
+        return default
+    return val
 
 
 def _translate_start_failure(host: str, port: int, detail: str, log_path: Path) -> str:
@@ -594,7 +613,7 @@ def _resolve_target_state(
 class LanSyncManager:
     """Manage the isolated-trip foreground lan_pairing server from desktop.console."""
 
-    def __init__(self, console_folder: Path) -> None:
+    def __init__(self, console_folder: Path, *, stop_timeout: float | None = None) -> None:
         self.root = prepare(console_folder / "lan-sync")
         self.trip_dir = self.root / "trip"
         self.trip_db = self.trip_dir / "travel.sqlite"
@@ -602,6 +621,11 @@ class LanSyncManager:
         self.pairing_dir = self.root / "pairing-state"
         self.config_path = self.root / "sync-config.json"
         self.log_path = self.root / "sync.log"
+        self.stop_timeout = (
+            max(0.05, float(stop_timeout))
+            if stop_timeout is not None
+            else _parse_positive_float_env("TRAVELFLOW_LAN_STOP_TIMEOUT", 25.0)
+        )
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._latest_pairing: dict[str, Any] | None = None
@@ -885,6 +909,9 @@ class LanSyncManager:
                         sink.write(chunk)
             except OSError:
                 pass
+            finally:
+                with suppress(OSError):
+                    proc.stdout.close()
 
         threading.Thread(target=_drain_stdout, daemon=True).start()
 
@@ -920,23 +947,32 @@ class LanSyncManager:
             self._latest_pairing = bundle
         return {"lan_host": str(info["lan_host"]), "lan_port": actual_port}
 
-    def stop(self) -> None:
+    def stop(self, *, timeout: float | None = None) -> None:
+        wait_seconds = self.stop_timeout if timeout is None else max(0.05, float(timeout))
+        incomplete_msg = (
+            "同步服务停服尚未完成：原服务进程仍在清理未完成事务并持有状态目录锁，"
+            "已保留原进程，请稍后重试停止。"
+        )
         with self._lock:
             proc = self._proc
             self._latest_pairing = None
         reply = self._control_call("POST", "/control/stop", {})
-        deadline = time.monotonic() + 25.0
+        deadline = time.monotonic() + wait_seconds
         if proc is not None and proc.poll() is None:
             try:
-                proc.wait(timeout=max(1.0, deadline - time.monotonic()))
+                proc.wait(timeout=max(0.05, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
+                # On Windows, Popen.terminate() is Win32 TerminateProcess (hard kill), which
+                # would abort in-flight cleanup; and when /control/stop was already accepted,
+                # the server is actively draining/rolling back. Keep the process alive for retry.
+                if _terminate_is_hard_kill() or reply is not None:
+                    raise RuntimeError(incomplete_msg) from None
+                # On POSIX when control plane did not reply, send graceful SIGTERM (never SIGKILL).
                 proc.terminate()
                 try:
-                    proc.wait(timeout=5.0)
-                except subprocess.TimeoutExpired as exc:
-                    raise RuntimeError(
-                        "同步服务停止超时，原进程仍未退出，未释放状态目录锁。"
-                    ) from exc
+                    proc.wait(timeout=min(5.0, max(0.5, wait_seconds)))
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError(incomplete_msg) from None
         elif reply is not None or _is_state_dir_locked(self.pairing_dir):
             while time.monotonic() < deadline:
                 if self._control_call(
@@ -947,7 +983,7 @@ class LanSyncManager:
         while time.monotonic() < deadline and _is_state_dir_locked(self.pairing_dir):
             time.sleep(0.05)
         if _is_state_dir_locked(self.pairing_dir):
-            raise RuntimeError("同步服务仍在清理未完成事务，状态目录锁尚未释放，请稍后重试。")
+            raise RuntimeError(incomplete_msg)
         with self._lock:
             if self._proc is proc:
                 self._proc = None

@@ -592,6 +592,8 @@ async def receive_expense_create(
     on_after_commit_before_reply: Callable[[str], Any]
     | Callable[[str], Awaitable[Any]]
     | None = None,
+    on_tx_committed: Callable[[str], None] | None = None,
+    on_tx_rolled_back: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Receive one 0.1.0 expense.create command into an authorized trip branch atomically."""
     try:
@@ -807,9 +809,13 @@ async def receive_expense_create(
                     if on_before_commit is not None:
                         await _maybe_await(on_before_commit())
                     await tx_conn.execute("COMMIT")
+                    if on_tx_committed is not None:
+                        on_tx_committed(new_version_id)
             except BaseException:
                 if tx_conn.in_transaction:
                     await tx_conn.execute("ROLLBACK")
+                    if on_tx_rolled_back is not None:
+                        on_tx_rolled_back()
                 raise
         finally:
             await tx_conn.close()

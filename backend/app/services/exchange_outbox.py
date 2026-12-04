@@ -484,6 +484,8 @@ async def prepare_outbound_delivery(
     dataset_id: str,
     source_device_id: str,
     operation_id: str,
+    on_tx_committed: Callable[[], None] | None = None,
+    on_tx_rolled_back: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Durably mark an outbound operation verification_pending before sending."""
     db_path = await _resolve_store_db_path(store)
@@ -537,6 +539,8 @@ async def prepare_outbound_delivery(
             )
             updated = dict(await cur.fetchone())  # type: ignore[arg-type]
             await tx_conn.execute("COMMIT")
+            if on_tx_committed is not None:
+                on_tx_committed()
             return {
                 "ok": True,
                 "already_confirmed": False,
@@ -547,6 +551,8 @@ async def prepare_outbound_delivery(
         except BaseException:
             if tx_conn.in_transaction:
                 await tx_conn.execute("ROLLBACK")
+                if on_tx_rolled_back is not None:
+                    on_tx_rolled_back()
             raise
     finally:
         if own_conn:
@@ -599,6 +605,8 @@ async def consume_outbound_receipt(
     source_device_id: str,
     operation_id: str,
     raw_response: dict[str, Any],
+    on_tx_committed: Callable[[], None] | None = None,
+    on_tx_rolled_back: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Verify a mobile delivery or lookup response and atomically confirm the outbound row."""
     if not isinstance(raw_response, dict):
@@ -663,6 +671,8 @@ async def consume_outbound_receipt(
                 )
                 updated = dict(await cur.fetchone())  # type: ignore[arg-type]
                 await tx_conn.execute("COMMIT")
+                if on_tx_committed is not None:
+                    on_tx_committed()
                 return {
                     "ok": True,
                     "already_confirmed": False,
@@ -694,6 +704,8 @@ async def consume_outbound_receipt(
             )
             updated = dict(await cur.fetchone())  # type: ignore[arg-type]
             await tx_conn.execute("COMMIT")
+            if on_tx_committed is not None:
+                on_tx_committed()
             return {
                 "ok": False,
                 "error": err_code,
@@ -703,6 +715,8 @@ async def consume_outbound_receipt(
         except BaseException:
             if tx_conn.in_transaction:
                 await tx_conn.execute("ROLLBACK")
+                if on_tx_rolled_back is not None:
+                    on_tx_rolled_back()
             raise
     finally:
         if own_conn:

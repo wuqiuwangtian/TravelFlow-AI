@@ -646,6 +646,9 @@ class _StateDirLock:
         finally:
             handle.close()
 
+    def is_held(self) -> bool:
+        return self._handle is not None
+
 
 class _DeviceExchangeGate:
     """Thread-agnostic per-device exclusive lease serializing business tx and grant mutations.
@@ -724,6 +727,7 @@ class _TripExchangeBridge:
         shutdown_drain_timeout: float = 5.0,
         cancel_wait_timeout: float = 10.0,
         before_commit_hook: Callable[[str], Any] | None = None,
+        after_commit_hook: Callable[[str, str], Any] | None = None,
     ) -> None:
         backend_root = REPO_ROOT / "backend"
         scripts_root = backend_root / "scripts"
@@ -740,8 +744,9 @@ class _TripExchangeBridge:
         self.trip_db = _validate_handoff_database(trip_db)
         self.op_timeout = float(op_timeout)
         self.shutdown_drain_timeout = max(0.0, float(shutdown_drain_timeout))
-        self.cancel_wait_timeout = max(1.0, float(cancel_wait_timeout))
+        self.cancel_wait_timeout = max(0.05, float(cancel_wait_timeout))
         self.before_commit_hook = before_commit_hook
+        self.after_commit_hook = after_commit_hook
         self._noop_llm_cls = _OfflineNoopLLM
         self._noop_search_cls = _OfflineNoopSearch
         self._loop = asyncio.new_event_loop()
@@ -754,7 +759,8 @@ class _TripExchangeBridge:
         self._submit_lock = threading.Lock()
         self._closing = False
         self._closed = False
-        self._inflight: dict[asyncio.Task[Any], str] = {}
+        self._inflight: dict[asyncio.Task[Any], dict[str, Any]] = {}
+        self._cancel_requested: set[asyncio.Task[Any]] = set()
         self._outcomes: list[dict[str, Any]] = []
         self.last_shutdown_summary: dict[str, Any] | None = None
         self._fault_lock = threading.Lock()
@@ -763,6 +769,23 @@ class _TripExchangeBridge:
 
     def has_inflight(self) -> bool:
         return bool(self._inflight)
+
+    def is_loop_closed(self) -> bool:
+        return self._loop.is_closed()
+
+    def current_summary(self) -> dict[str, Any]:
+        return {
+            "completed": [],
+            "cancelled_tasks": [],
+            "cancelled_rolled_back": [],
+            "cancelled_after_commit": [],
+            "cancelled_no_tx": [],
+            "rolled_back_transactions": [],
+            "failed": [],
+            "outcomes": list(self._outcomes),
+            "inflight_remaining": len(self._inflight),
+            "in_transaction": bool(self._conn is not None and self._conn.in_transaction),
+        }
 
     async def _invoke_before_commit_hook(self, kind: str) -> None:
         hook = self.before_commit_hook
@@ -775,36 +798,93 @@ class _TripExchangeBridge:
         if inspect.isawaitable(res):
             await res
 
+    async def _invoke_after_commit_hook(self, kind: str, version_id: str) -> None:
+        hook = self.after_commit_hook
+        if hook is None:
+            return
+        if inspect.iscoroutinefunction(hook):
+            await hook(kind, version_id)
+            return
+        res = await asyncio.to_thread(hook, kind, version_id)
+        if inspect.isawaitable(res):
+            await res
+
     def _run_with_lease(
         self,
         coro_factory: Callable[[], Awaitable[dict[str, Any]]],
         *,
         kind: str = "exchange_op",
+        tx_tracker: dict[str, Any] | None = None,
         on_complete: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Run an async exchange op, releasing ``on_complete`` strictly AFTER tx commit/rollback."""
+        tracker = (
+            tx_tracker
+            if tx_tracker is not None
+            else {"tx_status": "none", "version_id": None, "checkpoint_updated": False}
+        )
 
         async def _wrapped() -> dict[str, Any]:
             task = asyncio.current_task()
             if task is not None:
-                self._inflight[task] = kind
+                self._inflight[task] = {"kind": kind, "tx_tracker": tracker}
             try:
                 res = await coro_factory()
-                self._outcomes.append(
-                    {"kind": kind, "outcome": "completed", "ok": bool(res.get("ok"))}
-                )
+                entry: dict[str, Any] = {
+                    "kind": kind,
+                    "task_status": "completed",
+                    "tx_status": str(tracker.get("tx_status", "none")),
+                    "outcome": "completed",
+                    "ok": bool(res.get("ok")),
+                    "checkpoint_updated": bool(tracker.get("checkpoint_updated", False)),
+                }
+                if tracker.get("version_id") is not None:
+                    entry["version_id"] = tracker["version_id"]
+                self._outcomes.append(entry)
                 return res
             except asyncio.CancelledError:
-                self._outcomes.append({"kind": kind, "outcome": "cancelled_rolled_back"})
+                tx_status = str(tracker.get("tx_status", "none"))
+                if tx_status == "committed":
+                    outcome = "cancelled_after_commit"
+                elif tx_status == "rolled_back":
+                    outcome = "cancelled_rolled_back"
+                else:
+                    outcome = "cancelled_no_tx"
+                entry = {
+                    "kind": kind,
+                    "task_status": "cancelled",
+                    "tx_status": tx_status,
+                    "outcome": outcome,
+                    "checkpoint_updated": bool(tracker.get("checkpoint_updated", False)),
+                }
+                if tracker.get("version_id") is not None:
+                    entry["version_id"] = tracker["version_id"]
+                self._outcomes.append(entry)
                 raise
             except BaseException as exc:
-                self._outcomes.append(
-                    {"kind": kind, "outcome": "failed", "error": type(exc).__name__}
-                )
+                tx_status = str(tracker.get("tx_status", "none"))
+                if tx_status == "committed":
+                    outcome = "failed_after_commit"
+                elif tx_status == "rolled_back":
+                    outcome = "failed_rolled_back"
+                else:
+                    outcome = "failed"
+                entry = {
+                    "kind": kind,
+                    "task_status": "failed",
+                    "tx_status": tx_status,
+                    "outcome": outcome,
+                    "error": type(exc).__name__,
+                    "checkpoint_updated": bool(tracker.get("checkpoint_updated", False)),
+                }
+                if tracker.get("version_id") is not None:
+                    entry["version_id"] = tracker["version_id"]
+                self._outcomes.append(entry)
                 raise
             finally:
                 if task is not None:
                     self._inflight.pop(task, None)
+                    self._cancel_requested.discard(task)
                 if on_complete is not None:
                     on_complete()
 
@@ -852,33 +932,49 @@ class _TripExchangeBridge:
     ) -> dict[str, Any]:
         pending = [t for t in list(self._inflight) if not t.done()]
         completed_during_drain: list[str] = []
-        cancelled_during_drain: list[str] = []
+        cancelled_tasks: list[str] = []
+        cancelled_rolled_back: list[str] = []
+        cancelled_after_commit: list[str] = []
+        cancelled_no_tx: list[str] = []
+        rolled_back_transactions: list[str] = []
         failed_during_drain: list[str] = []
+
+        def _classify(task: asyncio.Task[Any], meta: dict[str, Any]) -> None:
+            kind = str(meta.get("kind", "exchange_op"))
+            tracker = meta.get("tx_tracker") or {}
+            tx_status = str(tracker.get("tx_status", "none"))
+            if tx_status == "rolled_back":
+                rolled_back_transactions.append(kind)
+            if task.cancelled():
+                cancelled_tasks.append(kind)
+                if tx_status == "committed":
+                    cancelled_after_commit.append(kind)
+                elif tx_status == "rolled_back":
+                    cancelled_rolled_back.append(kind)
+                else:
+                    cancelled_no_tx.append(kind)
+            elif task.exception() is not None:
+                failed_during_drain.append(kind)
+            else:
+                completed_during_drain.append(kind)
+
         if pending:
-            task_kinds = {t: self._inflight.get(t, "exchange_op") for t in pending}
+            task_meta = {
+                t: self._inflight.get(t, {"kind": "exchange_op", "tx_tracker": {}}) for t in pending
+            }
             done, not_done = await asyncio.wait(pending, timeout=max(0.0, grace_timeout))
             for t in done:
-                kind = task_kinds[t]
-                if t.cancelled():
-                    cancelled_during_drain.append(kind)
-                elif t.exception() is not None:
-                    failed_during_drain.append(kind)
-                else:
-                    completed_during_drain.append(kind)
+                _classify(t, task_meta[t])
             if not_done:
                 for t in not_done:
-                    t.cancel()
+                    if t not in self._cancel_requested:
+                        self._cancel_requested.add(t)
+                        t.cancel()
                 done2, still_not_done = await asyncio.wait(
-                    not_done, timeout=max(1.0, cancel_timeout)
+                    not_done, timeout=max(0.05, cancel_timeout)
                 )
                 for t in done2:
-                    kind = task_kinds[t]
-                    if t.cancelled():
-                        cancelled_during_drain.append(kind)
-                    elif t.exception() is not None:
-                        failed_during_drain.append(kind)
-                    else:
-                        completed_during_drain.append(kind)
+                    _classify(t, task_meta[t])
                 if still_not_done:
                     raise RuntimeError(
                         f"{len(still_not_done)} in-flight exchange task(s) did not terminate "
@@ -888,7 +984,11 @@ class _TripExchangeBridge:
             await self._conn.execute("ROLLBACK")
         return {
             "completed": completed_during_drain,
-            "cancelled_rolled_back": cancelled_during_drain,
+            "cancelled_tasks": cancelled_tasks,
+            "cancelled_rolled_back": cancelled_rolled_back,
+            "cancelled_after_commit": cancelled_after_commit,
+            "cancelled_no_tx": cancelled_no_tx,
+            "rolled_back_transactions": rolled_back_transactions,
             "failed": failed_during_drain,
             "outcomes": list(self._outcomes),
             "inflight_remaining": len(self._inflight),
@@ -900,7 +1000,7 @@ class _TripExchangeBridge:
     ) -> dict[str, Any]:
         grace = self.shutdown_drain_timeout if grace_timeout is None else max(0.0, grace_timeout)
         cancel_wait = (
-            self.cancel_wait_timeout if cancel_timeout is None else max(1.0, cancel_timeout)
+            self.cancel_wait_timeout if cancel_timeout is None else max(0.05, cancel_timeout)
         )
         return asyncio.run_coroutine_threadsafe(
             self._drain_inflight(grace_timeout=grace, cancel_timeout=cancel_wait), self._loop
@@ -974,12 +1074,29 @@ class _TripExchangeBridge:
             can_lookup_receipt=bool(grant["can_lookup_receipt"]),
         )
         fault = self._consume_fault()
+        tx_tracker: dict[str, Any] = {
+            "tx_status": "none",
+            "version_id": None,
+            "checkpoint_updated": False,
+        }
 
-        def _drop_reply(_version_id: str) -> None:
-            raise _DropReplyAfterCommit("simulated HTTPS reply loss after commit")
+        def _mark_committed(version_id: str) -> None:
+            tx_tracker["tx_status"] = "committed"
+            tx_tracker["version_id"] = version_id
+
+        def _mark_rolled_back() -> None:
+            tx_tracker["tx_status"] = "rolled_back"
+
+        async def _after_commit(version_id: str) -> None:
+            tx_tracker["tx_status"] = "committed"
+            tx_tracker["version_id"] = version_id
+            if self.after_commit_hook is not None:
+                await self._invoke_after_commit_hook("expense_create_after_commit", version_id)
+            if fault == "after_commit_before_reply":
+                raise _DropReplyAfterCommit("simulated HTTPS reply loss after commit")
 
         async def _op() -> dict[str, Any]:
-            return await receive_expense_create(
+            res = await receive_expense_create(
                 self._store,
                 raw_bytes,
                 scope=scope,
@@ -989,12 +1106,21 @@ class _TripExchangeBridge:
                     if self.before_commit_hook is not None
                     else None
                 ),
-                on_after_commit_before_reply=_drop_reply
-                if fault == "after_commit_before_reply"
-                else None,
+                on_after_commit_before_reply=(
+                    _after_commit
+                    if (self.after_commit_hook is not None or fault == "after_commit_before_reply")
+                    else None
+                ),
+                on_tx_committed=_mark_committed,
+                on_tx_rolled_back=_mark_rolled_back,
             )
+            if res.get("ok") and res.get("state") == "committed":
+                tx_tracker["checkpoint_updated"] = True
+            return res
 
-        return self._run_with_lease(_op, kind="expense_create", on_complete=on_complete)
+        return self._run_with_lease(
+            _op, kind="expense_create", tx_tracker=tx_tracker, on_complete=on_complete
+        )
 
     def lookup_receipt(
         self,
@@ -1108,6 +1234,18 @@ class _TripExchangeBridge:
     ) -> dict[str, Any]:
         """Prepare & return pending expense.patch raw commands owned by this grant's device."""
         fault = self._consume_fault()
+        tx_tracker: dict[str, Any] = {
+            "tx_status": "none",
+            "version_id": None,
+            "checkpoint_updated": False,
+        }
+
+        def _mark_pull_committed() -> None:
+            tx_tracker["tx_status"] = "committed"
+
+        def _mark_pull_rolled_back() -> None:
+            if tx_tracker["tx_status"] != "committed":
+                tx_tracker["tx_status"] = "rolled_back"
 
         async def _pull() -> dict[str, Any]:
             from app.services.exchange_outbox import (  # type: ignore[import-not-found]
@@ -1141,6 +1279,8 @@ class _TripExchangeBridge:
                     dataset_id=str(row["dataset_id"]),
                     source_device_id=str(row["source_device_id"]),
                     operation_id=str(row["operation_id"]),
+                    on_tx_committed=_mark_pull_committed,
+                    on_tx_rolled_back=_mark_pull_rolled_back,
                 )
                 if prep.get("ok") and not prep.get("already_confirmed"):
                     rec = prep["record"]
@@ -1162,7 +1302,9 @@ class _TripExchangeBridge:
                 raise _DropReplyAfterCommit("simulated HTTPS reply loss after pull prepare")
             return {"ok": True, "items": items}
 
-        return self._run_with_lease(_pull, kind="patch_pull", on_complete=on_complete)
+        return self._run_with_lease(
+            _pull, kind="patch_pull", tx_tracker=tx_tracker, on_complete=on_complete
+        )
 
     def confirm_outbound_patch(
         self,
@@ -1190,6 +1332,17 @@ class _TripExchangeBridge:
             return {"ok": False, "error": "invalid_response", "confirmed": False}
         assert isinstance(dataset_id, str) and isinstance(source_device_id, str)
         assert isinstance(operation_id, str)
+        tx_tracker: dict[str, Any] = {
+            "tx_status": "none",
+            "version_id": None,
+            "checkpoint_updated": False,
+        }
+
+        def _mark_confirm_committed() -> None:
+            tx_tracker["tx_status"] = "committed"
+
+        def _mark_confirm_rolled_back() -> None:
+            tx_tracker["tx_status"] = "rolled_back"
 
         async def _confirm() -> dict[str, Any]:
             from app.services.exchange_outbox import (  # type: ignore[import-not-found]
@@ -1217,9 +1370,13 @@ class _TripExchangeBridge:
                 source_device_id=source_device_id,
                 operation_id=operation_id,
                 raw_response=raw_response,
+                on_tx_committed=_mark_confirm_committed,
+                on_tx_rolled_back=_mark_confirm_rolled_back,
             )
 
-        return self._run_with_lease(_confirm, kind="patch_confirm", on_complete=on_complete)
+        return self._run_with_lease(
+            _confirm, kind="patch_confirm", tx_tracker=tx_tracker, on_complete=on_complete
+        )
 
 
 class PairingCoordinator:
@@ -2249,15 +2406,33 @@ class ForegroundPairingServer:
         control_lock_timeout: float = 30.0,
         shutdown_drain_timeout: float = 5.0,
         cancel_wait_timeout: float = 10.0,
+        handler_wait_timeout: float | None = None,
         before_commit_hook: Callable[[str], Any] | None = None,
+        after_commit_hook: Callable[[str, str], Any] | None = None,
         mutation_hook: Callable[[str, str], None] | None = None,
     ) -> None:
         self.state_dir = state_dir.resolve()
         self.bind_host = bind_host
         self.shutdown_drain_timeout = max(0.0, float(shutdown_drain_timeout))
-        self.cancel_wait_timeout = max(1.0, float(cancel_wait_timeout))
+        self.cancel_wait_timeout = max(0.05, float(cancel_wait_timeout))
+        self.handler_wait_timeout = (
+            max(0.05, float(handler_wait_timeout))
+            if handler_wait_timeout is not None
+            else (max(float(control_lock_timeout), self.cancel_wait_timeout) + 2.0)
+        )
         self._stop_lock = threading.Lock()
-        self._stopped = False
+        self._listeners_stopped = False
+        self._listeners_stopped_ts: float | None = None
+        self._stop_completed = False
+        self._drained_accum: dict[str, list[str]] = {
+            "completed": [],
+            "cancelled_tasks": [],
+            "cancelled_rolled_back": [],
+            "cancelled_after_commit": [],
+            "cancelled_no_tx": [],
+            "rolled_back_transactions": [],
+            "failed": [],
+        }
         self.last_shutdown_report: dict[str, Any] | None = None
         self._state_lock = _StateDirLock(self.state_dir / "server.lock")
         self._state_lock.acquire()
@@ -2285,6 +2460,7 @@ class ForegroundPairingServer:
                     shutdown_drain_timeout=self.shutdown_drain_timeout,
                     cancel_wait_timeout=self.cancel_wait_timeout,
                     before_commit_hook=before_commit_hook,
+                    after_commit_hook=after_commit_hook,
                 )
                 if trip_db is not None
                 else None
@@ -2358,144 +2534,198 @@ class ForegroundPairingServer:
             "cert_sha256": self.cert_sha256,
         }
 
+    def _merge_drain_result(self, res: dict[str, Any]) -> None:
+        for key in self._drained_accum:
+            self._drained_accum[key].extend(res.get(key) or [])
+
+    def _build_exchange_summary(self, bridge_res: dict[str, Any] | None = None) -> dict[str, Any]:
+        if bridge_res is None and self.exchange_bridge is not None:
+            bridge_res = self.exchange_bridge.current_summary()
+        extra = bridge_res or {}
+        return {
+            "completed": self._drained_accum["completed"] + list(extra.get("completed") or []),
+            "cancelled_tasks": self._drained_accum["cancelled_tasks"]
+            + list(extra.get("cancelled_tasks") or []),
+            "cancelled_rolled_back": self._drained_accum["cancelled_rolled_back"]
+            + list(extra.get("cancelled_rolled_back") or []),
+            "cancelled_after_commit": self._drained_accum["cancelled_after_commit"]
+            + list(extra.get("cancelled_after_commit") or []),
+            "cancelled_no_tx": self._drained_accum["cancelled_no_tx"]
+            + list(extra.get("cancelled_no_tx") or []),
+            "rolled_back_transactions": self._drained_accum["rolled_back_transactions"]
+            + list(extra.get("rolled_back_transactions") or []),
+            "failed": self._drained_accum["failed"] + list(extra.get("failed") or []),
+            "outcomes": list(extra.get("outcomes") or []),
+            "inflight_remaining": int(extra.get("inflight_remaining", 0)),
+            "in_transaction": bool(extra.get("in_transaction", False)),
+        }
+
     def stop(self) -> dict[str, Any]:
         with self._stop_lock:
-            if self._stopped:
-                return self.last_shutdown_report or {}
-            self._stopped = True
-        self.stop_event.set()
-        stages: dict[str, float] = {}
-        stage_order: list[str] = []
+            if self._stop_completed:
+                assert self.last_shutdown_report is not None
+                return self.last_shutdown_report
+            self.stop_event.set()
+            stages: dict[str, float] = {}
+            stage_order: list[str] = []
+            first_attempt = not self._listeners_stopped
+            try:
+                # 1. Stop accepting new LAN and control requests immediately while keeping
+                #    the bridge event loop alive and state_dir server.lock held.
+                if not self._listeners_stopped:
+                    for srv in (self.lan_server, self.control_server):
+                        if srv is not None:
+                            with suppress(Exception):
+                                srv.shutdown()
+                            with suppress(Exception):
+                                srv.server_close()
+                    for t in self._threads:
+                        t.join(timeout=5.0)
+                    (self.state_dir / "control.json").unlink(missing_ok=True)
+                    self._listeners_stopped = True
+                    self._listeners_stopped_ts = time.time()
+                assert self._listeners_stopped_ts is not None
+                stages["listeners_stopped"] = self._listeners_stopped_ts
+                stage_order.append("listeners_stopped")
 
-        # 1. Stop accepting new LAN and control requests immediately while keeping
-        #    the bridge event loop alive and state_dir server.lock held.
-        for srv in (self.lan_server, self.control_server):
-            if srv is not None:
-                with suppress(Exception):
-                    srv.shutdown()
-                with suppress(Exception):
-                    srv.server_close()
-        for t in self._threads:
-            t.join(timeout=5.0)
-        (self.state_dir / "control.json").unlink(missing_ok=True)
-        stages["listeners_stopped"] = time.time()
-        stage_order.append("listeners_stopped")
+                # 2. Drain already-accepted business transactions and grant mutations.
+                #    On the first stop attempt, allow a grace window for accepted handlers/tasks
+                #    to finish naturally; retries proceed directly to cancel/recheck.
+                if first_attempt:
+                    grace_deadline = time.monotonic() + self.shutdown_drain_timeout
+                    while time.monotonic() < grace_deadline:
+                        lan_busy = (
+                            self.lan_server.active_request_count(exclude_current=True) > 0
+                            if self.lan_server is not None
+                            else False
+                        )
+                        ctrl_busy = (
+                            self.control_server.active_request_count(exclude_current=True) > 0
+                            if self.control_server is not None
+                            else False
+                        )
+                        bridge_busy = (
+                            self.exchange_bridge.has_inflight()
+                            if self.exchange_bridge is not None
+                            else False
+                        )
+                        gate_busy = bool(self.coordinator.active_exchange_devices())
+                        if not (lan_busy or ctrl_busy or bridge_busy or gate_busy):
+                            break
+                        time.sleep(0.02)
 
-        # 2. Drain already-accepted business transactions and grant mutations.
-        #    First allow a grace window for accepted handlers/tasks to finish naturally.
-        grace_deadline = time.monotonic() + self.shutdown_drain_timeout
-        while time.monotonic() < grace_deadline:
-            lan_busy = (
-                self.lan_server.active_request_count(exclude_current=True) > 0
-                if self.lan_server is not None
-                else False
-            )
-            ctrl_busy = (
-                self.control_server.active_request_count(exclude_current=True) > 0
-                if self.control_server is not None
-                else False
-            )
-            bridge_busy = (
-                self.exchange_bridge.has_inflight() if self.exchange_bridge is not None else False
-            )
-            gate_busy = bool(self.coordinator.active_exchange_devices())
-            if not (lan_busy or ctrl_busy or bridge_busy or gate_busy):
-                break
-            time.sleep(0.02)
+                # If any business task is still stuck past the grace window, cancel it and wait
+                # until SQLite ROLLBACK (or post-commit unwind) + gate release complete.
+                if self.exchange_bridge is not None and self.exchange_bridge.has_inflight():
+                    res = self.exchange_bridge.drain_inflight(
+                        grace_timeout=0.0, cancel_timeout=self.cancel_wait_timeout
+                    )
+                    self._merge_drain_result(res)
 
-        drained_completed: list[str] = []
-        drained_cancelled: list[str] = []
-        drained_failed: list[str] = []
-        # If any business task is still stuck past the grace window, cancel it and wait
-        # until SQLite ROLLBACK + tx_conn.close() + per-device gate release complete.
-        if self.exchange_bridge is not None and self.exchange_bridge.has_inflight():
-            res = self.exchange_bridge.drain_inflight(
-                grace_timeout=0.0, cancel_timeout=self.cancel_wait_timeout
-            )
-            drained_completed.extend(res.get("completed") or [])
-            drained_cancelled.extend(res.get("cancelled_rolled_back") or [])
-            drained_failed.extend(res.get("failed") or [])
+                # Wait for all already-accepted HTTP handlers (including any accepted
+                # bind-exchange or revoke waiting behind a business tx) and device gates.
+                wait_deadline = time.monotonic() + self.handler_wait_timeout
+                while True:
+                    if self.exchange_bridge is not None and self.exchange_bridge.has_inflight():
+                        res = self.exchange_bridge.drain_inflight(
+                            grace_timeout=0.0, cancel_timeout=self.cancel_wait_timeout
+                        )
+                        self._merge_drain_result(res)
+                    lan_busy = (
+                        self.lan_server.active_request_count(exclude_current=True) > 0
+                        if self.lan_server is not None
+                        else False
+                    )
+                    ctrl_busy = (
+                        self.control_server.active_request_count(exclude_current=True) > 0
+                        if self.control_server is not None
+                        else False
+                    )
+                    gate_busy = bool(self.coordinator.active_exchange_devices())
+                    if not (lan_busy or ctrl_busy or gate_busy):
+                        break
+                    if time.monotonic() >= wait_deadline:
+                        raise RuntimeError(
+                            "accepted HTTP handlers or grant mutations did not finish during "
+                            f"shutdown (lan_busy={lan_busy}, ctrl_busy={ctrl_busy}, "
+                            f"active_devices={self.coordinator.active_exchange_devices()})"
+                        )
+                    time.sleep(0.02)
 
-        # Wait for all already-accepted HTTP handlers (including any accepted bind-exchange
-        # or revoke waiting behind a business tx) and per-device gates to finish cleanly.
-        wait_limit = max(self.coordinator.control_lock_timeout, self.cancel_wait_timeout) + 2.0
-        wait_deadline = time.monotonic() + wait_limit
-        while True:
-            if self.exchange_bridge is not None and self.exchange_bridge.has_inflight():
-                res = self.exchange_bridge.drain_inflight(
-                    grace_timeout=0.0, cancel_timeout=self.cancel_wait_timeout
-                )
-                drained_completed.extend(res.get("completed") or [])
-                drained_cancelled.extend(res.get("cancelled_rolled_back") or [])
-                drained_failed.extend(res.get("failed") or [])
-            lan_busy = (
-                self.lan_server.active_request_count(exclude_current=True) > 0
-                if self.lan_server is not None
-                else False
-            )
-            ctrl_busy = (
-                self.control_server.active_request_count(exclude_current=True) > 0
-                if self.control_server is not None
-                else False
-            )
-            gate_busy = bool(self.coordinator.active_exchange_devices())
-            if not (lan_busy or ctrl_busy or gate_busy):
-                break
-            if time.monotonic() >= wait_deadline:
-                raise RuntimeError(
-                    "accepted HTTP handlers or grant mutations did not finish during shutdown "
-                    f"(lan_busy={lan_busy}, ctrl_busy={ctrl_busy}, "
-                    f"active_devices={self.coordinator.active_exchange_devices()})"
-                )
-            time.sleep(0.02)
+                stages["tasks_drained"] = time.time()
+                stage_order.append("tasks_drained")
 
-        stages["tasks_drained"] = time.time()
-        stage_order.append("tasks_drained")
+                # 3. Only AFTER all accepted handlers, grant mutations, and business tasks
+                #    have settled, close DB and event loop.
+                bridge_res: dict[str, Any] | None = None
+                if self.exchange_bridge is not None:
+                    bridge_res = self.exchange_bridge.close()
+                close_summary = self._build_exchange_summary(bridge_res)
+                if not self.coordinator.wait_exchange_idle(timeout=2.0):
+                    raise RuntimeError(
+                        f"per-device exchange gate still busy after bridge close: "
+                        f"{self.coordinator.active_exchange_devices()}"
+                    )
+                stages["loop_closed"] = time.time()
+                stage_order.append("loop_closed")
 
-        # 3. Only AFTER all accepted handlers, grant mutations, and business transactions
-        #    have completed (or cancelled & confirmed rolled back), close DB and event loop.
-        close_summary: dict[str, Any] = {
-            "completed": drained_completed,
-            "cancelled_rolled_back": drained_cancelled,
-            "failed": drained_failed,
-            "outcomes": [],
-            "inflight_remaining": 0,
-            "in_transaction": False,
-        }
-        if self.exchange_bridge is not None:
-            bridge_res = self.exchange_bridge.close()
-            close_summary = {
-                "completed": drained_completed + list(bridge_res.get("completed") or []),
-                "cancelled_rolled_back": drained_cancelled
-                + list(bridge_res.get("cancelled_rolled_back") or []),
-                "failed": drained_failed + list(bridge_res.get("failed") or []),
-                "outcomes": list(bridge_res.get("outcomes") or []),
-                "inflight_remaining": int(bridge_res.get("inflight_remaining", 0)),
-                "in_transaction": bool(bridge_res.get("in_transaction", False)),
-            }
-        if not self.coordinator.wait_exchange_idle(timeout=2.0):
-            raise RuntimeError(
-                f"per-device exchange gate still busy after bridge close: "
-                f"{self.coordinator.active_exchange_devices()}"
-            )
-        stages["loop_closed"] = time.time()
-        stage_order.append("loop_closed")
+                # 4. Only AFTER the event loop is closed, release the state_dir lock so a new
+                #    instance can acquire it safely.
+                self._state_lock.release()
+                stages["lock_released"] = time.time()
+                stage_order.append("lock_released")
 
-        # 4. Only AFTER the event loop is closed, release the state_dir lock so a new
-        #    instance can acquire it safely.
-        self._state_lock.release()
-        stages["lock_released"] = time.time()
-        stage_order.append("lock_released")
-
-        report = {
-            "event": "pairing_server_shutdown",
-            "pid": os.getpid(),
-            "stage_order": stage_order,
-            "stages": stages,
-            "exchange": close_summary,
-        }
-        self.last_shutdown_report = report
-        return report
+                report = {
+                    "event": "pairing_server_shutdown",
+                    "ok": True,
+                    "completed": True,
+                    "error": None,
+                    "pid": os.getpid(),
+                    "stage_order": stage_order,
+                    "stages": stages,
+                    "lock_held": self._state_lock.is_held(),
+                    "loop_closed": (
+                        self.exchange_bridge.is_loop_closed()
+                        if self.exchange_bridge is not None
+                        else True
+                    ),
+                    "lan_active_requests": 0,
+                    "control_active_requests": 0,
+                    "active_devices": self.coordinator.active_exchange_devices(),
+                    "exchange": close_summary,
+                }
+                self.last_shutdown_report = report
+                self._stop_completed = True
+                return report
+            except BaseException as exc:
+                self.last_shutdown_report = {
+                    "event": "pairing_server_shutdown",
+                    "ok": False,
+                    "completed": False,
+                    "error": str(exc),
+                    "pid": os.getpid(),
+                    "stage_order": stage_order,
+                    "stages": stages,
+                    "lock_held": self._state_lock.is_held(),
+                    "loop_closed": (
+                        self.exchange_bridge.is_loop_closed()
+                        if self.exchange_bridge is not None
+                        else True
+                    ),
+                    "lan_active_requests": (
+                        self.lan_server.active_request_count(exclude_current=True)
+                        if self.lan_server is not None
+                        else 0
+                    ),
+                    "control_active_requests": (
+                        self.control_server.active_request_count(exclude_current=True)
+                        if self.control_server is not None
+                        else 0
+                    ),
+                    "active_devices": self.coordinator.active_exchange_devices(),
+                    "exchange": self._build_exchange_summary(),
+                }
+                raise
 
 
 def pinned_https_request(
@@ -2647,7 +2877,10 @@ def main(argv: list[str] | None = None) -> int:
             and args.shutdown_drain_timeout >= 0
             else _parse_positive_float_env("TRAVELFLOW_LAN_SHUTDOWN_DRAIN_TIMEOUT", 5.0)
         )
-        before_commit_hook = _build_env_before_commit_hook() if args.trip_db is not None else None
+        env_pause_hook = _build_env_before_commit_hook() if args.trip_db is not None else None
+        after_commit_hook = (
+            (lambda kind, _version_id: env_pause_hook(kind)) if env_pause_hook is not None else None
+        )
         try:
             srv = ForegroundPairingServer(
                 args.state_dir,
@@ -2657,7 +2890,8 @@ def main(argv: list[str] | None = None) -> int:
                 trip_db=args.trip_db,
                 op_timeout=op_timeout,
                 shutdown_drain_timeout=shutdown_drain_timeout,
-                before_commit_hook=before_commit_hook,
+                before_commit_hook=env_pause_hook,
+                after_commit_hook=after_commit_hook,
             )
         except StateDirAlreadyLocked as exc:
             print(
@@ -2694,8 +2928,17 @@ def main(argv: list[str] | None = None) -> int:
             while not srv.stop_event.wait(timeout=0.25):
                 time.sleep(0.0)
         finally:
-            report = srv.stop()
-            print(json.dumps(report, ensure_ascii=False), file=sys.stderr, flush=True)
+            try:
+                report = srv.stop()
+                print(json.dumps(report, ensure_ascii=False), file=sys.stderr, flush=True)
+            except BaseException:
+                if srv.last_shutdown_report is not None:
+                    print(
+                        json.dumps(srv.last_shutdown_report, ensure_ascii=False),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                raise
         return 0
 
     if args.action == "open-pairing":

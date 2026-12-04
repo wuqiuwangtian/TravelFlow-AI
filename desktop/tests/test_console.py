@@ -2422,6 +2422,355 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(len(res_pull["items"]), 1)
             self.assertEqual(res_pull["items"][0]["entity_id"], "exp-seed-metro-1")
 
+            # --- Case C: expense COMMITTED, checkpoint NOT yet updated -> stop -> cancel ---
+            # Shutdown report must distinguish task cancellation from tx rollback; after restart,
+            # receipt-lookup returns the committed receipt and replay enters the ledger ONCE.
+            clear_pause_files()
+            (pause_dir / "arm.json").write_text(
+                json.dumps({"kind": "expense_create_after_commit"}), encoding="utf-8"
+            )
+            postcommit_raw = make_create_bytes(
+                dataset_id=dataset_id,
+                source_device_id=biz_id,
+                operation_id="op-stop-postcommit-1",
+                travel_id=travel_id,
+                branch_id=branch_id,
+                entity_id="exp-stop-postcommit-1",
+                expected_revision_id=head_b,
+                title="已提交未更新检查点测试消费",
+                amount_cents=6677,
+            )
+            st_to_c, res_to_c = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-create",
+                expected_cert_sha256=pin,
+                raw_body=postcommit_raw,
+                headers=auth_headers,
+                timeout=5.0,
+            )
+            self.assertEqual(st_to_c, 504)
+            self.assertEqual(res_to_c, {"ok": False, "error": "exchange_timeout"})
+            self.assertTrue((pause_dir / "entered.json").is_file())
+            old_pid_c = int(
+                json.loads((pause_dir / "entered.json").read_text(encoding="utf-8"))["pid"]
+            )
+
+            console_request(record, "/api/sync-stop", {})
+            ctrl_deadline = time.monotonic() + 5.0
+            while (pairing_dir / "control.json").exists() and time.monotonic() < ctrl_deadline:
+                time.sleep(0.02)
+            self.assertFalse((pairing_dir / "control.json").exists())
+
+            # While old server is still draining after commit, new instance MUST NOT take over.
+            with self.assertRaises(RuntimeError) as lock_ctx_c:
+                LanSyncManager(self.folder).start()
+            self.assertIn("已有正在运行的同步服务", str(lock_ctx_c.exception))
+
+            # Drain timeout cancels the post-commit task (BEFORE checkpoint update).
+            snap_stopped_c = self._wait_idle(record, timeout=20.0)
+            self.assertIsNone(snap_stopped_c["error"])
+            self.assertFalse(snap_stopped_c["sync"]["running"])
+            self.assertTrue((pause_dir / "cancelled.json").is_file())
+
+            # Verify checkpoint_id is STILL NULL on the newly committed version before restart!
+            head_c, expenses_c, _ = read_branch_state(branch_id)
+            self.assertNotEqual(head_c, head_b)
+            self.assertEqual(
+                sum(1 for e in expenses_c if e["id"] == "exp-stop-postcommit-1"),
+                1,
+            )
+            with closing(sqlite3.connect(trip_db)) as db:
+                ckpt_before = db.execute(
+                    "SELECT checkpoint_id FROM versions WHERE id = ?", (head_c,)
+                ).fetchone()
+            self.assertIsNotNone(ckpt_before)
+            self.assertIsNone(ckpt_before[0])
+
+            # Restart via real manager entry (/api/sync-start) on the same persisted port.
+            console_request(record, "/api/sync-start", {})
+            snap_restarted_c = self._wait_idle(record, timeout=20.0)
+            self.assertIsNone(snap_restarted_c["error"])
+            self.assertTrue(snap_restarted_c["sync"]["running"])
+            self.assertEqual(snap_restarted_c["sync"]["lan_port"], port)
+            self.assertEqual(snap_restarted_c["sync"]["cert_sha256"], pin)
+
+            events_c = parse_log_events()
+            shutdowns_c = [
+                e
+                for e in events_c
+                if e.get("event") == "pairing_server_shutdown" and e.get("pid") == old_pid_c
+            ]
+            self.assertEqual(len(shutdowns_c), 1)
+            sd_c = shutdowns_c[0]
+            self.assertTrue(sd_c["ok"])
+            self.assertTrue(sd_c["completed"])
+            self.assertFalse(sd_c["lock_held"])
+            self.assertTrue(sd_c["loop_closed"])
+            self.assertEqual(
+                sd_c["stage_order"],
+                ["listeners_stopped", "tasks_drained", "loop_closed", "lock_released"],
+            )
+            ex_c = sd_c["exchange"]
+            # Report MUST distinguish task cancellation from SQLite transaction rollback!
+            self.assertEqual(ex_c["cancelled_tasks"], ["expense_create"])
+            self.assertEqual(ex_c["cancelled_after_commit"], ["expense_create"])
+            self.assertEqual(ex_c["cancelled_rolled_back"], [])
+            self.assertEqual(ex_c["rolled_back_transactions"], [])
+            self.assertTrue(
+                any(
+                    o.get("kind") == "expense_create"
+                    and o.get("task_status") == "cancelled"
+                    and o.get("tx_status") == "committed"
+                    and o.get("outcome") == "cancelled_after_commit"
+                    and o.get("checkpoint_updated") is False
+                    and o.get("version_id") == head_c
+                    for o in ex_c["outcomes"]
+                )
+            )
+            acquired_after_c = [
+                e
+                for e in events_c
+                if e.get("event") == "pairing_server_lock_acquired"
+                and e.get("pid") not in (old_pid_a, old_pid_b, old_pid_c)
+            ]
+            self.assertTrue(acquired_after_c)
+            self.assertGreaterEqual(acquired_after_c[-1]["ts"], sd_c["stages"]["lock_released"])
+
+            # After restart: receipt-lookup recovers original receipt, replay succeeds idempotently
+            # and updates checkpoint, and ledger contains the expense EXACTLY ONCE!
+            st_lk_c, res_lk_c = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/receipt-lookup",
+                expected_cert_sha256=pin,
+                raw_body=make_lookup_bytes(
+                    dataset_id=dataset_id,
+                    source_device_id=biz_id,
+                    operation_id="op-stop-postcommit-1",
+                ),
+                headers=auth_headers,
+            )
+            self.assertEqual(st_lk_c, 200)
+            self.assertEqual(res_lk_c["state"], "committed")
+            self.assertEqual(res_lk_c["receipt"]["result_revision_id"], head_c)
+
+            st_rep_c, res_rep_c = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-create",
+                expected_cert_sha256=pin,
+                raw_body=postcommit_raw,
+                headers=auth_headers,
+            )
+            self.assertEqual(st_rep_c, 200)
+            self.assertTrue(res_rep_c["replayed"])
+            self.assertEqual(res_rep_c["state"], "committed")
+            self.assertEqual(res_rep_c["receipt"]["result_revision_id"], head_c)
+            head_c2, expenses_c2, _ = read_branch_state(branch_id)
+            self.assertEqual(head_c2, head_c)
+            self.assertEqual(len(expenses_c2), 4)
+            self.assertEqual(
+                sum(1 for e in expenses_c2 if e["id"] == "exp-stop-postcommit-1"),
+                1,
+            )
+            with closing(sqlite3.connect(trip_db)) as db:
+                ckpt_after = db.execute(
+                    "SELECT checkpoint_id FROM versions WHERE id = ?", (head_c,)
+                ).fetchone()
+            self.assertIsNotNone(ckpt_after)
+            self.assertIsNotNone(ckpt_after[0])
+
+    @unittest.skipUnless(
+        sync_backend_python() is not None,
+        "backend .venv python not available for LAN sync subprocess",
+    )
+    def test_windows_manager_stop_timeout_preserves_process_and_allows_retry(
+        self,
+    ):
+        """Windows stop timeout must NOT hard-kill the cleaning process and must allow retry.
+
+        Verifies against a real lan_pairing subprocess with a pre-commit paused business tx:
+        1. With Windows hard-kill semantics enabled (_terminate_is_hard_kill=True) and a short
+           stop timeout, manager.stop() times out and raises a clear "停服尚未完成 / 已保留原进程 /
+           请稍后重试" error WITHOUT ever calling proc.terminate() or proc.kill().
+        2. manager._proc is preserved and the old process stays alive holding server.lock.
+        3. While the old instance is still cleaning up, neither manager.start() nor a fresh
+           LanSyncManager(folder).start() can take over server.lock.
+        4. Retrying manager.stop() later succeeds once cleanup completes and releases server.lock,
+           and subsequent manager.start() restarts cleanly on the persisted port.
+        """
+        from desktop.lan_sync import _is_state_dir_locked
+
+        pause_dir = prepare(self.folder / "win-pause-gate")
+        test_env = {
+            "TRAVELFLOW_TEST_EXCHANGE_PAUSE_DIR": str(pause_dir),
+            "TRAVELFLOW_LAN_EXCHANGE_OP_TIMEOUT": "0.35",
+            "TRAVELFLOW_LAN_SHUTDOWN_DRAIN_TIMEOUT": "1.6",
+        }
+        with (
+            patch.dict(os.environ, test_env),
+            patch("desktop.lan_sync._terminate_is_hard_kill", return_value=True),
+        ):
+            manager = LanSyncManager(self.folder, stop_timeout=0.35)
+            started = manager.start(bind_host="127.0.0.1", port=0)
+            host = started["lan_host"]
+            port = started["lan_port"]
+            snap = manager.snapshot()
+            pin = snap["cert_sha256"]
+            trip = snap["trip"]
+            pairing = snap["pairing"]
+            assert pairing is not None and trip is not None
+
+            # Pair & authorize a device via the manager's public API.
+            paired_id = "paired-win-stop-1"
+            biz_id = "biz-win-stop-1"
+            nonce = secrets.token_hex(12)
+            st_req, req = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/pair/request",
+                expected_cert_sha256=pin,
+                body={
+                    "pairing_session_id": pairing["pairing_session_id"],
+                    "pairing_code": pairing["pairing_code"],
+                    "device_id": paired_id,
+                    "device_name": "Win Timeout Phone",
+                    "client_nonce": nonce,
+                },
+            )
+            self.assertEqual(st_req, 200)
+            sas = compute_sas_code(
+                pairing_code=pairing["pairing_code"],
+                cert_sha256=pin,
+                pairing_session_id=pairing["pairing_session_id"],
+                device_id=paired_id,
+                client_nonce=nonce,
+                server_nonce=req["server_nonce"],
+            )
+            manager.approve(request_id=req["request_id"], sas_code=sas)
+            st_done, done = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/pair/complete",
+                expected_cert_sha256=pin,
+                body={
+                    "request_id": req["request_id"],
+                    "device_id": paired_id,
+                    "client_nonce": nonce,
+                    "sas_code": sas,
+                },
+            )
+            self.assertEqual(st_done, 200)
+            auth_headers = {
+                "Authorization": f"Bearer {done['device_token']}",
+                "X-Device-Id": paired_id,
+            }
+            manager.authorize_trip(device_id=paired_id, source_device_id=biz_id)
+
+            # Arm pre-commit pause and trigger caller 504 timeout.
+            (pause_dir / "arm.json").write_text(
+                json.dumps({"kind": "expense_create"}), encoding="utf-8"
+            )
+            raw_cmd = json.dumps(
+                {
+                    "profile": "p1-host-control-1",
+                    "kind": "expense.create",
+                    "operation": {
+                        "dataset_id": trip["dataset_id"],
+                        "source_device_id": biz_id,
+                        "operation_id": "op-win-stop-timeout-1",
+                    },
+                    "target": {
+                        "travel_id": trip["travel_id"],
+                        "branch_id": trip["branch_id"],
+                        "entity_id": "exp-win-stop-timeout-1",
+                    },
+                    "expected_revision_id": trip["head_revision_id"],
+                    "payload": {
+                        "title": "Windows 停服超时保留清理测试",
+                        "amount_cents": 2468,
+                        "currency": "CNY",
+                        "paid_on": None,
+                        "category": "transport",
+                        "day": None,
+                        "activity_id": None,
+                        "notes": "win-stop-timeout",
+                        "receipt_ids": [],
+                        "allow_shared_receipts": False,
+                        "budget_item_id": None,
+                        "settles_budget": False,
+                    },
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            st_to, res_to = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-create",
+                expected_cert_sha256=pin,
+                raw_body=raw_cmd,
+                headers=auth_headers,
+                timeout=5.0,
+            )
+            self.assertEqual(st_to, 504)
+            self.assertEqual(res_to, {"ok": False, "error": "exchange_timeout"})
+            self.assertTrue((pause_dir / "entered.json").is_file())
+
+            proc = manager._proc
+            assert proc is not None
+            with (
+                patch.object(proc, "terminate", wraps=proc.terminate) as spy_terminate,
+                patch.object(proc, "kill", wraps=proc.kill) as spy_kill,
+            ):
+                # 1. First stop() times out while the old process is still draining (1.6s > 0.35s).
+                with self.assertRaises(RuntimeError) as stop_exc:
+                    manager.stop(timeout=0.35)
+                msg = str(stop_exc.exception)
+                self.assertIn("停服尚未完成", msg)
+                self.assertIn("已保留原进程", msg)
+                self.assertIn("请稍后重试", msg)
+
+                # 2. Windows hard-kill MUST NOT be called; old process stays alive & attached.
+                spy_terminate.assert_not_called()
+                spy_kill.assert_not_called()
+                self.assertIs(manager._proc, proc)
+                self.assertIsNone(proc.poll())
+                self.assertTrue(_is_state_dir_locked(manager.pairing_dir))
+
+                # 3. While old process is still cleaning up, NO new instance may take over!
+                with self.assertRaises(RuntimeError) as takeover_same:
+                    manager.start()
+                self.assertIn("已有正在运行的同步服务", str(takeover_same.exception))
+                with self.assertRaises(RuntimeError) as takeover_other:
+                    LanSyncManager(self.folder).start()
+                self.assertIn("已有正在运行的同步服务", str(takeover_other.exception))
+                self.assertIs(manager._proc, proc)
+
+                # 4. Retry stop() with sufficient timeout -> succeeds cleanly once cleanup finishes!
+                manager.stop(timeout=10.0)
+                spy_terminate.assert_not_called()
+                spy_kill.assert_not_called()
+
+            self.assertIsNone(manager._proc)
+            self.assertEqual(proc.poll(), 0)
+            self.assertFalse(_is_state_dir_locked(manager.pairing_dir))
+            self.assertTrue((pause_dir / "cancelled.json").is_file())
+
+            # 5. Restart now acquires server.lock cleanly on the persisted port!
+            try:
+                restarted = manager.start()
+                self.assertEqual(restarted["lan_port"], port)
+                self.assertTrue(_is_state_dir_locked(manager.pairing_dir))
+            finally:
+                manager.stop(timeout=10.0)
+
 
 if __name__ == "__main__":
     unittest.main()

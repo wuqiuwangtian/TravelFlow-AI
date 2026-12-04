@@ -29,7 +29,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -2134,7 +2134,9 @@ def test_shutdown_drains_accepted_grant_mutations_and_confirms_rollback_before_l
         assert srv1.exchange_bridge is not None
         assert srv1.exchange_bridge._loop.is_closed()
         # Rolled-back expense MUST NOT appear in Beijing ledger!
-        assert "exp-sd-grant-rollback-1" not in _branch_expenses(trip_db, bj_bid)
+        assert "exp-sd-grant-rollback-1" not in {
+            eid for eid, _ in _branch_expenses(trip_db, bj_bid)[1]
+        }
     except BaseException:
         srv1.stop()
         raise
@@ -2248,3 +2250,407 @@ def test_shutdown_drains_accepted_grant_mutations_and_confirms_rollback_before_l
         assert bd_rev3 == {"ok": False, "error": "device_revoked"}
     finally:
         srv3.stop()
+
+
+def test_shutdown_post_commit_pre_checkpoint_and_failed_cleanup_stop_retry(
+    tmp_path: Path,
+) -> None:
+    """Verify post-commit pre-checkpoint shutdown telemetry AND failed-cleanup stop() retries.
+
+    Part 1 (committed, checkpoint not yet updated):
+    - Pause expense.create inside after_commit_hook (AFTER SQLite COMMIT, BEFORE checkpoint update).
+    - Caller gets 504; srv.stop() cancels the post-commit task after drain timeout.
+    - Report MUST distinguish task cancellation (cancelled_tasks) from rollback
+      (cancelled_rolled_back == [], rolled_back_transactions == [],
+       cancelled_after_commit == ["expense_create"], tx_status == "committed",
+       checkpoint_updated == False).
+    - After restart, receipt-lookup finds the original committed receipt, replay returns
+      replayed=True and fills checkpoint_id, and the expense appears ONCE in the ledger.
+
+    Part 2 (server cleanup failure -> repeated stop() must reflect real status & keep lock):
+    - Mode A: stuck accepted grant mutation exceeds handler_wait_timeout -> 1st & 2nd stop()
+      BOTH raise RuntimeError (never returning {}), report ok=False/completed=False/lock_held=True/
+      loop_closed=False, and block new instances with StateDirAlreadyLocked; after unblocking,
+      3rd stop() succeeds, 4th stop() returns the completed report, and new instance takes over.
+    - Mode B: slow rollback resists cancel past cancel_wait_timeout -> 1st & 2nd stop() BOTH
+      raise RuntimeError with inflight_remaining==1 and lock_held=True; once rollback finishes,
+      3rd stop() succeeds with cancelled_rolled_back == ["expense_create"], zero rolled-back
+      expense in ledger, and new instance takes over cleanly.
+    """
+    trip_dir = tmp_path / "trip"
+    init_res = _init_two_trip_isolated_db(trip_dir)
+    trip_db = trip_dir / "travel.sqlite"
+    dataset_id = init_res["dataset_id"]
+    bj_tid = init_res["travel_id"]
+    bj_bid = init_res["branch_id"]
+    bj_head = init_res["current_revision_id"]
+    state_dir = tmp_path / "pairing-state"
+    device_id = "paired-postcommit-retry-1"
+    biz_id = "biz-postcommit-retry-1"
+
+    # --- Part 1: expense COMMITTED, checkpoint NOT yet updated ---
+    after_entered = threading.Event()
+    after_cancelled = threading.Event()
+    committed_vid_box: list[str] = []
+
+    async def _after_commit_pause(kind: str, version_id: str) -> None:
+        if kind == "expense_create_after_commit":
+            committed_vid_box.append(version_id)
+            after_entered.set()
+            try:
+                while True:
+                    await asyncio.sleep(0.02)
+            except asyncio.CancelledError:
+                after_cancelled.set()
+                raise
+
+    srv1 = ForegroundPairingServer(
+        state_dir,
+        bind_host="127.0.0.1",
+        port=0,
+        trip_db=trip_db,
+        op_timeout=0.35,
+        shutdown_drain_timeout=0.4,
+        after_commit_hook=_after_commit_pause,
+    )
+    info1 = srv1.start()
+    try:
+        host, port, pin = str(info1["lan_host"]), int(info1["lan_port"]), str(info1["cert_sha256"])
+        hdr = _pair_device(srv1, info1, device_id=device_id, device_name="PostCommit Phone")
+        grant = srv1.coordinator.bind_exchange_grant(
+            paired_device_id=device_id,
+            dataset_id=dataset_id,
+            source_device_id=biz_id,
+            travel_id=bj_tid,
+            branch_id=bj_bid,
+            can_write=True,
+            can_lookup_receipt=True,
+            can_read_expense_snapshot=True,
+            can_read_itinerary_snapshot=False,
+        )
+        assert grant is not None
+        gv = grant["grant_version"]
+
+        post_raw = _expense_create_bytes(
+            dataset_id=dataset_id,
+            source_device_id=biz_id,
+            operation_id="op-postcommit-ckpt-1",
+            travel_id=bj_tid,
+            branch_id=bj_bid,
+            entity_id="exp-postcommit-ckpt-1",
+            expected_revision_id=bj_head,
+            title="已提交未更新检查点消费",
+            amount_cents=7788,
+        )
+        st_to, bd_to = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-create",
+            expected_cert_sha256=pin,
+            raw_body=post_raw,
+            headers={**hdr, "X-Exchange-Grant-Version": gv},
+        )
+        assert st_to == 504
+        assert bd_to == {"ok": False, "error": "exchange_timeout"}
+        assert after_entered.is_set()
+        assert len(committed_vid_box) == 1
+        committed_vid = committed_vid_box[0]
+
+        rep1 = srv1.stop()
+        assert after_cancelled.is_set()
+        assert rep1["ok"] is True
+        assert rep1["completed"] is True
+        assert rep1["lock_held"] is False
+        assert rep1["loop_closed"] is True
+        assert rep1["stage_order"] == [
+            "listeners_stopped",
+            "tasks_drained",
+            "loop_closed",
+            "lock_released",
+        ]
+        ex1 = rep1["exchange"]
+        assert ex1["cancelled_tasks"] == ["expense_create"]
+        assert ex1["cancelled_after_commit"] == ["expense_create"]
+        assert ex1["cancelled_rolled_back"] == []
+        assert ex1["rolled_back_transactions"] == []
+        assert any(
+            o.get("kind") == "expense_create"
+            and o.get("task_status") == "cancelled"
+            and o.get("tx_status") == "committed"
+            and o.get("outcome") == "cancelled_after_commit"
+            and o.get("checkpoint_updated") is False
+            and o.get("version_id") == committed_vid
+            for o in ex1["outcomes"]
+        )
+    except BaseException:
+        srv1.stop()
+        raise
+
+    # Confirm checkpoint_id is still NULL right after stop, and expense is committed ONCE.
+    with closing(sqlite3.connect(trip_db)) as db:
+        row = db.execute(
+            "SELECT checkpoint_id FROM versions WHERE id = ?", (committed_vid,)
+        ).fetchone()
+    assert row is not None and row[0] is None
+    head_post, exps_post = _branch_expenses(trip_db, bj_bid)
+    assert head_post == committed_vid
+    assert ("exp-postcommit-ckpt-1", 7788) in exps_post
+
+    # Restart -> lookup recovers original receipt, replay succeeds idempotently (ledger ONCE).
+    srv2 = ForegroundPairingServer(state_dir, bind_host="127.0.0.1", port=port, trip_db=trip_db)
+    srv2.start()
+    try:
+        st_lk, bd_lk = pinned_https_request(
+            srv2.bind_host,
+            srv2.lan_port,
+            "POST",
+            "/exchange/receipt-lookup",
+            expected_cert_sha256=srv2.cert_sha256,
+            raw_body=_receipt_lookup_bytes(
+                dataset_id=dataset_id,
+                source_device_id=biz_id,
+                operation_id="op-postcommit-ckpt-1",
+            ),
+            headers={**hdr, "X-Exchange-Grant-Version": gv},
+        )
+        assert st_lk == 200
+        assert bd_lk["state"] == "committed"
+        assert bd_lk["receipt"]["result_revision_id"] == committed_vid
+
+        st_rep, bd_rep = pinned_https_request(
+            srv2.bind_host,
+            srv2.lan_port,
+            "POST",
+            "/exchange/expense-create",
+            expected_cert_sha256=srv2.cert_sha256,
+            raw_body=post_raw,
+            headers={**hdr, "X-Exchange-Grant-Version": gv},
+        )
+        assert st_rep == 200
+        assert bd_rep["replayed"] is True
+        assert bd_rep["state"] == "committed"
+        assert bd_rep["receipt"]["result_revision_id"] == committed_vid
+
+        with closing(sqlite3.connect(trip_db)) as db:
+            row_after = db.execute(
+                "SELECT checkpoint_id FROM versions WHERE id = ?", (committed_vid,)
+            ).fetchone()
+            head_plan = db.execute(
+                "SELECT p.itinerary FROM versions v JOIN plans p ON p.version_id = v.id "
+                "WHERE v.branch_id = ? ORDER BY v.seq DESC LIMIT 1",
+                (bj_bid,),
+            ).fetchone()
+        assert row_after is not None and row_after[0] is not None
+        assert head_plan is not None
+        exps = json.loads(head_plan[0])["expenses"]
+        assert sum(1 for e in exps if e["id"] == "exp-postcommit-ckpt-1") == 1
+    finally:
+        srv2.stop()
+
+    # --- Part 2 Mode A: failed cleanup on stuck accepted grant mutation -> retry stop() ---
+    mut_entered = threading.Event()
+    mut_release = threading.Event()
+
+    def _mut_hook(action: str, dev: str) -> None:
+        if action == "bind_exchange" and dev == device_id:
+            mut_entered.set()
+            mut_release.wait(timeout=10.0)
+
+    srv3 = ForegroundPairingServer(
+        state_dir,
+        bind_host="127.0.0.1",
+        port=port,
+        trip_db=trip_db,
+        shutdown_drain_timeout=0.1,
+        handler_wait_timeout=0.2,
+        mutation_hook=_mut_hook,
+    )
+    srv3.start()
+    try:
+        bind_out: list[tuple[int, dict[str, Any]]] = []
+        bind_err: list[BaseException] = []
+
+        def _do_bind() -> None:
+            try:
+                bind_out.append(
+                    _control_post(
+                        state_dir,
+                        "/control/devices/bind-exchange",
+                        {
+                            "device_id": device_id,
+                            "dataset_id": dataset_id,
+                            "source_device_id": biz_id,
+                            "travel_id": bj_tid,
+                            "branch_id": bj_bid,
+                            "can_write": True,
+                            "can_lookup_receipt": True,
+                            "can_read_expense_snapshot": True,
+                            "can_read_itinerary_snapshot": False,
+                        },
+                    )
+                )
+            except BaseException as exc:  # pragma: no cover - asserted empty
+                bind_err.append(exc)
+
+        bind_thread = threading.Thread(target=_do_bind)
+        bind_thread.start()
+        assert mut_entered.wait(timeout=5.0)
+
+        # 1st stop() fails because accepted bind-exchange stays blocked past handler_wait_timeout.
+        with pytest.raises(RuntimeError, match="did not finish"):
+            srv3.stop()
+        assert srv3.last_shutdown_report is not None
+        assert srv3.last_shutdown_report["ok"] is False
+        assert srv3.last_shutdown_report["completed"] is False
+        assert srv3.last_shutdown_report["lock_held"] is True
+        assert srv3.last_shutdown_report["loop_closed"] is False
+        assert device_id in srv3.last_shutdown_report["active_devices"]
+        with pytest.raises(StateDirAlreadyLocked):
+            ForegroundPairingServer(state_dir, bind_host="127.0.0.1", port=0, trip_db=trip_db)
+
+        # 2nd stop() while STILL stuck MUST raise RuntimeError again (NEVER return {}!).
+        with pytest.raises(RuntimeError, match="did not finish"):
+            srv3.stop()
+        assert srv3.last_shutdown_report["ok"] is False
+        assert srv3.last_shutdown_report["completed"] is False
+        assert srv3.last_shutdown_report["lock_held"] is True
+        assert srv3.last_shutdown_report["loop_closed"] is False
+        with pytest.raises(StateDirAlreadyLocked):
+            ForegroundPairingServer(state_dir, bind_host="127.0.0.1", port=0, trip_db=trip_db)
+
+        # Unblock grant mutation -> 3rd stop() succeeds and releases lock!
+        mut_release.set()
+        bind_thread.join(timeout=5.0)
+        assert bind_err == []
+        assert len(bind_out) == 1 and bind_out[0][0] == 200
+        gv_after_bind = bind_out[0][1]["grant"]["grant_version"]
+
+        rep3 = srv3.stop()
+        assert rep3["ok"] is True
+        assert rep3["completed"] is True
+        assert rep3["lock_held"] is False
+        assert rep3["loop_closed"] is True
+        assert rep3["stage_order"] == [
+            "listeners_stopped",
+            "tasks_drained",
+            "loop_closed",
+            "lock_released",
+        ]
+        # 4th stop() after real completion returns the exact completed report.
+        assert srv3.stop() == rep3
+    except BaseException:
+        mut_release.set()
+        with suppress(Exception):
+            srv3.stop()
+        raise
+
+    # --- Part 2 Mode B: slow rollback exceeds cancel_wait_timeout -> retry stop() ---
+    slow_entered = threading.Event()
+    slow_allow_unwind = threading.Event()
+
+    async def _slow_unwind_before_commit(kind: str) -> None:
+        if kind == "expense_create":
+            slow_entered.set()
+            try:
+                while True:
+                    await asyncio.sleep(0.02)
+            except asyncio.CancelledError:
+                while not slow_allow_unwind.is_set():
+                    await asyncio.sleep(0.02)
+                raise
+
+    srv4 = ForegroundPairingServer(
+        state_dir,
+        bind_host="127.0.0.1",
+        port=port,
+        trip_db=trip_db,
+        op_timeout=0.3,
+        shutdown_drain_timeout=0.1,
+        cancel_wait_timeout=0.15,
+        handler_wait_timeout=0.2,
+        before_commit_hook=_slow_unwind_before_commit,
+    )
+    srv4.start()
+    try:
+        st_to4, bd_to4 = pinned_https_request(
+            srv4.bind_host,
+            srv4.lan_port,
+            "POST",
+            "/exchange/expense-create",
+            expected_cert_sha256=srv4.cert_sha256,
+            raw_body=_expense_create_bytes(
+                dataset_id=dataset_id,
+                source_device_id=biz_id,
+                operation_id="op-slow-rollback-retry-1",
+                travel_id=bj_tid,
+                branch_id=bj_bid,
+                entity_id="exp-slow-rollback-retry-1",
+                expected_revision_id=committed_vid,
+                title="慢回滚重试停服测试",
+                amount_cents=1357,
+            ),
+            headers={**hdr, "X-Exchange-Grant-Version": gv_after_bind},
+        )
+        assert st_to4 == 504
+        assert bd_to4 == {"ok": False, "error": "exchange_timeout"}
+        assert slow_entered.is_set()
+
+        # 1st stop() fails because cancelled task hasn't finished unwinding/rolling back yet.
+        with pytest.raises(RuntimeError, match="did not terminate"):
+            srv4.stop()
+        assert srv4.last_shutdown_report is not None
+        assert srv4.last_shutdown_report["ok"] is False
+        assert srv4.last_shutdown_report["completed"] is False
+        assert srv4.last_shutdown_report["lock_held"] is True
+        assert srv4.last_shutdown_report["loop_closed"] is False
+        assert srv4.last_shutdown_report["exchange"]["inflight_remaining"] == 1
+        with pytest.raises(StateDirAlreadyLocked):
+            ForegroundPairingServer(state_dir, bind_host="127.0.0.1", port=0, trip_db=trip_db)
+
+        # 2nd stop() while STILL unwinding MUST fail again (real status, never {}).
+        with pytest.raises(RuntimeError, match="did not terminate"):
+            srv4.stop()
+        assert srv4.last_shutdown_report["ok"] is False
+        assert srv4.last_shutdown_report["completed"] is False
+        assert srv4.last_shutdown_report["lock_held"] is True
+        assert srv4.last_shutdown_report["loop_closed"] is False
+        with pytest.raises(StateDirAlreadyLocked):
+            ForegroundPairingServer(state_dir, bind_host="127.0.0.1", port=0, trip_db=trip_db)
+
+        # Allow rollback to complete -> 3rd stop() succeeds cleanly and releases lock!
+        slow_allow_unwind.set()
+        rep4 = srv4.stop()
+        assert rep4["ok"] is True
+        assert rep4["completed"] is True
+        assert rep4["lock_held"] is False
+        assert rep4["loop_closed"] is True
+        assert rep4["exchange"]["cancelled_tasks"] == ["expense_create"]
+        assert rep4["exchange"]["cancelled_rolled_back"] == ["expense_create"]
+        assert rep4["exchange"]["rolled_back_transactions"] == ["expense_create"]
+        assert rep4["exchange"]["cancelled_after_commit"] == []
+        assert "exp-slow-rollback-retry-1" not in {
+            eid for eid, _ in _branch_expenses(trip_db, bj_bid)[1]
+        }
+    except BaseException:
+        slow_allow_unwind.set()
+        with suppress(Exception):
+            srv4.stop()
+        raise
+
+    # New instance can now cleanly acquire server.lock on the same state_dir and port!
+    srv5 = ForegroundPairingServer(state_dir, bind_host="127.0.0.1", port=port, trip_db=trip_db)
+    srv5.start()
+    try:
+        st_ok5, bd_ok5 = pinned_https_request(
+            srv5.bind_host,
+            srv5.lan_port,
+            "GET",
+            "/exchange/scope",
+            expected_cert_sha256=srv5.cert_sha256,
+            headers={**hdr, "X-Exchange-Scope-Version": EXCHANGE_SCOPE_CONTRACT_VERSION_V2},
+        )
+        assert st_ok5 == 200
+        assert bd_ok5["scope"]["grant_version"] == gv_after_bind
+    finally:
+        srv5.stop()
