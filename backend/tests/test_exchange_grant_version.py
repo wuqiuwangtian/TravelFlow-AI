@@ -19,6 +19,7 @@ Verifies:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import http.client
 import json
@@ -27,10 +28,13 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from app.services.exchange_outbox import _sort_utf16
 from app.services.exchange_scope import (
@@ -1946,3 +1950,301 @@ def test_exchange_not_enabled_precedes_invalid_version_headers_across_all_routes
         assert bd_rev == {"ok": False, "error": "device_revoked"}
     finally:
         srv.stop()
+
+
+def test_shutdown_drains_accepted_grant_mutations_and_confirms_rollback_before_loop_and_lock(
+    tmp_path: Path,
+) -> None:
+    """Stop must drain accepted grant mutations & confirm tx rollback before loop/lock release.
+
+    Part 1: An expense.create pauses before COMMIT (HTTP caller gets 504) while an accepted
+    POST /control/devices/bind-exchange waits on the per-device gate. Calling srv.stop() stops
+    listeners first (keeping server.lock held), cancels the stuck tx after drain timeout and
+    confirms SQLite ROLLBACK, lets the already-accepted bind-exchange finish writing
+    pairing.sqlite, and ONLY THEN closes the event loop and releases server.lock.
+
+    Part 2: An accepted POST /control/devices/revoke pauses inside mutation_hook while
+    srv.stop() is called. Listeners stop first, server.lock stays held and event loop stays
+    open until the revoke completes, then loop closes and server.lock releases cleanly.
+    """
+    trip_dir = tmp_path / "trip"
+    init_res = _init_two_trip_isolated_db(trip_dir)
+    trip_db = trip_dir / "travel.sqlite"
+    dataset_id = init_res["dataset_id"]
+    bj_tid = init_res["travel_id"]
+    bj_bid = init_res["branch_id"]
+    bj_head = init_res["current_revision_id"]
+    hz = init_res["second_trip"]
+    hz_tid = hz["travel_id"]
+    hz_bid = hz["main_branch_id"]
+    state_dir = tmp_path / "pairing-state"
+    device_id = "paired-shutdown-grant-1"
+    biz_id = "biz-shutdown-grant-1"
+
+    # --- Part 1: paused business tx + accepted bind-exchange waiting behind it ---
+    tx_entered = threading.Event()
+    tx_cancelled = threading.Event()
+
+    async def _before_commit_part1(kind: str) -> None:
+        if kind == "expense_create":
+            tx_entered.set()
+            try:
+                while True:
+                    await asyncio.sleep(0.02)
+            except asyncio.CancelledError:
+                tx_cancelled.set()
+                raise
+
+    srv1 = ForegroundPairingServer(
+        state_dir,
+        bind_host="127.0.0.1",
+        port=0,
+        trip_db=trip_db,
+        op_timeout=0.35,
+        shutdown_drain_timeout=0.5,
+        before_commit_hook=_before_commit_part1,
+    )
+    info1 = srv1.start()
+    try:
+        host, port, pin = str(info1["lan_host"]), int(info1["lan_port"]), str(info1["cert_sha256"])
+        hdr = _pair_device(srv1, info1, device_id=device_id, device_name="Shutdown Grant Phone")
+        grant_a = srv1.coordinator.bind_exchange_grant(
+            paired_device_id=device_id,
+            dataset_id=dataset_id,
+            source_device_id=biz_id,
+            travel_id=bj_tid,
+            branch_id=bj_bid,
+            can_write=True,
+            can_lookup_receipt=True,
+            can_read_expense_snapshot=True,
+            can_read_itinerary_snapshot=False,
+        )
+        assert grant_a is not None
+        gv_a = grant_a["grant_version"]
+
+        # Trigger paused expense.create; wait until caller receives 504 exchange_timeout.
+        st_to, bd_to = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-create",
+            expected_cert_sha256=pin,
+            raw_body=_expense_create_bytes(
+                dataset_id=dataset_id,
+                source_device_id=biz_id,
+                operation_id="op-sd-grant-rollback-1",
+                travel_id=bj_tid,
+                branch_id=bj_bid,
+                entity_id="exp-sd-grant-rollback-1",
+                expected_revision_id=bj_head,
+                title="停服回滚与授权变更并发",
+                amount_cents=3141,
+            ),
+            headers={**hdr, "X-Exchange-Grant-Version": gv_a},
+        )
+        assert st_to == 504
+        assert bd_to == {"ok": False, "error": "exchange_timeout"}
+        assert tx_entered.is_set()
+
+        # Submit an accepted bind-exchange via control HTTP while business tx holds the gate.
+        rebind_out: list[tuple[int, dict[str, Any]]] = []
+        rebind_err: list[BaseException] = []
+
+        def _do_rebind() -> None:
+            try:
+                rebind_out.append(
+                    _control_post(
+                        state_dir,
+                        "/control/devices/bind-exchange",
+                        {
+                            "device_id": device_id,
+                            "dataset_id": dataset_id,
+                            "source_device_id": biz_id,
+                            "travel_id": hz_tid,
+                            "branch_id": hz_bid,
+                            "can_write": True,
+                            "can_lookup_receipt": True,
+                            "can_read_expense_snapshot": True,
+                            "can_read_itinerary_snapshot": False,
+                        },
+                    )
+                )
+            except BaseException as exc:  # pragma: no cover - asserted empty
+                rebind_err.append(exc)
+
+        rebind_thread = threading.Thread(target=_do_rebind)
+        rebind_thread.start()
+        # Wait until control_server has accepted the bind-exchange handler thread.
+        accept_deadline = time.monotonic() + 3.0
+        assert srv1.control_server is not None
+        while (
+            srv1.control_server.active_request_count(exclude_current=False) == 0
+            and time.monotonic() < accept_deadline
+        ):
+            time.sleep(0.01)
+        assert srv1.control_server.active_request_count(exclude_current=False) >= 1
+
+        # Start stop() in background and confirm server.lock stays held while draining.
+        stop_report: list[dict[str, Any]] = []
+        stop_err: list[BaseException] = []
+
+        def _do_stop() -> None:
+            try:
+                stop_report.append(srv1.stop())
+            except BaseException as exc:  # pragma: no cover - asserted empty
+                stop_err.append(exc)
+
+        stop_thread = threading.Thread(target=_do_stop)
+        stop_thread.start()
+
+        ctrl_deadline = time.monotonic() + 3.0
+        while (state_dir / "control.json").exists() and time.monotonic() < ctrl_deadline:
+            time.sleep(0.01)
+        assert not (state_dir / "control.json").exists()
+        assert stop_thread.is_alive()
+
+        # Attempting to acquire state_dir lock right now MUST fail!
+        with pytest.raises(StateDirAlreadyLocked):
+            ForegroundPairingServer(state_dir, bind_host="127.0.0.1", port=0, trip_db=trip_db)
+
+        stop_thread.join(timeout=10.0)
+        rebind_thread.join(timeout=10.0)
+        assert not stop_thread.is_alive()
+        assert not rebind_thread.is_alive()
+        assert stop_err == []
+        assert rebind_err == []
+        assert tx_cancelled.is_set()
+        assert len(rebind_out) == 1
+        assert rebind_out[0][0] == 200
+        gv_b = rebind_out[0][1]["grant"]["grant_version"]
+        assert gv_b != gv_a
+
+        # Check strict shutdown stage ordering & confirmed rollback.
+        assert len(stop_report) == 1
+        rep1 = stop_report[0]
+        assert rep1["stage_order"] == [
+            "listeners_stopped",
+            "tasks_drained",
+            "loop_closed",
+            "lock_released",
+        ]
+        assert "expense_create" in rep1["exchange"]["cancelled_rolled_back"]
+        assert rep1["exchange"]["inflight_remaining"] == 0
+        assert rep1["exchange"]["in_transaction"] is False
+        assert srv1.exchange_bridge is not None
+        assert srv1.exchange_bridge._loop.is_closed()
+        # Rolled-back expense MUST NOT appear in Beijing ledger!
+        assert "exp-sd-grant-rollback-1" not in _branch_expenses(trip_db, bj_bid)
+    except BaseException:
+        srv1.stop()
+        raise
+
+    # --- Part 2: accepted revoke paused inside mutation_hook during stop() ---
+    rev_entered = threading.Event()
+    rev_release = threading.Event()
+
+    def _mutation_hook(action: str, dev: str) -> None:
+        if action == "revoke" and dev == device_id:
+            rev_entered.set()
+            rev_release.wait(timeout=10.0)
+
+    srv2 = ForegroundPairingServer(
+        state_dir,
+        bind_host="127.0.0.1",
+        port=port,
+        trip_db=trip_db,
+        shutdown_drain_timeout=0.3,
+        mutation_hook=_mutation_hook,
+    )
+    srv2.start()
+    try:
+        # Confirm Part 1's accepted bind-exchange persisted across restart!
+        st_sc, bd_sc = pinned_https_request(
+            srv2.bind_host,
+            srv2.lan_port,
+            "GET",
+            "/exchange/scope",
+            expected_cert_sha256=srv2.cert_sha256,
+            headers={**hdr, "X-Exchange-Scope-Version": EXCHANGE_SCOPE_CONTRACT_VERSION_V2},
+        )
+        assert st_sc == 200
+        assert bd_sc["scope"]["travel_id"] == hz_tid
+        assert bd_sc["scope"]["grant_version"] == gv_b
+
+        rev_out: list[tuple[int, dict[str, Any]]] = []
+        rev_err: list[BaseException] = []
+
+        def _do_revoke() -> None:
+            try:
+                rev_out.append(
+                    _control_post(state_dir, "/control/devices/revoke", {"device_id": device_id})
+                )
+            except BaseException as exc:  # pragma: no cover - asserted empty
+                rev_err.append(exc)
+
+        rev_thread = threading.Thread(target=_do_revoke)
+        rev_thread.start()
+        assert rev_entered.wait(timeout=5.0)
+
+        stop2_report: list[dict[str, Any]] = []
+        stop2_err: list[BaseException] = []
+
+        def _do_stop2() -> None:
+            try:
+                stop2_report.append(srv2.stop())
+            except BaseException as exc:  # pragma: no cover - asserted empty
+                stop2_err.append(exc)
+
+        stop2_thread = threading.Thread(target=_do_stop2)
+        stop2_thread.start()
+
+        ctrl_deadline = time.monotonic() + 3.0
+        while (state_dir / "control.json").exists() and time.monotonic() < ctrl_deadline:
+            time.sleep(0.01)
+        assert not (state_dir / "control.json").exists()
+        # Even past shutdown_drain_timeout (0.3s), accepted revoke is still running so
+        # event loop MUST stay open and server.lock MUST remain held!
+        time.sleep(0.45)
+        assert stop2_thread.is_alive()
+        assert srv2.exchange_bridge is not None
+        assert not srv2.exchange_bridge._loop.is_closed()
+        with pytest.raises(StateDirAlreadyLocked):
+            ForegroundPairingServer(state_dir, bind_host="127.0.0.1", port=0, trip_db=trip_db)
+
+        # Release revoke -> finishes committing to pairing.sqlite -> loop closes -> lock releases!
+        rev_release.set()
+        stop2_thread.join(timeout=10.0)
+        rev_thread.join(timeout=10.0)
+        assert not stop2_thread.is_alive()
+        assert not rev_thread.is_alive()
+        assert stop2_err == []
+        assert rev_err == []
+        assert rev_out == [(200, {"ok": True, "device_id": device_id, "revoked": True})]
+        assert srv2.exchange_bridge._loop.is_closed()
+        assert stop2_report[0]["stage_order"] == [
+            "listeners_stopped",
+            "tasks_drained",
+            "loop_closed",
+            "lock_released",
+        ]
+    except BaseException:
+        rev_release.set()
+        srv2.stop()
+        raise
+
+    # Restarting a 3rd time acquires server.lock cleanly and sees the persisted revocation!
+    srv3 = ForegroundPairingServer(state_dir, bind_host="127.0.0.1", port=port, trip_db=trip_db)
+    srv3.start()
+    try:
+        st_rev3, bd_rev3 = pinned_https_request(
+            srv3.bind_host,
+            srv3.lan_port,
+            "GET",
+            "/exchange/scope",
+            expected_cert_sha256=srv3.cert_sha256,
+            headers={**hdr, "X-Exchange-Scope-Version": EXCHANGE_SCOPE_CONTRACT_VERSION_V2},
+        )
+        assert st_rev3 == 403
+        assert bd_rev3 == {"ok": False, "error": "device_revoked"}
+    finally:
+        srv3.stop()

@@ -19,7 +19,7 @@ import ssl
 import subprocess
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -238,6 +238,48 @@ def _check_bind_available(host: str, port: int) -> None:
         raise RuntimeError(f"无法绑定同步地址 {host}:{port}（{exc}）。") from None
     finally:
         sock.close()
+
+
+def _is_state_dir_locked(pairing_dir: Path) -> bool:
+    """Return True if another process currently holds ``pairing_dir/server.lock``."""
+    lock_path = pairing_dir / "server.lock"
+    if not lock_path.exists():
+        return False
+    if lock_path.is_symlink():
+        return True
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return True
+            with suppress(OSError):
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            return False
+        import fcntl
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return True
+        with suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
 
 
 def _translate_start_failure(host: str, port: int, detail: str, log_path: Path) -> str:
@@ -814,6 +856,8 @@ class LanSyncManager:
                     proc.wait(timeout=5.0)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+            with suppress(OSError):
+                proc.stdout.close()
             detail = ""
             if self.log_path.is_file():
                 try:
@@ -829,6 +873,8 @@ class LanSyncManager:
         except (UnicodeDecodeError, ValueError) as exc:
             if proc.poll() is None:
                 proc.terminate()
+            with suppress(OSError):
+                proc.stdout.close()
             raise RuntimeError("同步服务返回了无法解析的启动信息。") from exc
 
         def _drain_stdout() -> None:
@@ -879,18 +925,29 @@ class LanSyncManager:
             proc = self._proc
             self._latest_pairing = None
         reply = self._control_call("POST", "/control/stop", {})
-        deadline = time.monotonic() + 12.0
+        deadline = time.monotonic() + 25.0
         if proc is not None and proc.poll() is None:
             try:
                 proc.wait(timeout=max(1.0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 proc.terminate()
-                proc.wait(timeout=5.0)
-        elif reply is not None:
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired as exc:
+                    raise RuntimeError(
+                        "同步服务停止超时，原进程仍未退出，未释放状态目录锁。"
+                    ) from exc
+        elif reply is not None or _is_state_dir_locked(self.pairing_dir):
             while time.monotonic() < deadline:
-                if self._control_call("GET", "/control/status", timeout=1.0) is None:
+                if self._control_call(
+                    "GET", "/control/status", timeout=1.0
+                ) is None and not _is_state_dir_locked(self.pairing_dir):
                     break
-                time.sleep(0.1)
+                time.sleep(0.05)
+        while time.monotonic() < deadline and _is_state_dir_locked(self.pairing_dir):
+            time.sleep(0.05)
+        if _is_state_dir_locked(self.pairing_dir):
+            raise RuntimeError("同步服务仍在清理未完成事务，状态目录锁尚未释放，请稍后重试。")
         with self._lock:
             if self._proc is proc:
                 self._proc = None

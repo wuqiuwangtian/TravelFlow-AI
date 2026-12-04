@@ -1898,6 +1898,530 @@ class ConsoleTests(unittest.TestCase):
             expected_trip_keys,
         )
 
+    @unittest.skipUnless(
+        sync_backend_python() is not None,
+        "backend .venv python not available for LAN sync subprocess",
+    )
+    def test_console_stop_restart_drains_or_rolls_back_paused_tx_before_releasing_lock(self):
+        """Verify real manager stop/restart ordering with a pre-commit paused business tx.
+
+        Covers both outcomes from the real desktop console (/api/sync-start & /api/sync-stop):
+        - Case A (cancel & confirmed rollback): expense.create pauses before COMMIT, caller
+          gets 504 exchange_timeout, manager stops service -> listeners close while server.lock
+          remains held -> concurrent restart attempt fails with state_dir_already_locked ->
+          drain timeout cancels task & confirms SQLite ROLLBACK -> event loop closes ->
+          server.lock released -> manager restart acquires lock AFTER release on same port ->
+          ledger has zero rolled-back expense & outbound queue remains intact.
+        - Case B (commit within drain window): expense.create pauses before COMMIT, caller
+          gets 504 exchange_timeout, manager stops service -> listeners close while server.lock
+          remains held -> concurrent restart attempt fails with state_dir_already_locked ->
+          pause released before drain timeout -> task commits cleanly -> event loop closes ->
+          server.lock released -> manager restart acquires lock AFTER release on same port ->
+          ledger & receipt-lookup reflect committed expense & outbound queue remains intact.
+        """
+        backend_py = sync_backend_python()
+        assert backend_py is not None
+        handoff_script = (
+            Path(__file__).resolve().parents[2] / "backend" / "scripts" / "exchange_trip_handoff.py"
+        )
+        pause_dir = prepare(self.folder / "pause-gate")
+        pairing_dir = self.folder / "lan-sync" / "pairing-state"
+        log_path = self.folder / "lan-sync" / "sync.log"
+        trip_db = self.folder / "lan-sync" / "trip" / "travel.sqlite"
+
+        def parse_log_events() -> list[dict]:
+            if not log_path.is_file():
+                return []
+            events: list[dict] = []
+            for raw_line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and "event" in obj:
+                    events.append(obj)
+            return events
+
+        def read_branch_state(branch_id: str) -> tuple[str, list[dict], list[dict]]:
+            with closing(sqlite3.connect(trip_db)) as db:
+                db.row_factory = sqlite3.Row
+                head = db.execute(
+                    "SELECT v.id, p.itinerary FROM versions v "
+                    "JOIN plans p ON p.version_id = v.id "
+                    "WHERE v.branch_id = ? ORDER BY v.seq DESC LIMIT 1",
+                    (branch_id,),
+                ).fetchone()
+                assert head is not None
+                expenses = (json.loads(head["itinerary"] or "{}")).get("expenses") or []
+                outbound = [
+                    dict(r)
+                    for r in db.execute(
+                        "SELECT operation_id, entity_id, delivery_state "
+                        "FROM exchange_outbound_operations WHERE branch_id = ? "
+                        "ORDER BY created_at, operation_id",
+                        (branch_id,),
+                    ).fetchall()
+                ]
+                return str(head["id"]), expenses, outbound
+
+        def make_create_bytes(
+            *,
+            dataset_id: str,
+            source_device_id: str,
+            operation_id: str,
+            travel_id: str,
+            branch_id: str,
+            entity_id: str,
+            expected_revision_id: str,
+            title: str,
+            amount_cents: int,
+        ) -> bytes:
+            return json.dumps(
+                {
+                    "profile": "p1-host-control-1",
+                    "kind": "expense.create",
+                    "operation": {
+                        "dataset_id": dataset_id,
+                        "source_device_id": source_device_id,
+                        "operation_id": operation_id,
+                    },
+                    "target": {
+                        "travel_id": travel_id,
+                        "branch_id": branch_id,
+                        "entity_id": entity_id,
+                    },
+                    "expected_revision_id": expected_revision_id,
+                    "payload": {
+                        "title": title,
+                        "amount_cents": amount_cents,
+                        "currency": "CNY",
+                        "paid_on": None,
+                        "category": "transport",
+                        "day": None,
+                        "activity_id": None,
+                        "notes": "shutdown-order-test",
+                        "receipt_ids": [],
+                        "allow_shared_receipts": False,
+                        "budget_item_id": None,
+                        "settles_budget": False,
+                    },
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+
+        def make_lookup_bytes(
+            *, dataset_id: str, source_device_id: str, operation_id: str
+        ) -> bytes:
+            return json.dumps(
+                {
+                    "profile": "p1-host-query-1",
+                    "kind": "receipt.lookup",
+                    "operation": {
+                        "dataset_id": dataset_id,
+                        "source_device_id": source_device_id,
+                        "operation_id": operation_id,
+                    },
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+
+        test_env = {
+            "TRAVELFLOW_TEST_EXCHANGE_PAUSE_DIR": str(pause_dir),
+            "TRAVELFLOW_LAN_EXCHANGE_OP_TIMEOUT": "0.4",
+            "TRAVELFLOW_LAN_SHUTDOWN_DRAIN_TIMEOUT": "1.6",
+        }
+        with patch.dict(os.environ, test_env):
+            record = open_console(self.folder, browser=False)
+            console_request(record, "/api/sync-start", {"bind_host": "127.0.0.1", "port": 0})
+            snap = self._wait_idle(record)
+            self.assertIsNone(snap["error"])
+            sync = snap["sync"]
+            host = sync["lan_host"]
+            port = sync["lan_port"]
+            pin = sync["cert_sha256"]
+            trip = sync["trip"]
+            dataset_id = trip["dataset_id"]
+            travel_id = trip["travel_id"]
+            branch_id = trip["branch_id"]
+            pairing = sync["pairing"]
+
+            # Pair and authorize device on the isolated fictional trip.
+            paired_id = "paired-shutdown-phone-1"
+            biz_id = "biz-shutdown-phone-1"
+            nonce = secrets.token_hex(12)
+            st_req, req = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/pair/request",
+                expected_cert_sha256=pin,
+                body={
+                    "pairing_session_id": pairing["pairing_session_id"],
+                    "pairing_code": pairing["pairing_code"],
+                    "device_id": paired_id,
+                    "device_name": "Shutdown Test Phone",
+                    "client_nonce": nonce,
+                },
+            )
+            self.assertEqual(st_req, 200)
+            sas = compute_sas_code(
+                pairing_code=pairing["pairing_code"],
+                cert_sha256=pin,
+                pairing_session_id=pairing["pairing_session_id"],
+                device_id=paired_id,
+                client_nonce=nonce,
+                server_nonce=req["server_nonce"],
+            )
+            console_request(
+                record, "/api/sync-approve", {"request_id": req["request_id"], "sas_code": sas}
+            )
+            self.assertIsNone(self._wait_idle(record)["error"])
+            st_done, done = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/pair/complete",
+                expected_cert_sha256=pin,
+                body={
+                    "request_id": req["request_id"],
+                    "device_id": paired_id,
+                    "client_nonce": nonce,
+                    "sas_code": sas,
+                },
+            )
+            self.assertEqual(st_done, 200)
+            auth_headers = {
+                "Authorization": f"Bearer {done['device_token']}",
+                "X-Device-Id": paired_id,
+            }
+            console_request(
+                record,
+                "/api/sync-authorize",
+                {
+                    "device_id": paired_id,
+                    "source_device_id": biz_id,
+                    "travel_id": travel_id,
+                    "branch_id": branch_id,
+                    "can_read_expense_snapshot": True,
+                },
+            )
+            self.assertIsNone(self._wait_idle(record)["error"])
+
+            # Seed 1 committed mobile expense + 1 desktop correction patch in the outbound queue.
+            init_head_rev = trip["head_revision_id"]
+            st_seed, res_seed = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-create",
+                expected_cert_sha256=pin,
+                raw_body=make_create_bytes(
+                    dataset_id=dataset_id,
+                    source_device_id=biz_id,
+                    operation_id="op-seed-metro-1",
+                    travel_id=travel_id,
+                    branch_id=branch_id,
+                    entity_id="exp-seed-metro-1",
+                    expected_revision_id=init_head_rev,
+                    title="机场快轨",
+                    amount_cents=1723,
+                ),
+                headers=auth_headers,
+            )
+            self.assertEqual(st_seed, 200)
+            seed_version_id = res_seed["receipt"]["result_revision_id"]
+            edit_proc = subprocess.run(
+                [
+                    str(backend_py),
+                    str(handoff_script),
+                    "edit-expense",
+                    "--database",
+                    str(trip_db),
+                    "--version-id",
+                    seed_version_id,
+                    "--expense-id",
+                    "exp-seed-metro-1",
+                    "--amount",
+                    "21.50",
+                ],
+                capture_output=True,
+                encoding="utf-8",
+                check=True,
+            )
+            self.assertTrue(json.loads(edit_proc.stdout)["ok"])
+            base_head, base_expenses, base_outbound = read_branch_state(branch_id)
+            self.assertEqual(len(base_expenses), 2)
+            self.assertEqual(len(base_outbound), 1)
+            self.assertEqual(base_outbound[0]["delivery_state"], "unsent")
+
+            def clear_pause_files() -> None:
+                for name in (
+                    "arm.json",
+                    "entered.json",
+                    "release.flag",
+                    "cancelled.json",
+                    "released.json",
+                ):
+                    (pause_dir / name).unlink(missing_ok=True)
+
+            # --- Case A: pre-commit pause -> caller 504 -> manager stop -> cancel & rollback ---
+            clear_pause_files()
+            (pause_dir / "arm.json").write_text(
+                json.dumps({"kind": "expense_create"}), encoding="utf-8"
+            )
+            st_to_a, res_to_a = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-create",
+                expected_cert_sha256=pin,
+                raw_body=make_create_bytes(
+                    dataset_id=dataset_id,
+                    source_device_id=biz_id,
+                    operation_id="op-stop-rollback-1",
+                    travel_id=travel_id,
+                    branch_id=branch_id,
+                    entity_id="exp-stop-rollback-1",
+                    expected_revision_id=base_head,
+                    title="停服回滚测试消费",
+                    amount_cents=4321,
+                ),
+                headers=auth_headers,
+                timeout=5.0,
+            )
+            self.assertEqual(st_to_a, 504)
+            self.assertEqual(res_to_a, {"ok": False, "error": "exchange_timeout"})
+            self.assertTrue((pause_dir / "entered.json").is_file())
+            old_pid_a = int(
+                json.loads((pause_dir / "entered.json").read_text(encoding="utf-8"))["pid"]
+            )
+
+            # Trigger stop via real manager entry (/api/sync-stop).
+            console_request(record, "/api/sync-stop", {})
+            # Wait until listeners close (control.json unlinked) while paused tx is still draining.
+            ctrl_deadline = time.monotonic() + 5.0
+            while (pairing_dir / "control.json").exists() and time.monotonic() < ctrl_deadline:
+                time.sleep(0.02)
+            self.assertFalse((pairing_dir / "control.json").exists())
+
+            # While old server is still draining the paused tx, server.lock MUST stay held:
+            # 1) Manager stop is still busy; 2) Console /api/sync-start rejects with 409;
+            # 3) A concurrent LanSyncManager.start() fails with state_dir_already_locked.
+            mid_state = console_request(record, "/api/state")
+            self.assertEqual(mid_state["busy"], "sync-stop")
+            with self.assertRaises(urllib.error.HTTPError) as http_ctx:
+                console_request(record, "/api/sync-start", {})
+            self.assertEqual(http_ctx.exception.code, 409)
+            http_ctx.exception.close()
+            with self.assertRaises(RuntimeError) as lock_ctx:
+                LanSyncManager(self.folder).start()
+            self.assertIn("已有正在运行的同步服务", str(lock_ctx.exception))
+
+            # Let drain timeout expire -> task cancelled, SQLite ROLLBACK confirmed, loop closed,
+            # server.lock released -> manager stop finishes cleanly.
+            snap_stopped_a = self._wait_idle(record, timeout=20.0)
+            self.assertIsNone(snap_stopped_a["error"])
+            self.assertFalse(snap_stopped_a["sync"]["running"])
+            self.assertTrue((pause_dir / "cancelled.json").is_file())
+
+            # Restart via real manager entry (/api/sync-start) on the persisted port.
+            console_request(record, "/api/sync-start", {})
+            snap_restarted_a = self._wait_idle(record, timeout=20.0)
+            self.assertIsNone(snap_restarted_a["error"])
+            self.assertTrue(snap_restarted_a["sync"]["running"])
+            self.assertEqual(snap_restarted_a["sync"]["lan_port"], port)
+            self.assertEqual(snap_restarted_a["sync"]["cert_sha256"], pin)
+
+            # Verify strict shutdown ordering, old task cancelled_rolled_back, and lock timing.
+            events_a = parse_log_events()
+            shutdowns_a = [
+                e
+                for e in events_a
+                if e.get("event") == "pairing_server_shutdown" and e.get("pid") == old_pid_a
+            ]
+            self.assertEqual(len(shutdowns_a), 1)
+            sd_a = shutdowns_a[0]
+            self.assertEqual(
+                sd_a["stage_order"],
+                ["listeners_stopped", "tasks_drained", "loop_closed", "lock_released"],
+            )
+            st_a = sd_a["stages"]
+            self.assertLessEqual(st_a["listeners_stopped"], st_a["tasks_drained"])
+            self.assertLessEqual(st_a["tasks_drained"], st_a["loop_closed"])
+            self.assertLessEqual(st_a["loop_closed"], st_a["lock_released"])
+            self.assertIn("expense_create", sd_a["exchange"]["cancelled_rolled_back"])
+            self.assertEqual(sd_a["exchange"]["inflight_remaining"], 0)
+            self.assertFalse(sd_a["exchange"]["in_transaction"])
+
+            acquired_after_a = [
+                e
+                for e in events_a
+                if e.get("event") == "pairing_server_lock_acquired" and e.get("pid") != old_pid_a
+            ]
+            self.assertTrue(acquired_after_a)
+            new_acq_a = acquired_after_a[-1]
+            self.assertGreaterEqual(new_acq_a["ts"], st_a["lock_released"])
+
+            # Verify ledger & outbound queue after Case A rollback + restart.
+            head_a, expenses_a, outbound_a = read_branch_state(branch_id)
+            self.assertEqual(head_a, base_head)
+            self.assertEqual(len(expenses_a), 2)
+            self.assertNotIn("exp-stop-rollback-1", {e["id"] for e in expenses_a})
+            self.assertEqual(outbound_a, base_outbound)
+            st_lk_a, res_lk_a = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/receipt-lookup",
+                expected_cert_sha256=pin,
+                raw_body=make_lookup_bytes(
+                    dataset_id=dataset_id,
+                    source_device_id=biz_id,
+                    operation_id="op-stop-rollback-1",
+                ),
+                headers=auth_headers,
+            )
+            self.assertEqual(st_lk_a, 200)
+            self.assertEqual(res_lk_a["state"], "not_found_at_settled_read")
+
+            # --- Case B: pre-commit pause -> caller 504 -> manager stop -> release & commit ---
+            clear_pause_files()
+            (pause_dir / "arm.json").write_text(
+                json.dumps({"kind": "expense_create"}), encoding="utf-8"
+            )
+            st_to_b, res_to_b = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-create",
+                expected_cert_sha256=pin,
+                raw_body=make_create_bytes(
+                    dataset_id=dataset_id,
+                    source_device_id=biz_id,
+                    operation_id="op-stop-commit-1",
+                    travel_id=travel_id,
+                    branch_id=branch_id,
+                    entity_id="exp-stop-commit-1",
+                    expected_revision_id=base_head,
+                    title="停服提交测试消费",
+                    amount_cents=5566,
+                ),
+                headers=auth_headers,
+                timeout=5.0,
+            )
+            self.assertEqual(st_to_b, 504)
+            self.assertEqual(res_to_b, {"ok": False, "error": "exchange_timeout"})
+            self.assertTrue((pause_dir / "entered.json").is_file())
+            old_pid_b = int(
+                json.loads((pause_dir / "entered.json").read_text(encoding="utf-8"))["pid"]
+            )
+
+            console_request(record, "/api/sync-stop", {})
+            ctrl_deadline = time.monotonic() + 5.0
+            while (pairing_dir / "control.json").exists() and time.monotonic() < ctrl_deadline:
+                time.sleep(0.02)
+            self.assertFalse((pairing_dir / "control.json").exists())
+
+            # While still paused in drain window, restart MUST fail to acquire server.lock.
+            with self.assertRaises(RuntimeError) as lock_ctx_b:
+                LanSyncManager(self.folder).start()
+            self.assertIn("已有正在运行的同步服务", str(lock_ctx_b.exception))
+
+            # Release pause BEFORE drain timeout -> task commits cleanly before loop/lock close.
+            (pause_dir / "release.flag").write_text("go\n", encoding="utf-8")
+            snap_stopped_b = self._wait_idle(record, timeout=20.0)
+            self.assertIsNone(snap_stopped_b["error"])
+            self.assertFalse(snap_stopped_b["sync"]["running"])
+            self.assertTrue((pause_dir / "released.json").is_file())
+
+            # Restart via real manager entry (/api/sync-start).
+            console_request(record, "/api/sync-start", {})
+            snap_restarted_b = self._wait_idle(record, timeout=20.0)
+            self.assertIsNone(snap_restarted_b["error"])
+            self.assertTrue(snap_restarted_b["sync"]["running"])
+            self.assertEqual(snap_restarted_b["sync"]["lan_port"], port)
+            self.assertEqual(snap_restarted_b["sync"]["cert_sha256"], pin)
+
+            events_b = parse_log_events()
+            shutdowns_b = [
+                e
+                for e in events_b
+                if e.get("event") == "pairing_server_shutdown" and e.get("pid") == old_pid_b
+            ]
+            self.assertEqual(len(shutdowns_b), 1)
+            sd_b = shutdowns_b[0]
+            self.assertEqual(
+                sd_b["stage_order"],
+                ["listeners_stopped", "tasks_drained", "loop_closed", "lock_released"],
+            )
+            st_b = sd_b["stages"]
+            self.assertLessEqual(st_b["listeners_stopped"], st_b["tasks_drained"])
+            self.assertLessEqual(st_b["tasks_drained"], st_b["loop_closed"])
+            self.assertLessEqual(st_b["loop_closed"], st_b["lock_released"])
+            self.assertEqual(sd_b["exchange"]["cancelled_rolled_back"], [])
+            self.assertTrue(
+                any(
+                    o.get("kind") == "expense_create"
+                    and o.get("outcome") == "completed"
+                    and o.get("ok") is True
+                    for o in sd_b["exchange"]["outcomes"]
+                )
+            )
+            self.assertEqual(sd_b["exchange"]["inflight_remaining"], 0)
+            self.assertFalse(sd_b["exchange"]["in_transaction"])
+
+            acquired_after_b = [
+                e
+                for e in events_b
+                if e.get("event") == "pairing_server_lock_acquired"
+                and e.get("pid") not in (old_pid_a, old_pid_b)
+            ]
+            self.assertTrue(acquired_after_b)
+            self.assertGreaterEqual(acquired_after_b[-1]["ts"], st_b["lock_released"])
+
+            # Verify ledger, receipt-lookup, and outbound queue after Case B commit + restart.
+            head_b, expenses_b, outbound_b = read_branch_state(branch_id)
+            self.assertNotEqual(head_b, base_head)
+            self.assertEqual(len(expenses_b), 3)
+            by_id_b = {e["id"]: e for e in expenses_b}
+            self.assertIn("exp-stop-commit-1", by_id_b)
+            self.assertEqual(by_id_b["exp-stop-commit-1"]["amount_cents"], 5566)
+            self.assertEqual(outbound_b, base_outbound)
+
+            st_lk_b, res_lk_b = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/receipt-lookup",
+                expected_cert_sha256=pin,
+                raw_body=make_lookup_bytes(
+                    dataset_id=dataset_id,
+                    source_device_id=biz_id,
+                    operation_id="op-stop-commit-1",
+                ),
+                headers=auth_headers,
+            )
+            self.assertEqual(st_lk_b, 200)
+            self.assertEqual(res_lk_b["state"], "committed")
+            self.assertEqual(res_lk_b["receipt"]["result_revision_id"], head_b)
+
+            # Outbound patch queue is still cleanly pullable after restart.
+            st_pull, res_pull = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-patch/pull",
+                expected_cert_sha256=pin,
+                raw_body=b"{}",
+                headers=auth_headers,
+            )
+            self.assertEqual(st_pull, 200)
+            self.assertEqual(len(res_pull["items"]), 1)
+            self.assertEqual(res_pull["items"][0]["entity_id"], "exp-seed-metro-1")
+
 
 if __name__ == "__main__":
     unittest.main()
