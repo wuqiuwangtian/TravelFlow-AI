@@ -1,0 +1,496 @@
+{
+  "contract_id": "travelflow.exchange-scope-candidate",
+  "contract_version": "0.1.0-candidate.2",
+  "shared_contract_version": null,
+  "canonical_profile": "p1-host-intent-c14n-1",
+  "covered_business_routes": [
+    "POST /exchange/expense-create",
+    "POST /exchange/receipt-lookup",
+    "GET /exchange/expense-snapshot",
+    "GET /exchange/itinerary-snapshot",
+    "POST /exchange/expense-patch/pull",
+    "POST /exchange/expense-patch/confirm"
+  ],
+  "scenarios": [
+    {
+      "id": "GV01_scope_v2_bj_main",
+      "description": "GET /exchange/scope with X-Exchange-Scope-Version: 0.1.0-candidate.2 returns monotonic grant_version inside scope and scope_sha256.",
+      "input": {
+        "route": "GET /exchange/scope",
+        "scope_version_header": "0.1.0-candidate.2",
+        "grant": {
+          "paired_device_id": "android-paired-1",
+          "source_device_id": "android-business-1",
+          "dataset_id": "p3-d1-handoff-dataset",
+          "travel_id": "92ba6a148a17",
+          "travel_title": "北京三日游",
+          "branch_id": "f4f921d01f4e",
+          "branch_title": "主方案",
+          "permissions": {
+            "can_write": true,
+            "can_lookup_receipt": true,
+            "can_read_expense_snapshot": true,
+            "can_read_itinerary_snapshot": true
+          },
+          "grant_version": "gv-a1b2c3d4e5f6-1"
+        }
+      },
+      "expected": {
+        "business_outcome": "scope_active_v2",
+        "http_status": 200,
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.exchange-scope-candidate",
+          "contract_version": "0.1.0-candidate.2",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "scope": {
+            "paired_device_id": "android-paired-1",
+            "source_device_id": "android-business-1",
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "92ba6a148a17",
+            "travel_title": "北京三日游",
+            "branch_id": "f4f921d01f4e",
+            "branch_title": "主方案",
+            "permissions": {
+              "can_write": true,
+              "can_lookup_receipt": true,
+              "can_read_expense_snapshot": true,
+              "can_read_itinerary_snapshot": true
+            },
+            "grant_version": "gv-a1b2c3d4e5f6-1",
+            "scope_sha256": "6b9d215939e5a2b1532d39647b01304ce4b09913f9f890a76783cc59bfaf9204"
+          }
+        }
+      }
+    },
+    {
+      "id": "GV02_scope_legacy_v1_preserved",
+      "description": "GET /exchange/scope without X-Exchange-Scope-Version preserves exact 0.1.0-candidate.1 8-field payload for e2f5405.",
+      "input": {
+        "route": "GET /exchange/scope",
+        "scope_version_header": null,
+        "grant": {
+          "paired_device_id": "android-paired-1",
+          "source_device_id": "android-business-1",
+          "dataset_id": "p3-d1-handoff-dataset",
+          "travel_id": "92ba6a148a17",
+          "travel_title": "北京三日游",
+          "branch_id": "f4f921d01f4e",
+          "branch_title": "主方案",
+          "permissions": {
+            "can_write": true,
+            "can_lookup_receipt": true,
+            "can_read_expense_snapshot": true,
+            "can_read_itinerary_snapshot": true
+          },
+          "grant_version": "gv-a1b2c3d4e5f6-1"
+        }
+      },
+      "expected": {
+        "business_outcome": "scope_legacy_v1_compat",
+        "http_status": 200,
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.exchange-scope-candidate",
+          "contract_version": "0.1.0-candidate.1",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "scope": {
+            "paired_device_id": "android-paired-1",
+            "source_device_id": "android-business-1",
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "92ba6a148a17",
+            "travel_title": "北京三日游",
+            "branch_id": "f4f921d01f4e",
+            "branch_title": "主方案",
+            "permissions": {
+              "can_write": true,
+              "can_lookup_receipt": true,
+              "can_read_expense_snapshot": true,
+              "can_read_itinerary_snapshot": true
+            },
+            "scope_sha256": "2a746d91ae76fdb9f5c624541dc3d8235731b62b2bf4eb4338e9619d6bde875d"
+          }
+        }
+      }
+    },
+    {
+      "id": "GV03_scope_v2_after_rebind_hz_main",
+      "description": "After rebinding A -> B, GET /exchange/scope (v2) returns incremented grant_version gv-...-2 for 杭州两日游 / 西湖主方案.",
+      "input": {
+        "route": "GET /exchange/scope",
+        "scope_version_header": "0.1.0-candidate.2",
+        "grant": {
+          "paired_device_id": "android-paired-1",
+          "source_device_id": "android-business-1",
+          "dataset_id": "p3-d1-handoff-dataset",
+          "travel_id": "7e4a9c2b10f5",
+          "travel_title": "杭州两日游",
+          "branch_id": "c2d8e1a4b709",
+          "branch_title": "西湖主方案",
+          "grant_version": "gv-a1b2c3d4e5f6-2",
+          "permissions": {
+            "can_write": true,
+            "can_lookup_receipt": true,
+            "can_read_expense_snapshot": true,
+            "can_read_itinerary_snapshot": true
+          }
+        }
+      },
+      "expected": {
+        "business_outcome": "scope_active_v2",
+        "http_status": 200,
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.exchange-scope-candidate",
+          "contract_version": "0.1.0-candidate.2",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "scope": {
+            "paired_device_id": "android-paired-1",
+            "source_device_id": "android-business-1",
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "7e4a9c2b10f5",
+            "travel_title": "杭州两日游",
+            "branch_id": "c2d8e1a4b709",
+            "branch_title": "西湖主方案",
+            "grant_version": "gv-a1b2c3d4e5f6-2",
+            "permissions": {
+              "can_write": true,
+              "can_lookup_receipt": true,
+              "can_read_expense_snapshot": true,
+              "can_read_itinerary_snapshot": true
+            },
+            "scope_sha256": "5af9265c178955efd9a2675079ce3f5d3b590fb6f16d0eca53dcc88fd8da029a"
+          }
+        }
+      }
+    },
+    {
+      "id": "GV04_scope_v2_aba_non_reuse",
+      "description": "After A -> B -> A rebind, grant_version advances to gv-...-3 and never reuses gv-...-1 even with identical target and permissions.",
+      "input": {
+        "route": "GET /exchange/scope",
+        "scope_version_header": "0.1.0-candidate.2",
+        "grant": {
+          "paired_device_id": "android-paired-1",
+          "source_device_id": "android-business-1",
+          "dataset_id": "p3-d1-handoff-dataset",
+          "travel_id": "92ba6a148a17",
+          "travel_title": "北京三日游",
+          "branch_id": "f4f921d01f4e",
+          "branch_title": "主方案",
+          "permissions": {
+            "can_write": true,
+            "can_lookup_receipt": true,
+            "can_read_expense_snapshot": true,
+            "can_read_itinerary_snapshot": true
+          },
+          "grant_version": "gv-a1b2c3d4e5f6-3"
+        }
+      },
+      "expected": {
+        "business_outcome": "scope_active_v2",
+        "http_status": 200,
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.exchange-scope-candidate",
+          "contract_version": "0.1.0-candidate.2",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "scope": {
+            "paired_device_id": "android-paired-1",
+            "source_device_id": "android-business-1",
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "92ba6a148a17",
+            "travel_title": "北京三日游",
+            "branch_id": "f4f921d01f4e",
+            "branch_title": "主方案",
+            "permissions": {
+              "can_write": true,
+              "can_lookup_receipt": true,
+              "can_read_expense_snapshot": true,
+              "can_read_itinerary_snapshot": true
+            },
+            "grant_version": "gv-a1b2c3d4e5f6-3",
+            "scope_sha256": "41a66158435e9988400a9de5101ff66a19c836042c53253106d2f3a58c2cd908"
+          }
+        }
+      }
+    },
+    {
+      "id": "GV05_scope_v2_after_trip_rename_same_gv",
+      "description": "Pure trip rename updates travel_title without changing grant_version.",
+      "input": {
+        "route": "GET /exchange/scope",
+        "scope_version_header": "0.1.0-candidate.2",
+        "grant": {
+          "paired_device_id": "android-paired-1",
+          "source_device_id": "android-business-1",
+          "dataset_id": "p3-d1-handoff-dataset",
+          "travel_id": "92ba6a148a17",
+          "travel_title": "北京秋日三日游",
+          "branch_id": "f4f921d01f4e",
+          "branch_title": "主方案",
+          "permissions": {
+            "can_write": true,
+            "can_lookup_receipt": true,
+            "can_read_expense_snapshot": true,
+            "can_read_itinerary_snapshot": true
+          },
+          "grant_version": "gv-a1b2c3d4e5f6-1"
+        }
+      },
+      "expected": {
+        "business_outcome": "scope_active_v2",
+        "http_status": 200,
+        "response": {
+          "ok": true,
+          "contract_id": "travelflow.exchange-scope-candidate",
+          "contract_version": "0.1.0-candidate.2",
+          "shared_contract_version": null,
+          "access_mode": "read_only",
+          "scope": {
+            "paired_device_id": "android-paired-1",
+            "source_device_id": "android-business-1",
+            "dataset_id": "p3-d1-handoff-dataset",
+            "travel_id": "92ba6a148a17",
+            "travel_title": "北京秋日三日游",
+            "branch_id": "f4f921d01f4e",
+            "branch_title": "主方案",
+            "permissions": {
+              "can_write": true,
+              "can_lookup_receipt": true,
+              "can_read_expense_snapshot": true,
+              "can_read_itinerary_snapshot": true
+            },
+            "grant_version": "gv-a1b2c3d4e5f6-1",
+            "scope_sha256": "a82f7c398be1afd45b072fa5554fb55050975e598e3db3d2eba15cc7ee0811ed"
+          }
+        }
+      }
+    },
+    {
+      "id": "GV06_scope_unsupported_version_400",
+      "description": "Unknown X-Exchange-Scope-Version fails closed with 400 unsupported_scope_version and no scope payload.",
+      "input": {
+        "route": "GET /exchange/scope",
+        "scope_version_header": "0.1.0-candidate.9",
+        "grant": {
+          "paired_device_id": "android-paired-1",
+          "source_device_id": "android-business-1",
+          "dataset_id": "p3-d1-handoff-dataset",
+          "travel_id": "92ba6a148a17",
+          "travel_title": "北京三日游",
+          "branch_id": "f4f921d01f4e",
+          "branch_title": "主方案",
+          "permissions": {
+            "can_write": true,
+            "can_lookup_receipt": true,
+            "can_read_expense_snapshot": true,
+            "can_read_itinerary_snapshot": true
+          },
+          "grant_version": "gv-a1b2c3d4e5f6-1"
+        }
+      },
+      "expected": {
+        "business_outcome": "rejected_unsupported_scope_version",
+        "http_status": 400,
+        "response": {
+          "ok": false,
+          "error": "unsupported_scope_version"
+        }
+      }
+    },
+    {
+      "id": "GV07_business_rebind_stale_gv_409_all_six",
+      "description": "After immediate rebind A -> B (gv-1 -> gv-2), stale X-Exchange-Grant-Version gv-1 is rejected across all 6 business endpoints with zero reads, writes, or outbox advancement.",
+      "input": {
+        "routes": [
+          "POST /exchange/expense-create",
+          "POST /exchange/receipt-lookup",
+          "GET /exchange/expense-snapshot",
+          "GET /exchange/itinerary-snapshot",
+          "POST /exchange/expense-patch/pull",
+          "POST /exchange/expense-patch/confirm"
+        ],
+        "sent_grant_version": "gv-a1b2c3d4e5f6-1",
+        "server_grant_version": "gv-a1b2c3d4e5f6-2"
+      },
+      "expected": {
+        "business_outcome": "rejected_grant_version_mismatch",
+        "http_status": 409,
+        "response": {
+          "ok": false,
+          "error": "grant_version_mismatch"
+        },
+        "side_effects": {
+          "reads_new_trip": false,
+          "writes_ledger": false,
+          "advances_outbox": false
+        }
+      }
+    },
+    {
+      "id": "GV08_business_aba_stale_gv_409_all_six",
+      "description": "After A -> B -> A (gv-1 -> gv-2 -> gv-3), old gv-1 remains permanently invalid across all 6 business endpoints.",
+      "input": {
+        "routes": [
+          "POST /exchange/expense-create",
+          "POST /exchange/receipt-lookup",
+          "GET /exchange/expense-snapshot",
+          "GET /exchange/itinerary-snapshot",
+          "POST /exchange/expense-patch/pull",
+          "POST /exchange/expense-patch/confirm"
+        ],
+        "sent_grant_version": "gv-a1b2c3d4e5f6-1",
+        "server_grant_version": "gv-a1b2c3d4e5f6-3"
+      },
+      "expected": {
+        "business_outcome": "rejected_grant_version_mismatch",
+        "http_status": 409,
+        "response": {
+          "ok": false,
+          "error": "grant_version_mismatch"
+        },
+        "side_effects": {
+          "reads_new_trip": false,
+          "writes_ledger": false,
+          "advances_outbox": false
+        }
+      }
+    },
+    {
+      "id": "GV09_business_revoked_403_all_six",
+      "description": "After immediate revocation, requests carrying gv-1 are rejected with 403 device_revoked across all 6 business endpoints.",
+      "input": {
+        "routes": [
+          "POST /exchange/expense-create",
+          "POST /exchange/receipt-lookup",
+          "GET /exchange/expense-snapshot",
+          "GET /exchange/itinerary-snapshot",
+          "POST /exchange/expense-patch/pull",
+          "POST /exchange/expense-patch/confirm"
+        ],
+        "sent_grant_version": "gv-a1b2c3d4e5f6-1",
+        "auth_state": "revoked"
+      },
+      "expected": {
+        "business_outcome": "rejected_revoked",
+        "http_status": 403,
+        "response": {
+          "ok": false,
+          "error": "device_revoked"
+        },
+        "side_effects": {
+          "reads_new_trip": false,
+          "writes_ledger": false,
+          "advances_outbox": false
+        }
+      }
+    },
+    {
+      "id": "GV10_business_malformed_gv_400",
+      "description": "Empty or malformed X-Exchange-Grant-Version fails closed with 400 invalid_grant_version (never treated as omitted).",
+      "input": {
+        "routes": [
+          "POST /exchange/expense-create",
+          "POST /exchange/receipt-lookup",
+          "GET /exchange/expense-snapshot",
+          "GET /exchange/itinerary-snapshot",
+          "POST /exchange/expense-patch/pull",
+          "POST /exchange/expense-patch/confirm"
+        ],
+        "sent_grant_version": "not-a-valid-gv",
+        "server_grant_version": "gv-a1b2c3d4e5f6-1"
+      },
+      "expected": {
+        "business_outcome": "rejected_invalid_grant_version",
+        "http_status": 400,
+        "response": {
+          "ok": false,
+          "error": "invalid_grant_version"
+        },
+        "side_effects": {
+          "reads_new_trip": false,
+          "writes_ledger": false,
+          "advances_outbox": false
+        }
+      }
+    },
+    {
+      "id": "GV11_business_rename_same_gv_200",
+      "description": "Pure trip rename preserves grant_version; business requests carrying gv-1 continue succeeding.",
+      "input": {
+        "routes": [
+          "POST /exchange/expense-create",
+          "POST /exchange/receipt-lookup",
+          "GET /exchange/expense-snapshot",
+          "GET /exchange/itinerary-snapshot",
+          "POST /exchange/expense-patch/pull",
+          "POST /exchange/expense-patch/confirm"
+        ],
+        "sent_grant_version": "gv-a1b2c3d4e5f6-1",
+        "server_grant_version": "gv-a1b2c3d4e5f6-1",
+        "trip_renamed": true
+      },
+      "expected": {
+        "business_outcome": "business_request_accepted",
+        "http_status": 200,
+        "response": {
+          "ok": true
+        }
+      }
+    },
+    {
+      "id": "GV12_business_legacy_omitted_gv_200",
+      "description": "Legacy mobile client omitting X-Exchange-Grant-Version continues operating under original protocol.",
+      "input": {
+        "routes": [
+          "POST /exchange/expense-create",
+          "POST /exchange/receipt-lookup",
+          "GET /exchange/expense-snapshot",
+          "GET /exchange/itinerary-snapshot",
+          "POST /exchange/expense-patch/pull",
+          "POST /exchange/expense-patch/confirm"
+        ],
+        "sent_grant_version": null,
+        "server_grant_version": "gv-a1b2c3d4e5f6-1"
+      },
+      "expected": {
+        "business_outcome": "business_request_accepted",
+        "http_status": 200,
+        "response": {
+          "ok": true
+        }
+      }
+    },
+    {
+      "id": "GV13_exchange_not_enabled_precedes_invalid_version_headers_503",
+      "description": "When exchange is not enabled (--trip-db omitted), all 7 /exchange/* endpoints consistently return 503 exchange_not_enabled even if X-Exchange-Scope-Version or X-Exchange-Grant-Version is invalid.",
+      "input": {
+        "routes": [
+          "GET /exchange/scope",
+          "POST /exchange/expense-create",
+          "POST /exchange/receipt-lookup",
+          "GET /exchange/expense-snapshot",
+          "GET /exchange/itinerary-snapshot",
+          "POST /exchange/expense-patch/pull",
+          "POST /exchange/expense-patch/confirm"
+        ],
+        "exchange_enabled": false,
+        "scope_version_header": "0.1.0-candidate.9",
+        "sent_grant_version": "not-a-valid-gv"
+      },
+      "expected": {
+        "business_outcome": "rejected_exchange_not_enabled",
+        "http_status": 503,
+        "response": {
+          "ok": false,
+          "error": "exchange_not_enabled"
+        }
+      }
+    }
+  ]
+}

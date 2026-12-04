@@ -16,6 +16,7 @@ Transaction & checkpoint recovery design:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
 import json
@@ -26,6 +27,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -581,6 +583,24 @@ async def lookup_exchange_receipt(
     return {"ok": True, "state": "committed", "receipt": _format_receipt(row)}
 
 
+async def _commit_exchange_transaction(
+    conn: aiosqlite.Connection, on_committed: Callable[[], None] | None
+) -> None:
+    """Observe the SQLite worker's commit result even if the HTTP operation is cancelled."""
+    if on_committed is None:
+        await conn.commit()
+        return
+    commit = asyncio.create_task(conn.commit())
+    try:
+        await asyncio.shield(commit)
+    except asyncio.CancelledError:
+        # The worker can already be executing COMMIT. Wait before reporting its outcome.
+        await commit
+        on_committed()
+        raise
+    on_committed()
+
+
 async def receive_expense_create(
     store: SessionStore,
     raw_command: bytes,
@@ -592,6 +612,8 @@ async def receive_expense_create(
     on_after_commit_before_reply: Callable[[str], Any]
     | Callable[[str], Awaitable[Any]]
     | None = None,
+    on_tx_committed: Callable[[str], None] | None = None,
+    on_tx_rolled_back: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Receive one 0.1.0 expense.create command into an authorized trip branch atomically."""
     try:
@@ -806,10 +828,15 @@ async def receive_expense_create(
 
                     if on_before_commit is not None:
                         await _maybe_await(on_before_commit())
-                    await tx_conn.execute("COMMIT")
+                    await _commit_exchange_transaction(
+                        tx_conn,
+                        partial(on_tx_committed, new_version_id) if on_tx_committed else None,
+                    )
             except BaseException:
                 if tx_conn.in_transaction:
                     await tx_conn.execute("ROLLBACK")
+                    if on_tx_rolled_back is not None:
+                        on_tx_rolled_back()
                 raise
         finally:
             await tx_conn.close()

@@ -48,6 +48,11 @@ function fixture() {
     path.join(folder, "contracts/exchange-scope-candidate"),
     { recursive: true },
   );
+  cpSync(
+    path.join(root, "contracts/exchange-scope-candidate.2"),
+    path.join(folder, "contracts/exchange-scope-candidate.2"),
+    { recursive: true },
+  );
   const git = (...args) => execFileSync("git", args, { cwd: folder, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   git("init", "-q");
   git("config", "user.name", "Contract test");
@@ -288,5 +293,25 @@ test("corrupting exchange-scope-candidate rejected payload leakage or non-boolea
     const result = spawnSync(process.execPath, ["scripts/check-contracts.mjs"], { cwd: f.folder, encoding: "utf8" });
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /Rejected exchange scope must not include scope payload/);
+  } finally { f.close(); }
+});
+
+test("corrupting exchange-scope-candidate.2 A->B->A non-reuse invariant is rejected even if manifest updated", () => {
+  const f = fixture();
+  try {
+    const normPath = path.join(f.folder, "contracts/exchange-scope-candidate.2/normative-vectors.json");
+    const manifestPath = path.join(f.folder, "contracts/exchange-scope-candidate.2/manifest.json");
+    const norm = JSON.parse(readFileSync(normPath, "utf8"));
+    const gv01 = norm.scenarios.find((s) => s.id === "GV01_scope_v2_bj_main");
+    const gv04 = norm.scenarios.find((s) => s.id === "GV04_scope_v2_aba_non_reuse");
+    assert(gv01 && gv04, "GV01 and GV04 scenarios missing");
+    gv04.expected.response.scope = { ...gv01.expected.response.scope };
+    writeFileSync(normPath, JSON.stringify(norm, null, 2) + "\n");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    manifest.files["normative-vectors.json"] = createHash("sha256").update(readFileSync(normPath)).digest("hex");
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    const result = spawnSync(process.execPath, ["scripts/check-contracts.mjs"], { cwd: f.folder, encoding: "utf8" });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /A -> B -> A must never reuse old grant_version/);
   } finally { f.close(); }
 });

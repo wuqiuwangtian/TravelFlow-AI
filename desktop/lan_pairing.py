@@ -15,11 +15,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import hashlib
 import hmac
 import http.client
+import inspect
 import json
+import math
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -30,6 +34,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import closing, suppress
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -40,6 +45,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 FICTIONAL_EXPECTED_JSON = REPO_ROOT / "desktop" / "tests" / "fixtures" / "d1" / "expected.json"
 PROTOCOL_VERSION = "travelflow-lan-pairing/0-draft"
 DEFAULT_PAIRING_TTL_SECONDS = 120
+SCOPE_VERSION_V1 = "0.1.0-candidate.1"
+SCOPE_VERSION_V2 = "0.1.0-candidate.2"
+SUPPORTED_SCOPE_VERSIONS = frozenset({SCOPE_VERSION_V1, SCOPE_VERSION_V2})
+GRANT_VERSION_RE = re.compile(r"^gv-[0-9a-f]{12}-[1-9][0-9]*$")
 
 PAIRING_SCHEMA = """
 CREATE TABLE IF NOT EXISTS paired_devices (
@@ -49,6 +58,12 @@ CREATE TABLE IF NOT EXISTS paired_devices (
     status TEXT NOT NULL CHECK (status IN ('active', 'revoked')),
     paired_at TEXT NOT NULL,
     revoked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS grant_version_state (
+    paired_device_id TEXT PRIMARY KEY,
+    last_grant_seq INTEGER NOT NULL DEFAULT 0,
+    epoch_token TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS device_exchange_grants (
@@ -61,6 +76,7 @@ CREATE TABLE IF NOT EXISTS device_exchange_grants (
     can_lookup_receipt INTEGER NOT NULL DEFAULT 1,
     can_read_expense_snapshot INTEGER NOT NULL DEFAULT 0,
     can_read_itinerary_snapshot INTEGER NOT NULL DEFAULT 0,
+    grant_version TEXT NOT NULL DEFAULT '',
     granted_at TEXT NOT NULL
 );
 """
@@ -196,7 +212,54 @@ class PairingStore:
                     "ALTER TABLE device_exchange_grants "
                     "ADD COLUMN can_read_itinerary_snapshot INTEGER NOT NULL DEFAULT 0"
                 )
+            if "grant_version" not in cols:
+                db.execute(
+                    "ALTER TABLE device_exchange_grants "
+                    "ADD COLUMN grant_version TEXT NOT NULL DEFAULT ''"
+                )
+            # Backfill stable monotonic grant_version for any legacy rows missing one.
+            db.execute("BEGIN IMMEDIATE")
+            legacy_rows = db.execute(
+                "SELECT paired_device_id FROM device_exchange_grants WHERE grant_version = ''"
+            ).fetchall()
+            for legacy_row in legacy_rows:
+                gv = self._allocate_next_grant_version(db, str(legacy_row[0]))
+                db.execute(
+                    "UPDATE device_exchange_grants SET grant_version = ? "
+                    "WHERE paired_device_id = ? AND grant_version = ''",
+                    (gv, str(legacy_row[0])),
+                )
+            db.execute("COMMIT")
         _chmod_0600(self.db_path)
+
+    @staticmethod
+    def _allocate_next_grant_version(db: sqlite3.Connection, paired_device_id: str) -> str:
+        """Allocate a strictly monotonic per-device grant_version inside an open transaction.
+
+        grant_version_state is intentionally NOT cascaded on device_exchange_grants deletion so
+        A -> B -> A rebinds and revoke -> re-pair -> re-authorize cycles never reuse a version.
+        """
+        row = db.execute(
+            "SELECT last_grant_seq, epoch_token FROM grant_version_state "
+            "WHERE paired_device_id = ?",
+            (paired_device_id,),
+        ).fetchone()
+        if row is None:
+            epoch_token = secrets.token_hex(6)
+            next_seq = 1
+            db.execute(
+                "INSERT INTO grant_version_state(paired_device_id, last_grant_seq, epoch_token) "
+                "VALUES (?, ?, ?)",
+                (paired_device_id, next_seq, epoch_token),
+            )
+        else:
+            next_seq = int(row[0]) + 1
+            epoch_token = str(row[1])
+            db.execute(
+                "UPDATE grant_version_state SET last_grant_seq = ? WHERE paired_device_id = ?",
+                (next_seq, paired_device_id),
+            )
+        return f"gv-{epoch_token}-{next_seq}"
 
     def save_paired_device(self, device_id: str, device_name: str, token_sha256: str) -> None:
         now = datetime.now(UTC).isoformat()
@@ -281,12 +344,13 @@ class PairingStore:
             if dev is None or dev["status"] != "active":
                 db.execute("ROLLBACK")
                 return None
+            grant_version = self._allocate_next_grant_version(db, paired_device_id)
             db.execute(
                 "INSERT INTO device_exchange_grants("
                 "paired_device_id, dataset_id, source_device_id, travel_id, branch_id, "
                 "can_write, can_lookup_receipt, can_read_expense_snapshot, "
-                "can_read_itinerary_snapshot, granted_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "can_read_itinerary_snapshot, grant_version, granted_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(paired_device_id) DO UPDATE SET "
                 "dataset_id = excluded.dataset_id, "
                 "source_device_id = excluded.source_device_id, "
@@ -296,6 +360,7 @@ class PairingStore:
                 "can_lookup_receipt = excluded.can_lookup_receipt, "
                 "can_read_expense_snapshot = excluded.can_read_expense_snapshot, "
                 "can_read_itinerary_snapshot = excluded.can_read_itinerary_snapshot, "
+                "grant_version = excluded.grant_version, "
                 "granted_at = excluded.granted_at",
                 (
                     paired_device_id,
@@ -307,6 +372,7 @@ class PairingStore:
                     1 if can_lookup_receipt else 0,
                     1 if can_read_expense_snapshot else 0,
                     1 if can_read_itinerary_snapshot else 0,
+                    grant_version,
                     now,
                 ),
             )
@@ -325,19 +391,22 @@ class PairingStore:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("BEGIN IMMEDIATE")
-            cur = db.execute(
-                "UPDATE device_exchange_grants "
-                "SET can_read_expense_snapshot = ? "
-                "WHERE paired_device_id = ? "
-                "  AND EXISTS ("
-                "    SELECT 1 FROM paired_devices "
-                "    WHERE device_id = ? AND status = 'active'"
-                "  )",
-                (1 if allow else 0, paired_device_id, paired_device_id),
-            )
-            if cur.rowcount == 0:
+            exists = db.execute(
+                "SELECT 1 FROM device_exchange_grants g "
+                "JOIN paired_devices d ON d.device_id = g.paired_device_id "
+                "WHERE g.paired_device_id = ? AND d.status = 'active'",
+                (paired_device_id,),
+            ).fetchone()
+            if exists is None:
                 db.execute("ROLLBACK")
                 return None
+            grant_version = self._allocate_next_grant_version(db, paired_device_id)
+            db.execute(
+                "UPDATE device_exchange_grants "
+                "SET can_read_expense_snapshot = ?, grant_version = ? "
+                "WHERE paired_device_id = ?",
+                (1 if allow else 0, grant_version, paired_device_id),
+            )
             row = db.execute(
                 "SELECT * FROM device_exchange_grants WHERE paired_device_id = ?",
                 (paired_device_id,),
@@ -353,19 +422,22 @@ class PairingStore:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("BEGIN IMMEDIATE")
-            cur = db.execute(
-                "UPDATE device_exchange_grants "
-                "SET can_read_itinerary_snapshot = ? "
-                "WHERE paired_device_id = ? "
-                "  AND EXISTS ("
-                "    SELECT 1 FROM paired_devices "
-                "    WHERE device_id = ? AND status = 'active'"
-                "  )",
-                (1 if allow else 0, paired_device_id, paired_device_id),
-            )
-            if cur.rowcount == 0:
+            exists = db.execute(
+                "SELECT 1 FROM device_exchange_grants g "
+                "JOIN paired_devices d ON d.device_id = g.paired_device_id "
+                "WHERE g.paired_device_id = ? AND d.status = 'active'",
+                (paired_device_id,),
+            ).fetchone()
+            if exists is None:
                 db.execute("ROLLBACK")
                 return None
+            grant_version = self._allocate_next_grant_version(db, paired_device_id)
+            db.execute(
+                "UPDATE device_exchange_grants "
+                "SET can_read_itinerary_snapshot = ?, grant_version = ? "
+                "WHERE paired_device_id = ?",
+                (1 if allow else 0, grant_version, paired_device_id),
+            )
             row = db.execute(
                 "SELECT * FROM device_exchange_grants WHERE paired_device_id = ?",
                 (paired_device_id,),
@@ -404,10 +476,259 @@ class _DropReplyAfterCommit(Exception):
     """Internal signal to drop the HTTPS connection after atomic SQLite commit."""
 
 
+class StateDirAlreadyLocked(RuntimeError):
+    """Raised when another pairing server instance already holds the state_dir lock."""
+
+
+class ExchangeOperationTimeout(TimeoutError):
+    """Raised when an HTTP handler times out waiting for an in-flight async exchange tx."""
+
+
+class ExchangeOperationCancelled(RuntimeError):
+    """Raised when an in-flight async exchange tx is cancelled during graceful shutdown."""
+
+
+class ExchangeBridgeClosing(RuntimeError):
+    """Raised when a new exchange op arrives after bridge shutdown has closed intake."""
+
+
+class DeviceExchangeBusy(TimeoutError):
+    """Raised when waiting for a device's exclusive exchange gate times out."""
+
+
+def _parse_positive_float_env(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(val) or val <= 0:
+        return default
+    return val
+
+
+def _build_env_before_commit_hook() -> Callable[[str], Awaitable[None]] | None:
+    """Optional test-only async file-gate pre-commit pause hook for subprocess verification."""
+    raw_dir = os.environ.get("TRAVELFLOW_TEST_EXCHANGE_PAUSE_DIR", "").strip()
+    if not raw_dir:
+        return None
+    pause_dir = Path(raw_dir)
+    if pause_dir.is_symlink() or not pause_dir.is_dir():
+        return None
+
+    async def _file_gate_hook(kind: str) -> None:
+        arm_path = pause_dir / "arm.json"
+        if arm_path.is_symlink() or not arm_path.is_file():
+            return
+        try:
+            arm_cfg = json.loads(arm_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        expected_kind = arm_cfg.get("kind") if isinstance(arm_cfg, dict) else None
+        if expected_kind not in ("*", kind):
+            return
+        with suppress(FileNotFoundError):
+            arm_path.unlink()
+        entered_path = pause_dir / "entered.json"
+        if not entered_path.is_symlink():
+            entered_path.write_text(
+                json.dumps(
+                    {"kind": kind, "pid": os.getpid(), "ts": time.time()},
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        release_path = pause_dir / "release.flag"
+        try:
+            while not release_path.exists():
+                await asyncio.sleep(0.02)
+        except asyncio.CancelledError:
+            cancelled_path = pause_dir / "cancelled.json"
+            if not cancelled_path.is_symlink():
+                with suppress(OSError):
+                    cancelled_path.write_text(
+                        json.dumps(
+                            {"kind": kind, "pid": os.getpid(), "ts": time.time()},
+                            ensure_ascii=False,
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
+            raise
+        released_path = pause_dir / "released.json"
+        if not released_path.is_symlink():
+            with suppress(OSError):
+                released_path.write_text(
+                    json.dumps(
+                        {"kind": kind, "pid": os.getpid(), "ts": time.time()},
+                        ensure_ascii=False,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+
+    return _file_gate_hook
+
+
+class _StateDirLock:
+    """Cross-process exclusive non-blocking lock guarding one pairing state directory."""
+
+    def __init__(self, lock_path: Path) -> None:
+        self.lock_path = lock_path
+        self._handle: Any = None
+
+    def acquire(self) -> None:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.lock_path.is_symlink():
+            raise StateDirAlreadyLocked(f"配对状态目录锁路径不能是符号链接：{self.lock_path}")
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(self.lock_path, flags, 0o600)
+        except OSError as exc:
+            raise StateDirAlreadyLocked(
+                f"无法打开配对状态目录锁文件：{self.lock_path} ({exc})"
+            ) from exc
+        try:
+            handle = os.fdopen(fd, "r+b")
+        except BaseException:
+            os.close(fd)
+            raise
+        try:
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                if os.fstat(handle.fileno()).st_size == 0:
+                    handle.write(b"0")
+                    handle.flush()
+                handle.seek(0)
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError as exc:
+                    raise StateDirAlreadyLocked(
+                        f"配对状态目录已有正在运行的同步服务实例：{self.lock_path.parent}"
+                    ) from exc
+            else:
+                import fcntl
+
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise StateDirAlreadyLocked(
+                        f"配对状态目录已有正在运行的同步服务实例：{self.lock_path.parent}"
+                    ) from exc
+            _chmod_0600(self.lock_path)
+            self._handle = handle
+        except BaseException:
+            handle.close()
+            raise
+
+    def release(self) -> None:
+        handle = self._handle
+        if handle is None:
+            return
+        self._handle = None
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                with suppress(OSError):
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                with suppress(OSError):
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+        finally:
+            handle.close()
+
+    def is_held(self) -> bool:
+        return self._handle is not None
+
+
+class _DeviceExchangeGate:
+    """Thread-agnostic per-device exclusive lease serializing business tx and grant mutations.
+
+    A lease acquired by a LAN HTTP thread is transferred to the async business coroutine on
+    the bridge event loop and is ONLY released inside the coroutine's ``finally:`` block after
+    its SQLite transaction has actually committed or rolled back. Even if the HTTP thread
+    times out waiting for the future, no rebind or revoke can complete prematurely.
+    """
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._conds: dict[str, threading.Condition] = {}
+        self._idle_cond = threading.Condition(self._guard)
+        self._busy: dict[str, bool] = {}
+
+    def _get_cond(self, device_id: str) -> threading.Condition:
+        cond = self._conds.get(device_id)
+        if cond is None:
+            cond = threading.Condition(self._guard)
+            self._conds[device_id] = cond
+        return cond
+
+    def acquire(self, device_id: str, *, timeout: float | None = None) -> bool:
+        with self._guard:
+            cond = self._get_cond(device_id)
+            if not self._busy.get(device_id, False):
+                self._busy[device_id] = True
+                return True
+            deadline = None if timeout is None else (time.monotonic() + max(0.0, timeout))
+            while self._busy.get(device_id, False):
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    cond.wait(timeout=remaining)
+                else:
+                    cond.wait()
+            self._busy[device_id] = True
+            return True
+
+    def release(self, device_id: str) -> None:
+        with self._guard:
+            cond = self._get_cond(device_id)
+            self._busy[device_id] = False
+            cond.notify(1)
+            if not any(self._busy.values()):
+                self._idle_cond.notify_all()
+
+    def active_devices(self) -> list[str]:
+        with self._guard:
+            return sorted(dev for dev, busy in self._busy.items() if busy)
+
+    def wait_all_idle(self, *, timeout: float | None = None) -> bool:
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, timeout))
+        with self._guard:
+            while any(self._busy.values()):
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    self._idle_cond.wait(timeout=remaining)
+                else:
+                    self._idle_cond.wait()
+            return True
+
+
 class _TripExchangeBridge:
     """Async bridge executing real 0.1.0 receive/lookup against an isolated handoff trip DB."""
 
-    def __init__(self, trip_db: Path) -> None:
+    def __init__(
+        self,
+        trip_db: Path,
+        *,
+        op_timeout: float = 30.0,
+        shutdown_drain_timeout: float = 5.0,
+        cancel_wait_timeout: float = 10.0,
+        before_commit_hook: Callable[[str], Any] | None = None,
+        after_commit_hook: Callable[[str, str], Any] | None = None,
+    ) -> None:
         backend_root = REPO_ROOT / "backend"
         scripts_root = backend_root / "scripts"
         for p in (str(backend_root), str(scripts_root)):
@@ -421,6 +742,11 @@ class _TripExchangeBridge:
         )
 
         self.trip_db = _validate_handoff_database(trip_db)
+        self.op_timeout = float(op_timeout)
+        self.shutdown_drain_timeout = max(0.0, float(shutdown_drain_timeout))
+        self.cancel_wait_timeout = max(0.05, float(cancel_wait_timeout))
+        self.before_commit_hook = before_commit_hook
+        self.after_commit_hook = after_commit_hook
         self._noop_llm_cls = _OfflineNoopLLM
         self._noop_search_cls = _OfflineNoopSearch
         self._loop = asyncio.new_event_loop()
@@ -430,9 +756,157 @@ class _TripExchangeBridge:
         self._store: Any = None
         self._cp_cm: Any = None
         self._graph: Any = None
+        self._submit_lock = threading.Lock()
+        self._closing = False
+        self._closed = False
+        self._inflight: dict[asyncio.Task[Any], dict[str, Any]] = {}
+        self._cancel_requested: set[asyncio.Task[Any]] = set()
+        self._outcomes: list[dict[str, Any]] = []
+        self.last_shutdown_summary: dict[str, Any] | None = None
         self._fault_lock = threading.Lock()
         self._fault_once: str | None = None
         asyncio.run_coroutine_threadsafe(self._open(), self._loop).result(timeout=15.0)
+
+    def has_inflight(self) -> bool:
+        return bool(self._inflight)
+
+    def is_loop_closed(self) -> bool:
+        return self._loop.is_closed()
+
+    def current_summary(self) -> dict[str, Any]:
+        return {
+            "completed": [],
+            "cancelled_tasks": [],
+            "cancelled_rolled_back": [],
+            "cancelled_after_commit": [],
+            "cancelled_no_tx": [],
+            "rolled_back_transactions": [],
+            "failed": [],
+            "outcomes": list(self._outcomes),
+            "inflight_remaining": len(self._inflight),
+            "in_transaction": bool(self._conn is not None and self._conn.in_transaction),
+        }
+
+    async def _invoke_before_commit_hook(self, kind: str) -> None:
+        hook = self.before_commit_hook
+        if hook is None:
+            return
+        if inspect.iscoroutinefunction(hook):
+            await hook(kind)
+            return
+        res = await asyncio.to_thread(hook, kind)
+        if inspect.isawaitable(res):
+            await res
+
+    async def _invoke_after_commit_hook(self, kind: str, version_id: str) -> None:
+        hook = self.after_commit_hook
+        if hook is None:
+            return
+        if inspect.iscoroutinefunction(hook):
+            await hook(kind, version_id)
+            return
+        res = await asyncio.to_thread(hook, kind, version_id)
+        if inspect.isawaitable(res):
+            await res
+
+    def _run_with_lease(
+        self,
+        coro_factory: Callable[[], Awaitable[dict[str, Any]]],
+        *,
+        kind: str = "exchange_op",
+        tx_tracker: dict[str, Any] | None = None,
+        on_complete: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Run an async exchange op, releasing ``on_complete`` strictly AFTER tx commit/rollback."""
+        tracker = (
+            tx_tracker
+            if tx_tracker is not None
+            else {"tx_status": "none", "version_id": None, "checkpoint_updated": False}
+        )
+
+        async def _wrapped() -> dict[str, Any]:
+            task = asyncio.current_task()
+            if task is not None:
+                self._inflight[task] = {"kind": kind, "tx_tracker": tracker}
+            try:
+                res = await coro_factory()
+                entry: dict[str, Any] = {
+                    "kind": kind,
+                    "task_status": "completed",
+                    "tx_status": str(tracker.get("tx_status", "none")),
+                    "outcome": "completed",
+                    "ok": bool(res.get("ok")),
+                    "checkpoint_updated": bool(tracker.get("checkpoint_updated", False)),
+                }
+                if tracker.get("version_id") is not None:
+                    entry["version_id"] = tracker["version_id"]
+                self._outcomes.append(entry)
+                return res
+            except asyncio.CancelledError:
+                tx_status = str(tracker.get("tx_status", "none"))
+                if tx_status == "committed":
+                    outcome = "cancelled_after_commit"
+                elif tx_status == "rolled_back":
+                    outcome = "cancelled_rolled_back"
+                else:
+                    outcome = "cancelled_no_tx"
+                entry = {
+                    "kind": kind,
+                    "task_status": "cancelled",
+                    "tx_status": tx_status,
+                    "outcome": outcome,
+                    "checkpoint_updated": bool(tracker.get("checkpoint_updated", False)),
+                }
+                if tracker.get("version_id") is not None:
+                    entry["version_id"] = tracker["version_id"]
+                self._outcomes.append(entry)
+                raise
+            except BaseException as exc:
+                tx_status = str(tracker.get("tx_status", "none"))
+                if tx_status == "committed":
+                    outcome = "failed_after_commit"
+                elif tx_status == "rolled_back":
+                    outcome = "failed_rolled_back"
+                else:
+                    outcome = "failed"
+                entry = {
+                    "kind": kind,
+                    "task_status": "failed",
+                    "tx_status": tx_status,
+                    "outcome": outcome,
+                    "error": type(exc).__name__,
+                    "checkpoint_updated": bool(tracker.get("checkpoint_updated", False)),
+                }
+                if tracker.get("version_id") is not None:
+                    entry["version_id"] = tracker["version_id"]
+                self._outcomes.append(entry)
+                raise
+            finally:
+                if task is not None:
+                    self._inflight.pop(task, None)
+                    self._cancel_requested.discard(task)
+                if on_complete is not None:
+                    on_complete()
+
+        with self._submit_lock:
+            if self._closing or self._closed:
+                if on_complete is not None:
+                    on_complete()
+                raise ExchangeBridgeClosing("exchange bridge is shutting down")
+            try:
+                fut = asyncio.run_coroutine_threadsafe(_wrapped(), self._loop)
+            except BaseException:
+                if on_complete is not None:
+                    on_complete()
+                raise
+        try:
+            return fut.result(timeout=self.op_timeout)
+        except TimeoutError as exc:
+            raise ExchangeOperationTimeout("exchange operation timed out") from exc
+        except concurrent.futures.CancelledError as exc:
+            raise ExchangeOperationCancelled(
+                "exchange operation cancelled during graceful shutdown"
+            ) from exc
 
     async def _open(self) -> None:
         from app.agents.checkpoint import open_checkpointer  # type: ignore[import-not-found]
@@ -453,19 +927,122 @@ class _TripExchangeBridge:
             checkpointer=checkpointer,
         )
 
-    async def _close(self) -> None:
+    async def _drain_inflight(
+        self, *, grace_timeout: float, cancel_timeout: float
+    ) -> dict[str, Any]:
+        pending = [t for t in list(self._inflight) if not t.done()]
+        completed_during_drain: list[str] = []
+        cancelled_tasks: list[str] = []
+        cancelled_rolled_back: list[str] = []
+        cancelled_after_commit: list[str] = []
+        cancelled_no_tx: list[str] = []
+        rolled_back_transactions: list[str] = []
+        failed_during_drain: list[str] = []
+
+        def _classify(task: asyncio.Task[Any], meta: dict[str, Any]) -> None:
+            kind = str(meta.get("kind", "exchange_op"))
+            tracker = meta.get("tx_tracker") or {}
+            tx_status = str(tracker.get("tx_status", "none"))
+            if tx_status == "rolled_back":
+                rolled_back_transactions.append(kind)
+            if task.cancelled():
+                cancelled_tasks.append(kind)
+                if tx_status == "committed":
+                    cancelled_after_commit.append(kind)
+                elif tx_status == "rolled_back":
+                    cancelled_rolled_back.append(kind)
+                else:
+                    cancelled_no_tx.append(kind)
+            elif task.exception() is not None:
+                failed_during_drain.append(kind)
+            else:
+                completed_during_drain.append(kind)
+
+        if pending:
+            task_meta = {
+                t: self._inflight.get(t, {"kind": "exchange_op", "tx_tracker": {}}) for t in pending
+            }
+            done, not_done = await asyncio.wait(pending, timeout=max(0.0, grace_timeout))
+            for t in done:
+                _classify(t, task_meta[t])
+            if not_done:
+                for t in not_done:
+                    if t not in self._cancel_requested:
+                        self._cancel_requested.add(t)
+                        t.cancel()
+                done2, still_not_done = await asyncio.wait(
+                    not_done, timeout=max(0.05, cancel_timeout)
+                )
+                for t in done2:
+                    _classify(t, task_meta[t])
+                if still_not_done:
+                    raise RuntimeError(
+                        f"{len(still_not_done)} in-flight exchange task(s) did not terminate "
+                        "after cancellation"
+                    )
+        if self._conn is not None and self._conn.in_transaction:
+            await self._conn.execute("ROLLBACK")
+        return {
+            "completed": completed_during_drain,
+            "cancelled_tasks": cancelled_tasks,
+            "cancelled_rolled_back": cancelled_rolled_back,
+            "cancelled_after_commit": cancelled_after_commit,
+            "cancelled_no_tx": cancelled_no_tx,
+            "rolled_back_transactions": rolled_back_transactions,
+            "failed": failed_during_drain,
+            "outcomes": list(self._outcomes),
+            "inflight_remaining": len(self._inflight),
+            "in_transaction": bool(self._conn is not None and self._conn.in_transaction),
+        }
+
+    def drain_inflight(
+        self, *, grace_timeout: float | None = None, cancel_timeout: float | None = None
+    ) -> dict[str, Any]:
+        grace = self.shutdown_drain_timeout if grace_timeout is None else max(0.0, grace_timeout)
+        cancel_wait = (
+            self.cancel_wait_timeout if cancel_timeout is None else max(0.05, cancel_timeout)
+        )
+        return asyncio.run_coroutine_threadsafe(
+            self._drain_inflight(grace_timeout=grace, cancel_timeout=cancel_wait), self._loop
+        ).result(timeout=grace + cancel_wait + 10.0)
+
+    async def _close(self) -> dict[str, Any]:
+        summary = await self._drain_inflight(
+            grace_timeout=0.0, cancel_timeout=self.cancel_wait_timeout
+        )
+        if self._inflight:
+            raise RuntimeError(
+                f"exchange bridge still has {len(self._inflight)} in-flight task(s) before close"
+            )
         if self._cp_cm is not None:
             await self._cp_cm.__aexit__(None, None, None)
+            self._cp_cm = None
         if self._conn is not None:
+            if self._conn.in_transaction:
+                await self._conn.execute("ROLLBACK")
             await self._conn.close()
+            self._conn = None
+        summary["in_transaction"] = False
+        summary["inflight_remaining"] = len(self._inflight)
+        return summary
 
-    def close(self) -> None:
-        try:
-            asyncio.run_coroutine_threadsafe(self._close(), self._loop).result(timeout=10.0)
-        finally:
-            self._loop.call_soon_threadsafe(self._loop.stop)
-            self._thread.join(timeout=2.0)
-            self._loop.close()
+    def close(self) -> dict[str, Any]:
+        with self._submit_lock:
+            if self._closed:
+                return self.last_shutdown_summary or {}
+            self._closing = True
+        summary = asyncio.run_coroutine_threadsafe(self._close(), self._loop).result(
+            timeout=self.cancel_wait_timeout + 15.0
+        )
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join(timeout=10.0)
+        if self._thread.is_alive():
+            raise RuntimeError("exchange bridge event loop thread did not exit before close")
+        self._loop.close()
+        with self._submit_lock:
+            self._closed = True
+            self.last_shutdown_summary = summary
+        return summary
 
     def arm_fault_once(self, fault: str | None) -> None:
         with self._fault_lock:
@@ -477,7 +1054,13 @@ class _TripExchangeBridge:
             self._fault_once = None
             return fault
 
-    def receive_expense_create(self, raw_bytes: bytes, grant: dict[str, Any]) -> dict[str, Any]:
+    def receive_expense_create(
+        self,
+        raw_bytes: bytes,
+        grant: dict[str, Any],
+        *,
+        on_complete: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
         from app.services.exchange_receive import (  # type: ignore[import-not-found]
             ExchangeReceiveScope,
             receive_expense_create,
@@ -491,22 +1074,61 @@ class _TripExchangeBridge:
             can_lookup_receipt=bool(grant["can_lookup_receipt"]),
         )
         fault = self._consume_fault()
+        tx_tracker: dict[str, Any] = {
+            "tx_status": "none",
+            "version_id": None,
+            "checkpoint_updated": False,
+        }
 
-        def _drop_reply(_version_id: str) -> None:
-            raise _DropReplyAfterCommit("simulated HTTPS reply loss after commit")
+        def _mark_committed(version_id: str) -> None:
+            tx_tracker["tx_status"] = "committed"
+            tx_tracker["version_id"] = version_id
 
-        coro = receive_expense_create(
-            self._store,
-            raw_bytes,
-            scope=scope,
-            graph=self._graph,
-            on_after_commit_before_reply=_drop_reply
-            if fault == "after_commit_before_reply"
-            else None,
+        def _mark_rolled_back() -> None:
+            tx_tracker["tx_status"] = "rolled_back"
+
+        async def _after_commit(version_id: str) -> None:
+            tx_tracker["tx_status"] = "committed"
+            tx_tracker["version_id"] = version_id
+            if self.after_commit_hook is not None:
+                await self._invoke_after_commit_hook("expense_create_after_commit", version_id)
+            if fault == "after_commit_before_reply":
+                raise _DropReplyAfterCommit("simulated HTTPS reply loss after commit")
+
+        async def _op() -> dict[str, Any]:
+            res = await receive_expense_create(
+                self._store,
+                raw_bytes,
+                scope=scope,
+                graph=self._graph,
+                on_before_commit=(
+                    (lambda: self._invoke_before_commit_hook("expense_create"))
+                    if self.before_commit_hook is not None
+                    else None
+                ),
+                on_after_commit_before_reply=(
+                    _after_commit
+                    if (self.after_commit_hook is not None or fault == "after_commit_before_reply")
+                    else None
+                ),
+                on_tx_committed=_mark_committed,
+                on_tx_rolled_back=_mark_rolled_back,
+            )
+            if res.get("ok") and res.get("state") == "committed":
+                tx_tracker["checkpoint_updated"] = True
+            return res
+
+        return self._run_with_lease(
+            _op, kind="expense_create", tx_tracker=tx_tracker, on_complete=on_complete
         )
-        return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=30.0)
 
-    def lookup_receipt(self, raw_bytes: bytes, grant: dict[str, Any]) -> dict[str, Any]:
+    def lookup_receipt(
+        self,
+        raw_bytes: bytes,
+        grant: dict[str, Any],
+        *,
+        on_complete: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
         from app.services.exchange_receive import (  # type: ignore[import-not-found]
             ExchangeReceiveScope,
             lookup_exchange_receipt,
@@ -519,61 +1141,111 @@ class _TripExchangeBridge:
             can_write=bool(grant["can_write"]),
             can_lookup_receipt=bool(grant["can_lookup_receipt"]),
         )
-        coro = lookup_exchange_receipt(self._store, raw_bytes, scope=scope)
-        return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=30.0)
 
-    def read_expense_snapshot(self, grant: dict[str, Any]) -> dict[str, Any]:
+        async def _op() -> dict[str, Any]:
+            if self.before_commit_hook is not None:
+                await self._invoke_before_commit_hook("receipt_lookup")
+            return await lookup_exchange_receipt(self._store, raw_bytes, scope=scope)
+
+        return self._run_with_lease(_op, kind="receipt_lookup", on_complete=on_complete)
+
+    def read_expense_snapshot(
+        self,
+        grant: dict[str, Any],
+        *,
+        on_complete: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
         """Read a consistent point-in-time read-only expense snapshot for this grant's branch."""
         from app.services.exchange_snapshot import (  # type: ignore[import-not-found]
             read_authorized_expense_snapshot,
         )
 
-        coro = read_authorized_expense_snapshot(
-            self._store,
-            dataset_id=str(grant["dataset_id"]),
-            travel_id=str(grant["travel_id"]),
-            branch_id=str(grant["branch_id"]),
-            requesting_source_device_id=str(grant["source_device_id"]),
-        )
-        return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=30.0)
+        async def _op() -> dict[str, Any]:
+            if self.before_commit_hook is not None:
+                await self._invoke_before_commit_hook("expense_snapshot")
+            return await read_authorized_expense_snapshot(
+                self._store,
+                dataset_id=str(grant["dataset_id"]),
+                travel_id=str(grant["travel_id"]),
+                branch_id=str(grant["branch_id"]),
+                requesting_source_device_id=str(grant["source_device_id"]),
+            )
 
-    def read_itinerary_snapshot(self, grant: dict[str, Any]) -> dict[str, Any]:
+        return self._run_with_lease(_op, kind="expense_snapshot", on_complete=on_complete)
+
+    def read_itinerary_snapshot(
+        self,
+        grant: dict[str, Any],
+        *,
+        on_complete: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
         """Read a consistent point-in-time day-by-day read-only itinerary snapshot."""
         from app.services.itinerary_snapshot import (  # type: ignore[import-not-found]
             read_authorized_itinerary_snapshot,
         )
 
-        coro = read_authorized_itinerary_snapshot(
-            self._store,
-            dataset_id=str(grant["dataset_id"]),
-            travel_id=str(grant["travel_id"]),
-            branch_id=str(grant["branch_id"]),
-        )
-        return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=30.0)
+        async def _op() -> dict[str, Any]:
+            if self.before_commit_hook is not None:
+                await self._invoke_before_commit_hook("itinerary_snapshot")
+            return await read_authorized_itinerary_snapshot(
+                self._store,
+                dataset_id=str(grant["dataset_id"]),
+                travel_id=str(grant["travel_id"]),
+                branch_id=str(grant["branch_id"]),
+            )
 
-    def read_exchange_scope(self, grant: dict[str, Any]) -> dict[str, Any]:
+        return self._run_with_lease(_op, kind="itinerary_snapshot", on_complete=on_complete)
+
+    def read_exchange_scope(
+        self,
+        grant: dict[str, Any],
+        *,
+        contract_version: str = SCOPE_VERSION_V1,
+        on_complete: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
         """Read the authoritative read-only authorization scope bound to this device's grant."""
         from app.services.exchange_scope import (  # type: ignore[import-not-found]
             read_authorized_exchange_scope,
         )
 
-        coro = read_authorized_exchange_scope(
-            self.trip_db,
-            paired_device_id=str(grant["paired_device_id"]),
-            source_device_id=str(grant["source_device_id"]),
-            dataset_id=str(grant["dataset_id"]),
-            travel_id=str(grant["travel_id"]),
-            branch_id=str(grant["branch_id"]),
-            can_write=bool(grant.get("can_write")),
-            can_lookup_receipt=bool(grant.get("can_lookup_receipt")),
-            can_read_expense_snapshot=bool(grant.get("can_read_expense_snapshot")),
-            can_read_itinerary_snapshot=bool(grant.get("can_read_itinerary_snapshot")),
-        )
-        return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=30.0)
+        async def _op() -> dict[str, Any]:
+            return await read_authorized_exchange_scope(
+                self.trip_db,
+                paired_device_id=str(grant["paired_device_id"]),
+                source_device_id=str(grant["source_device_id"]),
+                dataset_id=str(grant["dataset_id"]),
+                travel_id=str(grant["travel_id"]),
+                branch_id=str(grant["branch_id"]),
+                can_write=bool(grant.get("can_write")),
+                can_lookup_receipt=bool(grant.get("can_lookup_receipt")),
+                can_read_expense_snapshot=bool(grant.get("can_read_expense_snapshot")),
+                can_read_itinerary_snapshot=bool(grant.get("can_read_itinerary_snapshot")),
+                contract_version=contract_version,
+                grant_version=str(grant.get("grant_version") or ""),
+            )
 
-    def pull_outbound_patches(self, grant: dict[str, Any]) -> dict[str, Any]:
+        return self._run_with_lease(_op, kind="exchange_scope", on_complete=on_complete)
+
+    def pull_outbound_patches(
+        self,
+        grant: dict[str, Any],
+        *,
+        on_complete: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
         """Prepare & return pending expense.patch raw commands owned by this grant's device."""
         fault = self._consume_fault()
+        tx_tracker: dict[str, Any] = {
+            "tx_status": "none",
+            "version_id": None,
+            "checkpoint_updated": False,
+        }
+
+        def _mark_pull_committed() -> None:
+            tx_tracker["tx_status"] = "committed"
+
+        def _mark_pull_rolled_back() -> None:
+            if tx_tracker["tx_status"] != "committed":
+                tx_tracker["tx_status"] = "rolled_back"
 
         async def _pull() -> dict[str, Any]:
             from app.services.exchange_outbox import (  # type: ignore[import-not-found]
@@ -596,6 +1268,8 @@ class _TripExchangeBridge:
                 ),
             )
             rows = await cur.fetchall()
+            if self.before_commit_hook is not None:
+                await self._invoke_before_commit_hook("patch_pull")
             items: list[dict[str, Any]] = []
             for row in rows:
                 if not await outbound_patch_matches_grant(self._store._conn, row, grant):
@@ -605,6 +1279,8 @@ class _TripExchangeBridge:
                     dataset_id=str(row["dataset_id"]),
                     source_device_id=str(row["source_device_id"]),
                     operation_id=str(row["operation_id"]),
+                    on_tx_committed=_mark_pull_committed,
+                    on_tx_rolled_back=_mark_pull_rolled_back,
                 )
                 if prep.get("ok") and not prep.get("already_confirmed"):
                     rec = prep["record"]
@@ -626,15 +1302,23 @@ class _TripExchangeBridge:
                 raise _DropReplyAfterCommit("simulated HTTPS reply loss after pull prepare")
             return {"ok": True, "items": items}
 
-        return asyncio.run_coroutine_threadsafe(_pull(), self._loop).result(timeout=30.0)
+        return self._run_with_lease(
+            _pull, kind="patch_pull", tx_tracker=tx_tracker, on_complete=on_complete
+        )
 
     def confirm_outbound_patch(
-        self, raw_response: dict[str, Any], grant: dict[str, Any]
+        self,
+        raw_response: dict[str, Any],
+        grant: dict[str, Any],
+        *,
+        on_complete: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Verify grant ownership, then confirm outbound patch via consume_outbound_receipt."""
         receipt = raw_response.get("receipt") if isinstance(raw_response, dict) else None
         op = receipt.get("operation") if isinstance(receipt, dict) else None
         if not isinstance(op, dict):
+            if on_complete is not None:
+                on_complete()
             return {"ok": False, "error": "invalid_response", "confirmed": False}
         dataset_id = op.get("dataset_id")
         source_device_id = op.get("source_device_id")
@@ -643,9 +1327,22 @@ class _TripExchangeBridge:
             isinstance(v, str) and 1 <= len(v) <= 256
             for v in (dataset_id, source_device_id, operation_id)
         ):
+            if on_complete is not None:
+                on_complete()
             return {"ok": False, "error": "invalid_response", "confirmed": False}
         assert isinstance(dataset_id, str) and isinstance(source_device_id, str)
         assert isinstance(operation_id, str)
+        tx_tracker: dict[str, Any] = {
+            "tx_status": "none",
+            "version_id": None,
+            "checkpoint_updated": False,
+        }
+
+        def _mark_confirm_committed() -> None:
+            tx_tracker["tx_status"] = "committed"
+
+        def _mark_confirm_rolled_back() -> None:
+            tx_tracker["tx_status"] = "rolled_back"
 
         async def _confirm() -> dict[str, Any]:
             from app.services.exchange_outbox import (  # type: ignore[import-not-found]
@@ -665,29 +1362,122 @@ class _TripExchangeBridge:
             row = await cur.fetchone()
             if row is None or not await outbound_patch_matches_grant(self._store._conn, row, grant):
                 return {"ok": False, "error": "unauthorized", "confirmed": False}
-
+            if self.before_commit_hook is not None:
+                await self._invoke_before_commit_hook("patch_confirm")
             return await consume_outbound_receipt(
                 self._store,
                 dataset_id=dataset_id,
                 source_device_id=source_device_id,
                 operation_id=operation_id,
                 raw_response=raw_response,
+                on_tx_committed=_mark_confirm_committed,
+                on_tx_rolled_back=_mark_confirm_rolled_back,
             )
 
-        return asyncio.run_coroutine_threadsafe(_confirm(), self._loop).result(timeout=30.0)
+        return self._run_with_lease(
+            _confirm, kind="patch_confirm", tx_tracker=tx_tracker, on_complete=on_complete
+        )
 
 
 class PairingCoordinator:
     """In-memory state machine for time-limited pairing sessions + persistent SQLite store."""
 
-    def __init__(self, store: PairingStore, cert_sha256: str) -> None:
+    def __init__(
+        self,
+        store: PairingStore,
+        cert_sha256: str,
+        *,
+        request_lock_timeout: float = 30.0,
+        control_lock_timeout: float = 30.0,
+        mutation_hook: Callable[[str, str], None] | None = None,
+    ) -> None:
         self.store = store
         self.cert_sha256 = cert_sha256
         self.fictional_trip = _load_fictional_trip()
+        self.request_lock_timeout = float(request_lock_timeout)
+        self.control_lock_timeout = float(control_lock_timeout)
+        self.mutation_hook = mutation_hook
         self._lock = threading.Lock()
+        self._device_gate = _DeviceExchangeGate()
         self._sessions: dict[str, dict[str, Any]] = {}
         self._requests: dict[str, dict[str, Any]] = {}
         self._observed_source_devices: dict[str, dict[str, Any]] = {}
+
+    def acquire_device_gate(self, device_id: str, *, timeout: float | None = None) -> bool:
+        """Acquire exclusive per-device gate serializing business tx with grant mutations."""
+        return self._device_gate.acquire(device_id, timeout=timeout)
+
+    def release_device_gate(self, device_id: str) -> None:
+        """Release exclusive per-device gate (callable from any thread / event loop)."""
+        self._device_gate.release(device_id)
+
+    def active_exchange_devices(self) -> list[str]:
+        """Return device IDs currently holding the per-device exclusive gate."""
+        return self._device_gate.active_devices()
+
+    def wait_exchange_idle(self, *, timeout: float | None = None) -> bool:
+        """Wait until no device holds the per-device exclusive gate."""
+        return self._device_gate.wait_all_idle(timeout=timeout)
+
+    def bind_exchange_grant(
+        self,
+        *,
+        paired_device_id: str,
+        dataset_id: str,
+        source_device_id: str,
+        travel_id: str,
+        branch_id: str,
+        can_write: bool = True,
+        can_lookup_receipt: bool = True,
+        can_read_expense_snapshot: bool = False,
+        can_read_itinerary_snapshot: bool = False,
+    ) -> dict[str, Any] | None:
+        """Atomically rebind a device grant serialized against in-flight exchange tx."""
+        if not self._device_gate.acquire(paired_device_id, timeout=self.control_lock_timeout):
+            raise DeviceExchangeBusy("device has an in-flight exchange transaction")
+        try:
+            result = self.store.bind_exchange_grant(
+                paired_device_id=paired_device_id,
+                dataset_id=dataset_id,
+                source_device_id=source_device_id,
+                travel_id=travel_id,
+                branch_id=branch_id,
+                can_write=can_write,
+                can_lookup_receipt=can_lookup_receipt,
+                can_read_expense_snapshot=can_read_expense_snapshot,
+                can_read_itinerary_snapshot=can_read_itinerary_snapshot,
+            )
+            if self.mutation_hook is not None:
+                self.mutation_hook("bind_exchange", paired_device_id)
+            return result
+        finally:
+            self._device_gate.release(paired_device_id)
+
+    def set_snapshot_read_permission(
+        self, paired_device_id: str, *, allow: bool
+    ) -> dict[str, Any] | None:
+        if not self._device_gate.acquire(paired_device_id, timeout=self.control_lock_timeout):
+            raise DeviceExchangeBusy("device has an in-flight exchange transaction")
+        try:
+            result = self.store.set_snapshot_read_permission(paired_device_id, allow=allow)
+            if self.mutation_hook is not None:
+                self.mutation_hook("snapshot_permission", paired_device_id)
+            return result
+        finally:
+            self._device_gate.release(paired_device_id)
+
+    def set_itinerary_snapshot_permission(
+        self, paired_device_id: str, *, allow: bool
+    ) -> dict[str, Any] | None:
+        if not self._device_gate.acquire(paired_device_id, timeout=self.control_lock_timeout):
+            raise DeviceExchangeBusy("device has an in-flight exchange transaction")
+        try:
+            result = self.store.set_itinerary_snapshot_permission(paired_device_id, allow=allow)
+            if self.mutation_hook is not None:
+                self.mutation_hook("itinerary_snapshot_permission", paired_device_id)
+            return result
+        finally:
+            self._device_gate.release(paired_device_id)
 
     def open_pairing_session(
         self, ttl_seconds: int = DEFAULT_PAIRING_TTL_SECONDS
@@ -797,19 +1587,27 @@ class PairingCoordinator:
 
     def revoke_device(self, device_id: str) -> bool:
         """Revoke active paired credential AND invalidate any in-flight requests for device_id."""
-        invalidated_pending = False
-        with self._lock:
-            # Serialize persistent revocation and pending-request invalidation with claim.
-            revoked_active = self.store.revoke_device(device_id)
-            self._observed_source_devices.pop(device_id, None)
-            for req in self._requests.values():
-                if req["device_id"] == device_id and req["status"] in (
-                    "awaiting_desktop_confirm",
-                    "approved_pending_claim",
-                ):
-                    req["status"] = "revoked"
-                    invalidated_pending = True
-        return revoked_active or invalidated_pending
+        if not self._device_gate.acquire(device_id, timeout=self.control_lock_timeout):
+            raise DeviceExchangeBusy("device has an in-flight exchange transaction")
+        try:
+            invalidated_pending = False
+            with self._lock:
+                # Serialize persistent revocation and pending-request invalidation with claim
+                # and any in-flight /exchange/* operations for this device.
+                revoked_active = self.store.revoke_device(device_id)
+                self._observed_source_devices.pop(device_id, None)
+                for req in self._requests.values():
+                    if req["device_id"] == device_id and req["status"] in (
+                        "awaiting_desktop_confirm",
+                        "approved_pending_claim",
+                    ):
+                        req["status"] = "revoked"
+                        invalidated_pending = True
+            if self.mutation_hook is not None:
+                self.mutation_hook("revoke", device_id)
+            return revoked_active or invalidated_pending
+        finally:
+            self._device_gate.release(device_id)
 
     def handle_pair_complete(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         request_id = body.get("request_id")
@@ -824,46 +1622,51 @@ class PairingCoordinator:
         assert isinstance(request_id, str) and isinstance(device_id, str)
         assert isinstance(client_nonce, str) and isinstance(sas_code, str)
 
-        with self._lock:
-            req = self._requests.get(request_id)
-            if req is None:
-                return 404, {"ok": False, "error": "request_not_found"}
-            if (
-                req["device_id"] != device_id
-                or not hmac.compare_digest(req["client_nonce"], client_nonce)
-                or not hmac.compare_digest(req["sas_code"], sas_code)
-            ):
-                return 403, {"ok": False, "error": "pairing_proof_mismatch"}
-            if req["status"] == "awaiting_desktop_confirm":
-                if datetime.now(UTC) > req["expires_at"]:
+        if not self._device_gate.acquire(device_id, timeout=self.control_lock_timeout):
+            return 503, {"ok": False, "error": "device_exchange_busy"}
+        try:
+            with self._lock:
+                req = self._requests.get(request_id)
+                if req is None:
+                    return 404, {"ok": False, "error": "request_not_found"}
+                if (
+                    req["device_id"] != device_id
+                    or not hmac.compare_digest(req["client_nonce"], client_nonce)
+                    or not hmac.compare_digest(req["sas_code"], sas_code)
+                ):
+                    return 403, {"ok": False, "error": "pairing_proof_mismatch"}
+                if req["status"] == "awaiting_desktop_confirm":
+                    if datetime.now(UTC) > req["expires_at"]:
+                        req["status"] = "expired"
+                        return 403, {"ok": False, "error": "pairing_request_expired"}
+                    return 409, {"ok": False, "error": "awaiting_desktop_confirm"}
+                if req["status"] == "rejected":
+                    return 403, {"ok": False, "error": "pairing_rejected"}
+                if req["status"] == "revoked":
+                    return 403, {"ok": False, "error": "pairing_revoked"}
+                if req["status"] == "expired" or datetime.now(UTC) > req["expires_at"]:
                     req["status"] = "expired"
                     return 403, {"ok": False, "error": "pairing_request_expired"}
-                return 409, {"ok": False, "error": "awaiting_desktop_confirm"}
-            if req["status"] == "rejected":
-                return 403, {"ok": False, "error": "pairing_rejected"}
-            if req["status"] == "revoked":
-                return 403, {"ok": False, "error": "pairing_revoked"}
-            if req["status"] == "expired" or datetime.now(UTC) > req["expires_at"]:
-                req["status"] = "expired"
-                return 403, {"ok": False, "error": "pairing_request_expired"}
-            if req["token_delivered"] or req["status"] == "completed":
-                return 409, {"ok": False, "error": "token_already_delivered"}
-            if req["status"] != "approved_pending_claim":
-                return 409, {"ok": False, "error": f"invalid_state:{req['status']}"}
+                if req["token_delivered"] or req["status"] == "completed":
+                    return 409, {"ok": False, "error": "token_already_delivered"}
+                if req["status"] != "approved_pending_claim":
+                    return 409, {"ok": False, "error": f"invalid_state:{req['status']}"}
 
-            # Activate new credential atomically ONLY when mobile claims within TTL.
-            raw_token = secrets.token_urlsafe(32)
-            token_sha256 = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
-            self.store.save_paired_device(req["device_id"], req["device_name"], token_sha256)
-            req["status"] = "completed"
-            req["token_delivered"] = True
-            return 200, {
-                "ok": True,
-                "status": "paired",
-                "device_id": device_id,
-                "device_token": raw_token,
-                "cert_sha256": self.cert_sha256,
-            }
+                # Activate new credential atomically ONLY when mobile claims within TTL.
+                raw_token = secrets.token_urlsafe(32)
+                token_sha256 = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+                self.store.save_paired_device(req["device_id"], req["device_name"], token_sha256)
+                req["status"] = "completed"
+                req["token_delivered"] = True
+                return 200, {
+                    "ok": True,
+                    "status": "paired",
+                    "device_id": device_id,
+                    "device_token": raw_token,
+                    "cert_sha256": self.cert_sha256,
+                }
+        finally:
+            self._device_gate.release(device_id)
 
     def list_pending_requests(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -961,6 +1764,7 @@ def _exchange_http_status(result: dict[str, Any]) -> int:
         "entity_exists",
         "invalid_target_state",
         "target_unavailable",
+        "grant_version_mismatch",
     ):
         return 409
     return 400
@@ -974,7 +1778,7 @@ def _make_lan_handler(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
-        def _authenticate_paired_device(self) -> str | None:
+        def _authenticate_paired_device(self) -> tuple[str, str] | None:
             auth = self.headers.get("Authorization", "")
             device_id = self.headers.get("X-Device-Id", "")
             if not auth.startswith("Bearer ") or not device_id:
@@ -988,7 +1792,50 @@ def _make_lan_handler(
             if verdict != "active":
                 _send_json(self, 401, {"ok": False, "error": "unauthorized"})
                 return None
-            return device_id
+            return device_id, token
+
+        def _parse_scope_version(self) -> tuple[str | None, str | None]:
+            values = self.headers.get_all("X-Exchange-Scope-Version")
+            if not values:
+                return SCOPE_VERSION_V1, None
+            if len(values) != 1:
+                return None, "unsupported_scope_version"
+            raw = values[0]
+            if raw not in SUPPORTED_SCOPE_VERSIONS:
+                return None, "unsupported_scope_version"
+            return raw, None
+
+        def _parse_expected_grant_version(self) -> tuple[str | None, str | None]:
+            values = self.headers.get_all("X-Exchange-Grant-Version")
+            if not values:
+                return None, None
+            if len(values) != 1:
+                return None, "invalid_grant_version"
+            raw = values[0]
+            if not isinstance(raw, str) or len(raw) > 64 or not GRANT_VERSION_RE.match(raw):
+                return None, "invalid_grant_version"
+            return raw, None
+
+        def _authorize_exchange_locked(
+            self,
+            device_id: str,
+            token: str,
+            *,
+            expected_grant_version: str | None = None,
+        ) -> tuple[dict[str, Any] | None, tuple[int, dict[str, Any]] | None]:
+            verdict = coordinator.store.verify_bearer(device_id, token)
+            if verdict == "revoked":
+                return None, (403, {"ok": False, "error": "device_revoked"})
+            if verdict != "active":
+                return None, (401, {"ok": False, "error": "unauthorized"})
+            grant = coordinator.store.get_exchange_grant(device_id, token)
+            if grant is None:
+                return None, (403, {"ok": False, "error": "exchange_not_authorized"})
+            if expected_grant_version is not None:
+                actual_gv = str(grant.get("grant_version") or "")
+                if not actual_gv or not hmac.compare_digest(actual_gv, expected_grant_version):
+                    return None, (409, {"ok": False, "error": "grant_version_mismatch"})
+            return grant, None
 
         def do_GET(self) -> None:
             if self.path == "/health":
@@ -1010,57 +1857,134 @@ def _make_lan_handler(
                 _send_json(self, 200, {"ok": True, "trip": coordinator.fictional_trip})
                 return
             if self.path == "/exchange/scope":
-                device_id = self._authenticate_paired_device()
-                if device_id is None:
+                auth_info = self._authenticate_paired_device()
+                if auth_info is None:
                     return
+                device_id, token = auth_info
                 if exchange_bridge is None:
                     _send_json(self, 503, {"ok": False, "error": "exchange_not_enabled"})
                     return
-                grant = coordinator.store.get_exchange_grant(
-                    device_id, self.headers["Authorization"][len("Bearer ") :]
-                )
-                if grant is None:
-                    _send_json(self, 403, {"ok": False, "error": "exchange_not_authorized"})
+                scope_version, scope_err = self._parse_scope_version()
+                if scope_err is not None or scope_version is None:
+                    _send_json(self, 400, {"ok": False, "error": "unsupported_scope_version"})
                     return
-                result = exchange_bridge.read_exchange_scope(grant)
+                if not coordinator.acquire_device_gate(
+                    device_id, timeout=coordinator.request_lock_timeout
+                ):
+                    _send_json(self, 503, {"ok": False, "error": "device_exchange_busy"})
+                    return
+                lease_handed_off = False
+                try:
+                    grant, err_resp = self._authorize_exchange_locked(device_id, token)
+                    if err_resp is not None or grant is None:
+                        assert err_resp is not None
+                        _send_json(self, err_resp[0], err_resp[1])
+                        return
+                    lease_handed_off = True
+                    result = exchange_bridge.read_exchange_scope(
+                        grant,
+                        contract_version=scope_version,
+                        on_complete=lambda: coordinator.release_device_gate(device_id),
+                    )
+                except ExchangeOperationTimeout:
+                    _send_json(self, 504, {"ok": False, "error": "exchange_timeout"})
+                    return
+                except (ExchangeOperationCancelled, ExchangeBridgeClosing):
+                    _send_json(self, 503, {"ok": False, "error": "server_stopping"})
+                    return
+                finally:
+                    if not lease_handed_off:
+                        coordinator.release_device_gate(device_id)
                 _send_json(self, _exchange_http_status(result), result)
                 return
             if self.path == "/exchange/expense-snapshot":
-                device_id = self._authenticate_paired_device()
-                if device_id is None:
+                auth_info = self._authenticate_paired_device()
+                if auth_info is None:
                     return
+                device_id, token = auth_info
                 if exchange_bridge is None:
                     _send_json(self, 503, {"ok": False, "error": "exchange_not_enabled"})
                     return
-                grant = coordinator.store.get_exchange_grant(
-                    device_id, self.headers["Authorization"][len("Bearer ") :]
-                )
-                if grant is None:
-                    _send_json(self, 403, {"ok": False, "error": "exchange_not_authorized"})
+                expected_gv, gv_err = self._parse_expected_grant_version()
+                if gv_err is not None:
+                    _send_json(self, 400, {"ok": False, "error": gv_err})
                     return
-                if not bool(grant.get("can_read_expense_snapshot")):
-                    _send_json(self, 403, {"ok": False, "error": "unauthorized"})
+                if not coordinator.acquire_device_gate(
+                    device_id, timeout=coordinator.request_lock_timeout
+                ):
+                    _send_json(self, 503, {"ok": False, "error": "device_exchange_busy"})
                     return
-                result = exchange_bridge.read_expense_snapshot(grant)
+                lease_handed_off = False
+                try:
+                    grant, err_resp = self._authorize_exchange_locked(
+                        device_id, token, expected_grant_version=expected_gv
+                    )
+                    if err_resp is not None or grant is None:
+                        assert err_resp is not None
+                        _send_json(self, err_resp[0], err_resp[1])
+                        return
+                    if not bool(grant.get("can_read_expense_snapshot")):
+                        _send_json(self, 403, {"ok": False, "error": "unauthorized"})
+                        return
+                    lease_handed_off = True
+                    result = exchange_bridge.read_expense_snapshot(
+                        grant,
+                        on_complete=lambda: coordinator.release_device_gate(device_id),
+                    )
+                except ExchangeOperationTimeout:
+                    _send_json(self, 504, {"ok": False, "error": "exchange_timeout"})
+                    return
+                except (ExchangeOperationCancelled, ExchangeBridgeClosing):
+                    _send_json(self, 503, {"ok": False, "error": "server_stopping"})
+                    return
+                finally:
+                    if not lease_handed_off:
+                        coordinator.release_device_gate(device_id)
                 _send_json(self, _exchange_http_status(result), result)
                 return
             if self.path == "/exchange/itinerary-snapshot":
-                device_id = self._authenticate_paired_device()
-                if device_id is None:
+                auth_info = self._authenticate_paired_device()
+                if auth_info is None:
                     return
+                device_id, token = auth_info
                 if exchange_bridge is None:
                     _send_json(self, 503, {"ok": False, "error": "exchange_not_enabled"})
                     return
-                grant = coordinator.store.get_exchange_grant(
-                    device_id, self.headers["Authorization"][len("Bearer ") :]
-                )
-                if grant is None:
-                    _send_json(self, 403, {"ok": False, "error": "exchange_not_authorized"})
+                expected_gv, gv_err = self._parse_expected_grant_version()
+                if gv_err is not None:
+                    _send_json(self, 400, {"ok": False, "error": gv_err})
                     return
-                if not bool(grant.get("can_read_itinerary_snapshot")):
-                    _send_json(self, 403, {"ok": False, "error": "unauthorized"})
+                if not coordinator.acquire_device_gate(
+                    device_id, timeout=coordinator.request_lock_timeout
+                ):
+                    _send_json(self, 503, {"ok": False, "error": "device_exchange_busy"})
                     return
-                result = exchange_bridge.read_itinerary_snapshot(grant)
+                lease_handed_off = False
+                try:
+                    grant, err_resp = self._authorize_exchange_locked(
+                        device_id, token, expected_grant_version=expected_gv
+                    )
+                    if err_resp is not None or grant is None:
+                        assert err_resp is not None
+                        _send_json(self, err_resp[0], err_resp[1])
+                        return
+                    if not bool(grant.get("can_read_itinerary_snapshot")):
+                        _send_json(self, 403, {"ok": False, "error": "unauthorized"})
+                        return
+                    lease_handed_off = True
+                    result = exchange_bridge.read_itinerary_snapshot(
+                        grant,
+                        on_complete=lambda: coordinator.release_device_gate(device_id),
+                    )
+                except ExchangeOperationTimeout:
+                    _send_json(self, 504, {"ok": False, "error": "exchange_timeout"})
+                    return
+                except (ExchangeOperationCancelled, ExchangeBridgeClosing):
+                    _send_json(self, 503, {"ok": False, "error": "server_stopping"})
+                    return
+                finally:
+                    if not lease_handed_off:
+                        coordinator.release_device_gate(device_id)
                 _send_json(self, _exchange_http_status(result), result)
                 return
             _send_json(self, 404, {"ok": False, "error": "not_found"})
@@ -1072,33 +1996,68 @@ def _make_lan_handler(
                 "/exchange/expense-patch/pull",
                 "/exchange/expense-patch/confirm",
             ):
-                device_id = self._authenticate_paired_device()
-                if device_id is None:
+                auth_info = self._authenticate_paired_device()
+                if auth_info is None:
                     return
+                device_id, token = auth_info
                 if exchange_bridge is None:
                     _send_json(self, 503, {"ok": False, "error": "exchange_not_enabled"})
+                    return
+                expected_gv, gv_err = self._parse_expected_grant_version()
+                if gv_err is not None:
+                    _send_json(self, 400, {"ok": False, "error": gv_err})
                     return
                 raw_bytes = _read_raw_body(self)
                 if raw_bytes is None:
                     _send_json(self, 400, {"ok": False, "error": "invalid_body"})
                     return
-                grant = coordinator.store.get_exchange_grant(
-                    device_id, self.headers["Authorization"][len("Bearer ") :]
-                )
-                if grant is None:
-                    if self.path in ("/exchange/expense-create", "/exchange/receipt-lookup"):
-                        coordinator.record_observed_source_device(device_id, raw_bytes, self.path)
-                    _send_json(self, 403, {"ok": False, "error": "exchange_not_authorized"})
+                parsed_confirm: dict[str, Any] | None = None
+                if self.path == "/exchange/expense-patch/confirm":
+                    try:
+                        parsed = json.loads(raw_bytes.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        _send_json(self, 400, {"ok": False, "error": "invalid_json"})
+                        return
+                    if not isinstance(parsed, dict):
+                        _send_json(self, 400, {"ok": False, "error": "invalid_json"})
+                        return
+                    parsed_confirm = parsed
+                if not coordinator.acquire_device_gate(
+                    device_id, timeout=coordinator.request_lock_timeout
+                ):
+                    _send_json(self, 503, {"ok": False, "error": "device_exchange_busy"})
                     return
+                lease_handed_off = False
                 try:
+                    grant, err_resp = self._authorize_exchange_locked(
+                        device_id, token, expected_grant_version=expected_gv
+                    )
+                    if err_resp is not None or grant is None:
+                        assert err_resp is not None
+                        if err_resp[1].get("error") == "exchange_not_authorized" and self.path in (
+                            "/exchange/expense-create",
+                            "/exchange/receipt-lookup",
+                        ):
+                            coordinator.record_observed_source_device(
+                                device_id, raw_bytes, self.path
+                            )
+                        _send_json(self, err_resp[0], err_resp[1])
+                        return
+                    release_cb = lambda: coordinator.release_device_gate(device_id)  # noqa: E731
                     if self.path == "/exchange/expense-create":
-                        result = exchange_bridge.receive_expense_create(raw_bytes, grant)
+                        lease_handed_off = True
+                        result = exchange_bridge.receive_expense_create(
+                            raw_bytes, grant, on_complete=release_cb
+                        )
                         if not result.get("ok") and result.get("error") == "unauthorized":
                             coordinator.record_observed_source_device(
                                 device_id, raw_bytes, self.path
                             )
                     elif self.path == "/exchange/receipt-lookup":
-                        result = exchange_bridge.lookup_receipt(raw_bytes, grant)
+                        lease_handed_off = True
+                        result = exchange_bridge.lookup_receipt(
+                            raw_bytes, grant, on_complete=release_cb
+                        )
                         if not result.get("ok") and result.get("error") == "unauthorized":
                             coordinator.record_observed_source_device(
                                 device_id, raw_bytes, self.path
@@ -1107,23 +2066,31 @@ def _make_lan_handler(
                         if not bool(grant["can_write"]):
                             _send_json(self, 403, {"ok": False, "error": "unauthorized"})
                             return
-                        result = exchange_bridge.pull_outbound_patches(grant)
+                        lease_handed_off = True
+                        result = exchange_bridge.pull_outbound_patches(
+                            grant, on_complete=release_cb
+                        )
                     else:
                         if not bool(grant["can_write"]):
                             _send_json(self, 403, {"ok": False, "error": "unauthorized"})
                             return
-                        try:
-                            parsed = json.loads(raw_bytes.decode("utf-8"))
-                        except (UnicodeDecodeError, json.JSONDecodeError):
-                            _send_json(self, 400, {"ok": False, "error": "invalid_json"})
-                            return
-                        if not isinstance(parsed, dict):
-                            _send_json(self, 400, {"ok": False, "error": "invalid_json"})
-                            return
-                        result = exchange_bridge.confirm_outbound_patch(parsed, grant)
+                        assert parsed_confirm is not None
+                        lease_handed_off = True
+                        result = exchange_bridge.confirm_outbound_patch(
+                            parsed_confirm, grant, on_complete=release_cb
+                        )
                 except _DropReplyAfterCommit:
                     self.close_connection = True
                     return
+                except ExchangeOperationTimeout:
+                    _send_json(self, 504, {"ok": False, "error": "exchange_timeout"})
+                    return
+                except (ExchangeOperationCancelled, ExchangeBridgeClosing):
+                    _send_json(self, 503, {"ok": False, "error": "server_stopping"})
+                    return
+                finally:
+                    if not lease_handed_off:
+                        coordinator.release_device_gate(device_id)
                 _send_json(self, _exchange_http_status(result), result)
                 return
 
@@ -1223,7 +2190,11 @@ def _make_control_handler(
                 return
             if self.path == "/control/devices/revoke":
                 device_id = str(body.get("device_id", ""))
-                revoked = coordinator.revoke_device(device_id)
+                try:
+                    revoked = coordinator.revoke_device(device_id)
+                except DeviceExchangeBusy:
+                    _send_json(self, 503, {"ok": False, "error": "device_exchange_busy"})
+                    return
                 _send_json(
                     self,
                     200 if revoked else 404,
@@ -1256,17 +2227,21 @@ def _make_control_handler(
                 ):
                     _send_json(self, 400, {"ok": False, "error": "invalid_grant"})
                     return
-                grant = coordinator.store.bind_exchange_grant(
-                    paired_device_id=body["device_id"],
-                    dataset_id=body["dataset_id"],
-                    source_device_id=body["source_device_id"],
-                    travel_id=body["travel_id"],
-                    branch_id=body["branch_id"],
-                    can_write=can_write,
-                    can_lookup_receipt=can_lookup,
-                    can_read_expense_snapshot=can_read_snapshot,
-                    can_read_itinerary_snapshot=can_read_itinerary,
-                )
+                try:
+                    grant = coordinator.bind_exchange_grant(
+                        paired_device_id=body["device_id"],
+                        dataset_id=body["dataset_id"],
+                        source_device_id=body["source_device_id"],
+                        travel_id=body["travel_id"],
+                        branch_id=body["branch_id"],
+                        can_write=can_write,
+                        can_lookup_receipt=can_lookup,
+                        can_read_expense_snapshot=can_read_snapshot,
+                        can_read_itinerary_snapshot=can_read_itinerary,
+                    )
+                except DeviceExchangeBusy:
+                    _send_json(self, 503, {"ok": False, "error": "device_exchange_busy"})
+                    return
                 if grant is None:
                     _send_json(self, 404, {"ok": False, "error": "active_device_not_found"})
                     return
@@ -1282,7 +2257,11 @@ def _make_control_handler(
                 ):
                     _send_json(self, 400, {"ok": False, "error": "invalid_grant"})
                     return
-                grant = coordinator.store.set_snapshot_read_permission(device_id, allow=allow)
+                try:
+                    grant = coordinator.set_snapshot_read_permission(device_id, allow=allow)
+                except DeviceExchangeBusy:
+                    _send_json(self, 503, {"ok": False, "error": "device_exchange_busy"})
+                    return
                 if grant is None:
                     _send_json(self, 404, {"ok": False, "error": "exchange_grant_not_found"})
                     return
@@ -1298,7 +2277,11 @@ def _make_control_handler(
                 ):
                     _send_json(self, 400, {"ok": False, "error": "invalid_grant"})
                     return
-                grant = coordinator.store.set_itinerary_snapshot_permission(device_id, allow=allow)
+                try:
+                    grant = coordinator.set_itinerary_snapshot_permission(device_id, allow=allow)
+                except DeviceExchangeBusy:
+                    _send_json(self, 503, {"ok": False, "error": "device_exchange_busy"})
+                    return
                 if grant is None:
                     _send_json(self, 404, {"ok": False, "error": "exchange_grant_not_found"})
                     return
@@ -1329,11 +2312,76 @@ def _make_control_handler(
 
 
 class _QuietThreadingHTTPServer(ThreadingHTTPServer):
-    """Suppress expected client-abort SSL/pipe tracebacks (e.g. rejected certificate pin)."""
+    """Suppress expected client-abort SSL/pipe tracebacks and track active handler threads."""
 
     # On Windows, SO_REUSEADDR allows silently sharing an actively listening TCP port;
     # disabling it guarantees port-in-use conflicts fail explicitly.
     allow_reuse_address = os.name != "nt"
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._active_req_lock = threading.Lock()
+        self._active_req_cond = threading.Condition(self._active_req_lock)
+        self._active_req_threads: set[threading.Thread] = set()
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        t = threading.Thread(
+            target=self.process_request_thread,
+            args=(request, client_address),
+            daemon=self.daemon_threads,
+        )
+        with self._active_req_lock:
+            self._active_req_threads.add(t)
+        try:
+            t.start()
+        except BaseException:
+            with self._active_req_lock:
+                self._active_req_threads.discard(t)
+                if not self._active_req_threads:
+                    self._active_req_cond.notify_all()
+            self.shutdown_request(request)
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        current = threading.current_thread()
+        with self._active_req_lock:
+            self._active_req_threads.add(current)
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._active_req_lock:
+                self._active_req_threads.discard(current)
+                if not self._active_req_threads:
+                    self._active_req_cond.notify_all()
+
+    def active_request_count(self, *, exclude_current: bool = True) -> int:
+        current = threading.current_thread()
+        with self._active_req_lock:
+            if exclude_current:
+                return sum(1 for t in self._active_req_threads if t is not current)
+            return len(self._active_req_threads)
+
+    def wait_active_requests(
+        self, *, timeout: float | None = None, exclude_current: bool = True
+    ) -> bool:
+        current = threading.current_thread()
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, timeout))
+        with self._active_req_lock:
+            while True:
+                remaining = [
+                    t
+                    for t in self._active_req_threads
+                    if (t is not current if exclude_current else True)
+                ]
+                if not remaining:
+                    return True
+                if deadline is not None:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        return False
+                    self._active_req_cond.wait(timeout=left)
+                else:
+                    self._active_req_cond.wait()
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         _, exc, _ = sys.exc_info()
@@ -1353,41 +2401,111 @@ class ForegroundPairingServer:
         port: int = 0,
         san_ips: list[str] | None = None,
         trip_db: Path | None = None,
+        op_timeout: float = 30.0,
+        request_lock_timeout: float = 30.0,
+        control_lock_timeout: float = 30.0,
+        shutdown_drain_timeout: float = 5.0,
+        cancel_wait_timeout: float = 10.0,
+        handler_wait_timeout: float | None = None,
+        before_commit_hook: Callable[[str], Any] | None = None,
+        after_commit_hook: Callable[[str, str], Any] | None = None,
+        mutation_hook: Callable[[str, str], None] | None = None,
     ) -> None:
         self.state_dir = state_dir.resolve()
         self.bind_host = bind_host
-        ips = [bind_host, *(san_ips or [])]
-        self.cert_path, self.key_path, self.cert_sha256 = ensure_tls_identity(self.state_dir, ips)
-        self.store = PairingStore(self.state_dir / "pairing.sqlite")
-        self.coordinator = PairingCoordinator(self.store, self.cert_sha256)
-        self.exchange_bridge = _TripExchangeBridge(trip_db) if trip_db is not None else None
-        self.control_token = secrets.token_urlsafe(32)
-        self.stop_event = threading.Event()
-
-        self.lan_server = _QuietThreadingHTTPServer(
-            (bind_host, port), _make_lan_handler(self.coordinator, self.exchange_bridge)
+        self.shutdown_drain_timeout = max(0.0, float(shutdown_drain_timeout))
+        self.cancel_wait_timeout = max(0.05, float(cancel_wait_timeout))
+        self.handler_wait_timeout = (
+            max(0.05, float(handler_wait_timeout))
+            if handler_wait_timeout is not None
+            else (max(float(control_lock_timeout), self.cancel_wait_timeout) + 2.0)
         )
-        tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        tls_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        tls_ctx.load_cert_chain(certfile=str(self.cert_path), keyfile=str(self.key_path))
-        self.lan_server.socket = tls_ctx.wrap_socket(self.lan_server.socket, server_side=True)
+        self._stop_lock = threading.Lock()
+        self._listeners_stopped = False
+        self._listeners_stopped_ts: float | None = None
+        self._stop_completed = False
+        self._drained_accum: dict[str, list[str]] = {
+            "completed": [],
+            "cancelled_tasks": [],
+            "cancelled_rolled_back": [],
+            "cancelled_after_commit": [],
+            "cancelled_no_tx": [],
+            "rolled_back_transactions": [],
+            "failed": [],
+        }
+        self.last_shutdown_report: dict[str, Any] | None = None
+        self._state_lock = _StateDirLock(self.state_dir / "server.lock")
+        self._state_lock.acquire()
+        self.lock_acquired_ts = time.time()
+        self.exchange_bridge: _TripExchangeBridge | None = None
+        self.lan_server: _QuietThreadingHTTPServer | None = None
+        self.control_server: _QuietThreadingHTTPServer | None = None
+        try:
+            ips = [bind_host, *(san_ips or [])]
+            self.cert_path, self.key_path, self.cert_sha256 = ensure_tls_identity(
+                self.state_dir, ips
+            )
+            self.store = PairingStore(self.state_dir / "pairing.sqlite")
+            self.coordinator = PairingCoordinator(
+                self.store,
+                self.cert_sha256,
+                request_lock_timeout=request_lock_timeout,
+                control_lock_timeout=control_lock_timeout,
+                mutation_hook=mutation_hook,
+            )
+            self.exchange_bridge = (
+                _TripExchangeBridge(
+                    trip_db,
+                    op_timeout=op_timeout,
+                    shutdown_drain_timeout=self.shutdown_drain_timeout,
+                    cancel_wait_timeout=self.cancel_wait_timeout,
+                    before_commit_hook=before_commit_hook,
+                    after_commit_hook=after_commit_hook,
+                )
+                if trip_db is not None
+                else None
+            )
+            self.control_token = secrets.token_urlsafe(32)
+            self.stop_event = threading.Event()
 
-        self.control_server = _QuietThreadingHTTPServer(
-            ("127.0.0.1", 0),
-            _make_control_handler(
-                self.coordinator,
-                self.control_token,
-                self.stop_event,
-                self.exchange_bridge,
-                lan_host=self.bind_host,
-                lan_port_getter=lambda: int(self.lan_server.server_address[1]),
-            ),
-        )
-        self.lan_port = int(self.lan_server.server_address[1])
-        self.control_port = int(self.control_server.server_address[1])
-        self._threads: list[threading.Thread] = []
+            lan_server = _QuietThreadingHTTPServer(
+                (bind_host, port), _make_lan_handler(self.coordinator, self.exchange_bridge)
+            )
+            tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            tls_ctx.load_cert_chain(certfile=str(self.cert_path), keyfile=str(self.key_path))
+            lan_server.socket = tls_ctx.wrap_socket(lan_server.socket, server_side=True)
+            self.lan_server = lan_server
+
+            self.control_server = _QuietThreadingHTTPServer(
+                ("127.0.0.1", 0),
+                _make_control_handler(
+                    self.coordinator,
+                    self.control_token,
+                    self.stop_event,
+                    self.exchange_bridge,
+                    lan_host=self.bind_host,
+                    lan_port_getter=lambda: int(lan_server.server_address[1]),
+                ),
+            )
+            self.lan_port = int(self.lan_server.server_address[1])
+            self.control_port = int(self.control_server.server_address[1])
+            self._threads: list[threading.Thread] = []
+        except BaseException:
+            if self.control_server is not None:
+                with suppress(Exception):
+                    self.control_server.server_close()
+            if self.lan_server is not None:
+                with suppress(Exception):
+                    self.lan_server.server_close()
+            if self.exchange_bridge is not None:
+                with suppress(Exception):
+                    self.exchange_bridge.close()
+            self._state_lock.release()
+            raise
 
     def start(self) -> dict[str, Any]:
+        assert self.lan_server is not None and self.control_server is not None
         control_info = {
             "control_host": "127.0.0.1",
             "control_port": self.control_port,
@@ -1416,16 +2534,198 @@ class ForegroundPairingServer:
             "cert_sha256": self.cert_sha256,
         }
 
-    def stop(self) -> None:
-        self.stop_event.set()
-        for srv in (self.lan_server, self.control_server):
-            srv.shutdown()
-            srv.server_close()
-        for t in self._threads:
-            t.join(timeout=2.0)
-        if self.exchange_bridge is not None:
-            self.exchange_bridge.close()
-        (self.state_dir / "control.json").unlink(missing_ok=True)
+    def _merge_drain_result(self, res: dict[str, Any]) -> None:
+        for key in self._drained_accum:
+            self._drained_accum[key].extend(res.get(key) or [])
+
+    def _build_exchange_summary(self, bridge_res: dict[str, Any] | None = None) -> dict[str, Any]:
+        if bridge_res is None and self.exchange_bridge is not None:
+            bridge_res = self.exchange_bridge.current_summary()
+        extra = bridge_res or {}
+        return {
+            "completed": self._drained_accum["completed"] + list(extra.get("completed") or []),
+            "cancelled_tasks": self._drained_accum["cancelled_tasks"]
+            + list(extra.get("cancelled_tasks") or []),
+            "cancelled_rolled_back": self._drained_accum["cancelled_rolled_back"]
+            + list(extra.get("cancelled_rolled_back") or []),
+            "cancelled_after_commit": self._drained_accum["cancelled_after_commit"]
+            + list(extra.get("cancelled_after_commit") or []),
+            "cancelled_no_tx": self._drained_accum["cancelled_no_tx"]
+            + list(extra.get("cancelled_no_tx") or []),
+            "rolled_back_transactions": self._drained_accum["rolled_back_transactions"]
+            + list(extra.get("rolled_back_transactions") or []),
+            "failed": self._drained_accum["failed"] + list(extra.get("failed") or []),
+            "outcomes": list(extra.get("outcomes") or []),
+            "inflight_remaining": int(extra.get("inflight_remaining", 0)),
+            "in_transaction": bool(extra.get("in_transaction", False)),
+        }
+
+    def stop(self) -> dict[str, Any]:
+        with self._stop_lock:
+            if self._stop_completed:
+                assert self.last_shutdown_report is not None
+                return self.last_shutdown_report
+            self.stop_event.set()
+            stages: dict[str, float] = {}
+            stage_order: list[str] = []
+            first_attempt = not self._listeners_stopped
+            try:
+                # 1. Stop accepting new LAN and control requests immediately while keeping
+                #    the bridge event loop alive and state_dir server.lock held.
+                if not self._listeners_stopped:
+                    for srv in (self.lan_server, self.control_server):
+                        if srv is not None:
+                            with suppress(Exception):
+                                srv.shutdown()
+                            with suppress(Exception):
+                                srv.server_close()
+                    for t in self._threads:
+                        t.join(timeout=5.0)
+                    (self.state_dir / "control.json").unlink(missing_ok=True)
+                    self._listeners_stopped = True
+                    self._listeners_stopped_ts = time.time()
+                assert self._listeners_stopped_ts is not None
+                stages["listeners_stopped"] = self._listeners_stopped_ts
+                stage_order.append("listeners_stopped")
+
+                # 2. Drain already-accepted business transactions and grant mutations.
+                #    On the first stop attempt, allow a grace window for accepted handlers/tasks
+                #    to finish naturally; retries proceed directly to cancel/recheck.
+                if first_attempt:
+                    grace_deadline = time.monotonic() + self.shutdown_drain_timeout
+                    while time.monotonic() < grace_deadline:
+                        lan_busy = (
+                            self.lan_server.active_request_count(exclude_current=True) > 0
+                            if self.lan_server is not None
+                            else False
+                        )
+                        ctrl_busy = (
+                            self.control_server.active_request_count(exclude_current=True) > 0
+                            if self.control_server is not None
+                            else False
+                        )
+                        bridge_busy = (
+                            self.exchange_bridge.has_inflight()
+                            if self.exchange_bridge is not None
+                            else False
+                        )
+                        gate_busy = bool(self.coordinator.active_exchange_devices())
+                        if not (lan_busy or ctrl_busy or bridge_busy or gate_busy):
+                            break
+                        time.sleep(0.02)
+
+                # If any business task is still stuck past the grace window, cancel it and wait
+                # until SQLite ROLLBACK (or post-commit unwind) + gate release complete.
+                if self.exchange_bridge is not None and self.exchange_bridge.has_inflight():
+                    res = self.exchange_bridge.drain_inflight(
+                        grace_timeout=0.0, cancel_timeout=self.cancel_wait_timeout
+                    )
+                    self._merge_drain_result(res)
+
+                # Wait for all already-accepted HTTP handlers (including any accepted
+                # bind-exchange or revoke waiting behind a business tx) and device gates.
+                wait_deadline = time.monotonic() + self.handler_wait_timeout
+                while True:
+                    if self.exchange_bridge is not None and self.exchange_bridge.has_inflight():
+                        res = self.exchange_bridge.drain_inflight(
+                            grace_timeout=0.0, cancel_timeout=self.cancel_wait_timeout
+                        )
+                        self._merge_drain_result(res)
+                    lan_busy = (
+                        self.lan_server.active_request_count(exclude_current=True) > 0
+                        if self.lan_server is not None
+                        else False
+                    )
+                    ctrl_busy = (
+                        self.control_server.active_request_count(exclude_current=True) > 0
+                        if self.control_server is not None
+                        else False
+                    )
+                    gate_busy = bool(self.coordinator.active_exchange_devices())
+                    if not (lan_busy or ctrl_busy or gate_busy):
+                        break
+                    if time.monotonic() >= wait_deadline:
+                        raise RuntimeError(
+                            "accepted HTTP handlers or grant mutations did not finish during "
+                            f"shutdown (lan_busy={lan_busy}, ctrl_busy={ctrl_busy}, "
+                            f"active_devices={self.coordinator.active_exchange_devices()})"
+                        )
+                    time.sleep(0.02)
+
+                stages["tasks_drained"] = time.time()
+                stage_order.append("tasks_drained")
+
+                # 3. Only AFTER all accepted handlers, grant mutations, and business tasks
+                #    have settled, close DB and event loop.
+                bridge_res: dict[str, Any] | None = None
+                if self.exchange_bridge is not None:
+                    bridge_res = self.exchange_bridge.close()
+                close_summary = self._build_exchange_summary(bridge_res)
+                if not self.coordinator.wait_exchange_idle(timeout=2.0):
+                    raise RuntimeError(
+                        f"per-device exchange gate still busy after bridge close: "
+                        f"{self.coordinator.active_exchange_devices()}"
+                    )
+                stages["loop_closed"] = time.time()
+                stage_order.append("loop_closed")
+
+                # 4. Only AFTER the event loop is closed, release the state_dir lock so a new
+                #    instance can acquire it safely.
+                self._state_lock.release()
+                stages["lock_released"] = time.time()
+                stage_order.append("lock_released")
+
+                report = {
+                    "event": "pairing_server_shutdown",
+                    "ok": True,
+                    "completed": True,
+                    "error": None,
+                    "pid": os.getpid(),
+                    "stage_order": stage_order,
+                    "stages": stages,
+                    "lock_held": self._state_lock.is_held(),
+                    "loop_closed": (
+                        self.exchange_bridge.is_loop_closed()
+                        if self.exchange_bridge is not None
+                        else True
+                    ),
+                    "lan_active_requests": 0,
+                    "control_active_requests": 0,
+                    "active_devices": self.coordinator.active_exchange_devices(),
+                    "exchange": close_summary,
+                }
+                self.last_shutdown_report = report
+                self._stop_completed = True
+                return report
+            except BaseException as exc:
+                self.last_shutdown_report = {
+                    "event": "pairing_server_shutdown",
+                    "ok": False,
+                    "completed": False,
+                    "error": str(exc),
+                    "pid": os.getpid(),
+                    "stage_order": stage_order,
+                    "stages": stages,
+                    "lock_held": self._state_lock.is_held(),
+                    "loop_closed": (
+                        self.exchange_bridge.is_loop_closed()
+                        if self.exchange_bridge is not None
+                        else True
+                    ),
+                    "lan_active_requests": (
+                        self.lan_server.active_request_count(exclude_current=True)
+                        if self.lan_server is not None
+                        else 0
+                    ),
+                    "control_active_requests": (
+                        self.control_server.active_request_count(exclude_current=True)
+                        if self.control_server is not None
+                        else 0
+                    ),
+                    "active_devices": self.coordinator.active_exchange_devices(),
+                    "exchange": self._build_exchange_summary(),
+                }
+                raise
 
 
 def pinned_https_request(
@@ -1516,6 +2816,8 @@ def main(argv: list[str] | None = None) -> int:
     serve_p.add_argument("--san-ip", action="append", default=[])
     serve_p.add_argument("--trip-db", type=Path, default=None)
     serve_p.add_argument("--open-pairing", action="store_true")
+    serve_p.add_argument("--op-timeout", type=float, default=None)
+    serve_p.add_argument("--shutdown-drain-timeout", type=float, default=None)
 
     open_p = sub.add_parser("open-pairing", help="Open a new single-use pairing session.")
     open_p.add_argument("--state-dir", type=Path, required=True)
@@ -1561,12 +2863,55 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.action == "serve":
-        srv = ForegroundPairingServer(
-            args.state_dir,
-            bind_host=args.bind,
-            port=args.port,
-            san_ips=args.san_ip,
-            trip_db=args.trip_db,
+        op_timeout = (
+            args.op_timeout
+            if args.op_timeout is not None
+            and math.isfinite(args.op_timeout)
+            and args.op_timeout > 0
+            else _parse_positive_float_env("TRAVELFLOW_LAN_EXCHANGE_OP_TIMEOUT", 30.0)
+        )
+        shutdown_drain_timeout = (
+            args.shutdown_drain_timeout
+            if args.shutdown_drain_timeout is not None
+            and math.isfinite(args.shutdown_drain_timeout)
+            and args.shutdown_drain_timeout >= 0
+            else _parse_positive_float_env("TRAVELFLOW_LAN_SHUTDOWN_DRAIN_TIMEOUT", 5.0)
+        )
+        env_pause_hook = _build_env_before_commit_hook() if args.trip_db is not None else None
+        after_commit_hook = (
+            (lambda kind, _version_id: env_pause_hook(kind)) if env_pause_hook is not None else None
+        )
+        try:
+            srv = ForegroundPairingServer(
+                args.state_dir,
+                bind_host=args.bind,
+                port=args.port,
+                san_ips=args.san_ip,
+                trip_db=args.trip_db,
+                op_timeout=op_timeout,
+                shutdown_drain_timeout=shutdown_drain_timeout,
+                before_commit_hook=env_pause_hook,
+                after_commit_hook=after_commit_hook,
+            )
+        except StateDirAlreadyLocked as exc:
+            print(
+                json.dumps({"ok": False, "error": "state_dir_already_locked", "detail": str(exc)}),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+        print(
+            json.dumps(
+                {
+                    "event": "pairing_server_lock_acquired",
+                    "pid": os.getpid(),
+                    "ts": srv.lock_acquired_ts,
+                    "state_dir": str(srv.state_dir),
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+            flush=True,
         )
         info = srv.start()
         if args.open_pairing:
@@ -1583,7 +2928,21 @@ def main(argv: list[str] | None = None) -> int:
             while not srv.stop_event.wait(timeout=0.25):
                 time.sleep(0.0)
         finally:
-            srv.stop()
+            last_error = None
+            while True:
+                try:
+                    report = srv.stop()
+                    break
+                except Exception as exc:
+                    report = srv.last_shutdown_report
+                    if report is None or not report.get("lock_held"):
+                        raise
+                    if str(exc) != last_error:
+                        print(json.dumps(report, ensure_ascii=False), file=sys.stderr, flush=True)
+                        last_error = str(exc)
+                    # The listeners have closed. The owning process must finish the retry.
+                    time.sleep(1)
+            print(json.dumps(report, ensure_ascii=False), file=sys.stderr, flush=True)
         return 0
 
     if args.action == "open-pairing":

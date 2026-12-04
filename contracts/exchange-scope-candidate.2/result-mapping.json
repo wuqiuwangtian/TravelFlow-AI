@@ -1,0 +1,163 @@
+{
+  "contract_id": "travelflow.exchange-scope-candidate",
+  "contract_version": "0.1.0-candidate.2",
+  "shared_contract_version": null,
+  "outcomes": {
+    "scope_active_v2": {
+      "http_status": 200,
+      "desktop": {
+        "ok": true,
+        "access_mode": "read_only",
+        "includes_grant_version": true
+      },
+      "mobile_planned": {
+        "action": "compare_scope_and_bind_request_grant_version",
+        "attach_header": "X-Exchange-Grant-Version",
+        "allow_send_pending_if_target_matches_and_can_write": true,
+        "preserve_local_cache_and_pending_on_mismatch": true
+      }
+    },
+    "scope_legacy_v1_compat": {
+      "http_status": 200,
+      "desktop": {
+        "ok": true,
+        "access_mode": "read_only",
+        "includes_grant_version": false
+      },
+      "mobile_planned": {
+        "action": "legacy_e2f5405_protocol_preserved"
+      }
+    },
+    "business_request_accepted": {
+      "http_status": 200,
+      "desktop": {
+        "ok": true
+      },
+      "mobile_planned": {
+        "action": "apply_normal_endpoint_result"
+      }
+    },
+    "rejected_unsupported_scope_version": {
+      "http_status": 400,
+      "desktop": {
+        "ok": false,
+        "error": "unsupported_scope_version"
+      },
+      "mobile_planned": {
+        "action": "pause_sync_and_preserve_local_data",
+        "preserve_local_cache_and_pending": true
+      }
+    },
+    "rejected_invalid_grant_version": {
+      "http_status": 400,
+      "desktop": {
+        "ok": false,
+        "error": "invalid_grant_version"
+      },
+      "mobile_planned": {
+        "action": "recheck_scope_before_retrying",
+        "preserve_local_cache_and_pending": true
+      }
+    },
+    "rejected_unauthenticated": {
+      "http_status": 401,
+      "desktop": {
+        "ok": false,
+        "error": "unauthorized"
+      },
+      "mobile_planned": {
+        "action": "require_pairing_and_pause_pending",
+        "preserve_local_cache_and_pending": true
+      }
+    },
+    "rejected_not_authorized": {
+      "http_status": 403,
+      "desktop": {
+        "ok": false,
+        "error": "exchange_not_authorized"
+      },
+      "mobile_planned": {
+        "action": "await_desktop_trip_authorization",
+        "preserve_local_cache_and_pending": true
+      }
+    },
+    "rejected_revoked": {
+      "http_status": 403,
+      "desktop": {
+        "ok": false,
+        "error": "device_revoked"
+      },
+      "mobile_planned": {
+        "action": "stop_sync_and_preserve_local_data",
+        "preserve_local_cache_and_pending": true
+      }
+    },
+    "rejected_target_not_found": {
+      "http_status": 404,
+      "desktop": {
+        "ok": false,
+        "error": "target_not_found"
+      },
+      "mobile_planned": {
+        "action": "pause_pending_and_notify_target_missing",
+        "preserve_local_cache_and_pending": true
+      }
+    },
+    "rejected_target_unavailable": {
+      "http_status": 409,
+      "desktop": {
+        "ok": false,
+        "error": "target_unavailable"
+      },
+      "mobile_planned": {
+        "action": "pause_pending_and_notify_target_unavailable",
+        "preserve_local_cache_and_pending": true
+      }
+    },
+    "rejected_grant_version_mismatch": {
+      "http_status": 409,
+      "desktop": {
+        "ok": false,
+        "error": "grant_version_mismatch"
+      },
+      "mobile_planned": {
+        "action": "stop_batch_recheck_scope_and_preserve_local_data",
+        "preserve_local_cache_and_pending": true,
+        "must_not_advance_local_pending_state": true
+      }
+    },
+    "rejected_exchange_not_enabled": {
+      "http_status": 503,
+      "desktop": {
+        "ok": false,
+        "error": "exchange_not_enabled"
+      },
+      "mobile_planned": {
+        "action": "pause_pending_and_retry_later",
+        "preserve_local_cache_and_pending": true
+      }
+    },
+    "rejected_device_exchange_busy": {
+      "http_status": 503,
+      "desktop": {
+        "ok": false,
+        "error": "device_exchange_busy"
+      },
+      "mobile_planned": {
+        "action": "retry_after_inflight_transaction_settles",
+        "preserve_local_cache_and_pending": true
+      }
+    },
+    "rejected_exchange_timeout": {
+      "http_status": 504,
+      "desktop": {
+        "ok": false,
+        "error": "exchange_timeout"
+      },
+      "mobile_planned": {
+        "action": "reconcile_receipt_or_recheck_scope_before_retry",
+        "preserve_local_cache_and_pending": true
+      }
+    }
+  }
+}

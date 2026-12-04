@@ -247,17 +247,22 @@ X-Device-Id: android-paired-1
 - 已授予行程读取：`200 OK`，返回 `access_mode: "read_only"`、当前分支头 `revision_id` / `revision_seq`、源数据 `departure_date`、按源天序与活动序保留的 `days`（含空天、缺失时间留空 `null` 且不推算、每条活动 `mobile_editable: false`）、`summary`、`coverage` 与 `snapshot_sha256`。
 - 未配对：`401 {"ok":false,"error":"unauthorized"}`；已配对未授权旅行：`403 {"ok":false,"error":"exchange_not_authorized"}`；仅有消费同步或消费快照权限而未授予行程读取（含旧授权默认关闭或单独撤销行程权限）：`403 {"ok":false,"error":"unauthorized"}`；已撤销设备：`403 {"ok":false,"error":"device_revoked"}`。
 
-### 2.11 已配对且已授权旅行：只读查询本机权威授权作用域（候选 `0.1.0-candidate.1`）
+### 2.11 已配对且已授权旅行：只读查询本机权威授权作用域与授权版本绑定（候选 `0.1.0-candidate.1` / `0.1.0-candidate.2`）
 
-详见 [contracts/exchange-scope-candidate/SPEC.md](../../../contracts/exchange-scope-candidate/SPEC.md)。已配对且已获桌面授权的手机仅凭自身活跃凭据调用 `GET /exchange/scope`（精确匹配路径，拒绝 URL 查询参数并返回 `404`），查询桌面当前实际授予本机的 `dataset_id`、`travel_id`、`travel_title`、`branch_id`、`branch_title`、`paired_device_id`、`source_device_id`、4 项严格布尔权限及规范化摘要 `scope_sha256`：
+详见 [contracts/exchange-scope-candidate/SPEC.md](../../../contracts/exchange-scope-candidate/SPEC.md)（`0.1.0-candidate.1`）与 [contracts/exchange-scope-candidate.2/SPEC.md](../../../contracts/exchange-scope-candidate.2/SPEC.md)（`0.1.0-candidate.2`）。已配对且已获桌面授权的手机仅凭自身活跃凭据调用 `GET /exchange/scope`（精确匹配路径，拒绝 URL 查询参数并返回 `404`），查询桌面当前实际授予本机的 `dataset_id`、`travel_id`、`travel_title`、`branch_id`、`branch_title`、`paired_device_id`、`source_device_id`、4 项严格布尔权限及规范化摘要 `scope_sha256`：
 
 ```http
 GET /exchange/scope HTTP/1.1
 Authorization: Bearer <device_token>
 X-Device-Id: android-paired-1
+X-Exchange-Scope-Version: 0.1.0-candidate.2
 ```
 
-- 有效授权：`200 OK`，返回 `access_mode: "read_only"` 与 `scope`；管理页切换所选旅行不会改变旧设备的查询结果，仅显式改绑该设备后才返回新目标；服务重启后结果保持一致。
+- **版本协商兼容现有手机**：省略 `X-Exchange-Scope-Version` 或传入 `0.1.0-candidate.1` 时，返回原 8 字段响应（兼容 `e2f5405`）；传入 `0.1.0-candidate.2` 时，响应 `scope` 额外包含按设备严格单调递增、持久化在 `pairing.sqlite` 的 `grant_version`（格式 `gv-<12位hex>-<seq>`，纳入 `scope_sha256`）；未知版本返回 `400 unsupported_scope_version`。
+- **业务请求携带本次核对的授权版本（`X-Exchange-Grant-Version`）**：新版手机可在全部 6 类业务入口（`POST /exchange/expense-create`、`POST /exchange/receipt-lookup`、`GET /exchange/expense-snapshot`、`GET /exchange/itinerary-snapshot`、`POST /exchange/expense-patch/pull`、`POST /exchange/expense-patch/confirm`）携带 `X-Exchange-Grant-Version: <grant_version>`，无需修改冻结 0.1.0 命令／查询／回执 JSON 原字节。
+  - 服务端对同一 `state_dir` 启用跨进程排他单实例文件锁（`server.lock`），防止重复启动干扰运行中服务；并对同一 `paired_device_id` 使用事务绑定租约（`_DeviceExchangeGate`），将全部 `/exchange/*` 业务执行与改绑／撤权／权限变更严格线性化——租约仅在异步业务事务实际 `COMMIT` 或 `ROLLBACK` 后释放（即使 HTTP 等待超时返回 `504 exchange_timeout` 也不提前放行改绑／撤权；控制面等待超时返回 `503 device_exchange_busy`）。停服时严格按顺序执行：先停止 LAN／控制监听接收新请求 → 等待已受理的业务事务与授权变更自然完成，超时仍阻塞的业务任务显式取消并按真实事务状态区分任务取消与回滚（`cancelled_tasks`、`cancelled_rolled_back` / `rolled_back_transactions`、`cancelled_after_commit`）→ 关闭异步事件循环 → 最后释放 `server.lock`；若清理未完成则不提前释放锁，再次调用 `stop()` 仍返回真实状态并继续重试。管理器 `LanSyncManager.stop()` 等待原进程退出且 `server.lock` 释放；等待超时（尤其 Windows 端不调用硬杀 `TerminateProcess`）会保留仍在清理的原进程并明确提示停服尚未完成、允许稍后重试。
+  - 统一错误优先级：认证（`401`）→ 撤权（`403 device_revoked`）→ 未启用交换（`503 exchange_not_enabled`，优先于版本头格式检查，覆盖全部 7 个 `/exchange/*` 入口）→ 版本头格式无效（`400 unsupported_scope_version` / `400 invalid_grant_version`）→ 授权与版本校验（`403 exchange_not_authorized` / `409 grant_version_mismatch`）。
+  - 核对后立即改绑（含 **A → B → A**）或权限变更时，旧版本立即返回 `409 {"ok":false,"error":"grant_version_mismatch"}`（零读取、零写入、零队列推进）；立即撤权返回 `403 device_revoked`；单纯旅行或分支改名、管理页仅切换目标选择及服务重启均保持 `grant_version` 不变；省略该头的旧手机继续按原协议运行。
 - 失败闭合（响应体均不含 `scope` 且绝不泄露其他旅行信息）：未认证 `401 unauthorized`；已配对未授权 `403 exchange_not_authorized`；已撤销设备 `403 device_revoked`；已授权旅行／分支被删除 `404 target_not_found`；已授权旅行已归档或分支无有效版本 `409 target_unavailable`；未启用隔离旅行交换 `503 exchange_not_enabled`。
 
 ## 3. 复跑命令

@@ -12,6 +12,7 @@ import hashlib
 import http.client
 import ipaddress
 import json
+import math
 import os
 import socket
 import sqlite3
@@ -19,7 +20,7 @@ import ssl
 import subprocess
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,7 @@ _PAIRING_ERROR_MESSAGES = {
     "active_device_not_found": "该设备尚未完成配对或已被撤销，无法授权旅行。",
     "exchange_grant_not_found": "该设备尚未授权隔离旅行，请先授权旅行后再调整快照读取权限。",
     "invalid_grant": "旅行授权参数无效，请核对业务设备标识。",
+    "device_exchange_busy": "该设备当前有正在提交的同步事务，请稍后重试。",
     "unauthorized": "本地同步控制凭据校验失败，请重新启动同步服务。",
 }
 
@@ -192,11 +194,13 @@ def _read_persisted_pairing_db(db_path: Path) -> tuple[list[dict[str, Any]], lis
                 if "can_read_itinerary_snapshot" in grant_cols
                 else "0 AS can_read_itinerary_snapshot"
             )
+            gv_col = "grant_version" if "grant_version" in grant_cols else "'' AS grant_version"
             grants = [
                 dict(row)
                 for row in db.execute(
                     f"SELECT paired_device_id, dataset_id, source_device_id, travel_id, "
-                    f"branch_id, can_write, can_lookup_receipt, {snap_col}, {itin_col}, granted_at "
+                    f"branch_id, can_write, can_lookup_receipt, {snap_col}, {itin_col}, "
+                    f"{gv_col}, granted_at "
                     f"FROM device_exchange_grants ORDER BY granted_at, paired_device_id"
                 ).fetchall()
             ]
@@ -237,6 +241,66 @@ def _check_bind_available(host: str, port: int) -> None:
         sock.close()
 
 
+def _is_state_dir_locked(pairing_dir: Path) -> bool:
+    """Return True if another process currently holds ``pairing_dir/server.lock``."""
+    lock_path = pairing_dir / "server.lock"
+    if not lock_path.exists():
+        return False
+    if lock_path.is_symlink():
+        return True
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return True
+            with suppress(OSError):
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            return False
+        import fcntl
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return True
+        with suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def _terminate_is_hard_kill() -> bool:
+    """True on Windows where Popen.terminate() invokes Win32 TerminateProcess (hard kill)."""
+    return os.name == "nt"
+
+
+def _parse_positive_float_env(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(val) or val <= 0:
+        return default
+    return val
+
+
 def _translate_start_failure(host: str, port: int, detail: str, log_path: Path) -> str:
     lower = detail.lower()
     if "address already in use" in lower or "10048" in lower or "eaddrinuse" in lower:
@@ -251,6 +315,8 @@ def _translate_start_failure(host: str, port: int, detail: str, log_path: Path) 
         )
     if "10049" in lower or "cannot assign requested address" in lower:
         return f"监听地址 {host} 当前不可用，请核对当前本机 IPv4 地址。"
+    if "state_dir_already_locked" in lower or "已有正在运行的同步服务" in detail:
+        return "同一配对状态目录已有正在运行的同步服务实例，请勿重复启动。"
     return f"同步服务启动超时或异常退出，请查看日志：{log_path}"
 
 
@@ -547,7 +613,7 @@ def _resolve_target_state(
 class LanSyncManager:
     """Manage the isolated-trip foreground lan_pairing server from desktop.console."""
 
-    def __init__(self, console_folder: Path) -> None:
+    def __init__(self, console_folder: Path, *, stop_timeout: float | None = None) -> None:
         self.root = prepare(console_folder / "lan-sync")
         self.trip_dir = self.root / "trip"
         self.trip_db = self.trip_dir / "travel.sqlite"
@@ -555,6 +621,11 @@ class LanSyncManager:
         self.pairing_dir = self.root / "pairing-state"
         self.config_path = self.root / "sync-config.json"
         self.log_path = self.root / "sync.log"
+        self.stop_timeout = (
+            max(0.05, float(stop_timeout))
+            if stop_timeout is not None
+            else _parse_positive_float_env("TRAVELFLOW_LAN_STOP_TIMEOUT", 25.0)
+        )
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._latest_pairing: dict[str, Any] | None = None
@@ -809,6 +880,8 @@ class LanSyncManager:
                     proc.wait(timeout=5.0)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+            with suppress(OSError):
+                proc.stdout.close()
             detail = ""
             if self.log_path.is_file():
                 try:
@@ -824,6 +897,8 @@ class LanSyncManager:
         except (UnicodeDecodeError, ValueError) as exc:
             if proc.poll() is None:
                 proc.terminate()
+            with suppress(OSError):
+                proc.stdout.close()
             raise RuntimeError("同步服务返回了无法解析的启动信息。") from exc
 
         def _drain_stdout() -> None:
@@ -834,6 +909,9 @@ class LanSyncManager:
                         sink.write(chunk)
             except OSError:
                 pass
+            finally:
+                with suppress(OSError):
+                    proc.stdout.close()
 
         threading.Thread(target=_drain_stdout, daemon=True).start()
 
@@ -869,23 +947,43 @@ class LanSyncManager:
             self._latest_pairing = bundle
         return {"lan_host": str(info["lan_host"]), "lan_port": actual_port}
 
-    def stop(self) -> None:
+    def stop(self, *, timeout: float | None = None) -> None:
+        wait_seconds = self.stop_timeout if timeout is None else max(0.05, float(timeout))
+        incomplete_msg = (
+            "同步服务停服尚未完成：原服务进程仍在清理未完成事务并持有状态目录锁，"
+            "已保留原进程，请稍后重试停止。"
+        )
         with self._lock:
             proc = self._proc
             self._latest_pairing = None
         reply = self._control_call("POST", "/control/stop", {})
-        deadline = time.monotonic() + 12.0
+        deadline = time.monotonic() + wait_seconds
         if proc is not None and proc.poll() is None:
             try:
-                proc.wait(timeout=max(1.0, deadline - time.monotonic()))
+                proc.wait(timeout=max(0.05, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
+                # On Windows, Popen.terminate() is Win32 TerminateProcess (hard kill), which
+                # would abort in-flight cleanup; and when /control/stop was already accepted,
+                # the server is actively draining/rolling back. Keep the process alive for retry.
+                if _terminate_is_hard_kill() or reply is not None:
+                    raise RuntimeError(incomplete_msg) from None
+                # On POSIX when control plane did not reply, send graceful SIGTERM (never SIGKILL).
                 proc.terminate()
-                proc.wait(timeout=5.0)
-        elif reply is not None:
+                try:
+                    proc.wait(timeout=min(5.0, max(0.5, wait_seconds)))
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError(incomplete_msg) from None
+        elif reply is not None or _is_state_dir_locked(self.pairing_dir):
             while time.monotonic() < deadline:
-                if self._control_call("GET", "/control/status", timeout=1.0) is None:
+                if self._control_call(
+                    "GET", "/control/status", timeout=1.0
+                ) is None and not _is_state_dir_locked(self.pairing_dir):
                     break
-                time.sleep(0.1)
+                time.sleep(0.05)
+        while time.monotonic() < deadline and _is_state_dir_locked(self.pairing_dir):
+            time.sleep(0.05)
+        if _is_state_dir_locked(self.pairing_dir):
+            raise RuntimeError(incomplete_msg)
         with self._lock:
             if self._proc is proc:
                 self._proc = None
