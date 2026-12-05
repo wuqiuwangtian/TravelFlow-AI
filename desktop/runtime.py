@@ -174,6 +174,27 @@ def free_ports(ports):
                 )
 
 
+def is_allowed_qa_database(folder, database):
+    """Allow QA databases inside ``folder`` or the sibling console's isolated lan-sync trip DB."""
+    folder = Path(folder).resolve()
+    raw = Path(database)
+    resolved = raw.resolve()
+    if resolved.is_relative_to(folder):
+        return True
+    if folder.name != "qa":
+        return False
+    sync_root = folder.parent / "lan-sync"
+    trip_dir = sync_root / "trip"
+    expected_db = trip_dir / "travel.sqlite"
+    if any(path.is_symlink() for path in (sync_root, trip_dir, expected_db, raw)):
+        return False
+    return (
+        (sync_root / "context.json").is_file()
+        and expected_db.is_file()
+        and resolved == expected_db.resolve()
+    )
+
+
 def validate(folder, chosen, ports):
     if len(ports) != 2 or len(set(ports)) != 2 or not all(0 < p < 65536 for p in ports):
         raise ValueError("Two distinct explicit TCP ports are required")
@@ -183,10 +204,12 @@ def validate(folder, chosen, ports):
     selected = Path(chosen["database"])
     if selected.name.lower() == "snapshot.sqlite" and (selected.parent / "manifest.json").exists():
         raise ValueError("请先将备份恢复到新目录，再打开恢复副本。")
-    if profile != "application" and not Path(chosen["database"]).is_relative_to(folder):
+    if profile == "synthetic-probe" and not selected.is_relative_to(folder):
         raise ValueError(
             "The synthetic probe database descriptor must stay inside its isolated state directory"
         )
+    if profile == "application-qa" and not is_allowed_qa_database(folder, selected):
+        raise ValueError("QA database must stay inside its isolated state directory")
     if profile != "synthetic-probe":
         # Surface ownership errors to the launcher before spawning a supervisor.
         check_database_owner(chosen)

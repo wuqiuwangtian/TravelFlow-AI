@@ -8,7 +8,15 @@ import subprocess
 import sys
 from pathlib import Path
 
-from desktop.runtime import ROOT, instance_lock, mode, prepare, selection, write_json
+from desktop.runtime import (
+    ROOT,
+    instance_lock,
+    is_allowed_qa_database,
+    mode,
+    prepare,
+    selection,
+    write_json,
+)
 
 
 def python_path():
@@ -183,9 +191,10 @@ def prepare_application():
 
 def application_selection(folder, profile, database=None, env_file=None):
     if profile == "application-qa":
-        database = (database or folder / "qa.sqlite").resolve()
-        if not database.is_relative_to(folder):
+        raw_database = Path(database) if database is not None else folder / "qa.sqlite"
+        if not is_allowed_qa_database(folder, raw_database):
             raise ValueError("QA database must stay inside its isolated state directory")
+        database = raw_database.resolve()
         chosen = selection(database)
         chosen.update(profile=profile, env_file=str(folder / "qa.env"))
         return chosen

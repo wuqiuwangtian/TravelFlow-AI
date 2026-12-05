@@ -2771,6 +2771,482 @@ class ConsoleTests(unittest.TestCase):
             finally:
                 manager.stop(timeout=10.0)
 
+    @unittest.skipUnless(
+        sync_backend_python() is not None,
+        "backend .venv python not available for LAN sync subprocess",
+    )
+    def test_console_open_isolated_sync_trip_edit_via_travel_api_conflict_and_reopen(self):
+        """End-to-end: open isolated sync DB in application-qa, edit mobile expense, verify queue.
+
+        Covers:
+        1. Sync service initializes <folder>/lan-sync/trip/travel.sqlite; selects non-default
+           trip & non-primary branch (杭州两日游 / 西溪备选); mobile adds 17.23 CNY via HTTPS.
+        2. Conflict guard: when another DB (qa/qa.sqlite) is running, Console.launch rejects
+           switching to travel.sqlite with a clear message naming qa.sqlite and preserves it.
+        3. Real application-qa backend (desktop/backend.py -> browser_server.py) opens the EXACT
+           same lan-sync/trip/travel.sqlite concurrently with lan_pairing; normal travel page APIs
+           show the mobile expense and amount-only PUT (17.23 -> 21.50) atomically updates the
+           ledger and enqueues an unsent expense.patch pulled & confirmed by the paired client.
+        4. Closing & reopening the console preserves preferences (application-qa + travel.sqlite),
+           selected trip/branch, updated ledger, and confirmed outbound queue.
+        """
+        from desktop.runtime import validate as runtime_validate
+
+        backend_py = sync_backend_python()
+        assert backend_py is not None
+        repo_root = Path(__file__).resolve().parents[2]
+        handoff_script = repo_root / "backend" / "scripts" / "exchange_trip_handoff.py"
+
+        record = open_console(self.folder, browser=False)
+        console_request(record, "/api/sync-start", {"bind_host": "127.0.0.1", "port": 0})
+        snap = self._wait_idle(record)
+        self.assertIsNone(snap["error"])
+        sync = snap["sync"]
+        host = sync["lan_host"]
+        port = sync["lan_port"]
+        pin = sync["cert_sha256"]
+        trip_db = (self.folder / "lan-sync" / "trip" / "travel.sqlite").resolve()
+        self.assertEqual(sync["trip_db"], str(trip_db))
+        self.assertTrue(sync["trip_db_exists"])
+        self.assertEqual(sync["trip"]["database"], str(trip_db))
+
+        # Seed 2nd fictional trip and switch selected target to 杭州两日游 / 西溪备选.
+        seeded = subprocess.run(
+            [
+                str(backend_py),
+                str(handoff_script),
+                "add-second-fictional-trip",
+                "--database",
+                str(trip_db),
+            ],
+            capture_output=True,
+            encoding="utf-8",
+            check=True,
+        )
+        hz = json.loads(seeded.stdout)["second_trip"]
+        hz_tid = hz["travel_id"]
+        hz_fork_bid = hz["fork_branch_id"]
+        hz_fork_head = hz["fork_revision_id"]
+        dataset_id = sync["trip"]["dataset_id"]
+
+        console_request(
+            record,
+            "/api/sync-select-target",
+            {"travel_id": hz_tid, "branch_id": hz_fork_bid},
+        )
+        snap_sel = self._wait_idle(record)
+        self.assertIsNone(snap_sel["error"])
+        self.assertEqual(snap_sel["sync"]["trip"]["travel_id"], hz_tid)
+        self.assertEqual(snap_sel["sync"]["trip"]["branch_id"], hz_fork_bid)
+
+        # Pair & authorize a device on 杭州两日游 / 西溪备选, then submit 17.23 CNY expense.
+        console_request(record, "/api/sync-open-pairing", {"ttl_seconds": 120})
+        snap_pair = self._wait_idle(record)
+        self.assertIsNone(snap_pair["error"])
+        pairing = snap_pair["sync"]["pairing"]
+        paired_id = "paired-qa-open-1"
+        biz_id = "biz-qa-open-1"
+        nonce = secrets.token_hex(12)
+        st_req, req = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/pair/request",
+            expected_cert_sha256=pin,
+            body={
+                "pairing_session_id": pairing["pairing_session_id"],
+                "pairing_code": pairing["pairing_code"],
+                "device_id": paired_id,
+                "device_name": "QA Open Phone",
+                "client_nonce": nonce,
+            },
+        )
+        self.assertEqual(st_req, 200)
+        sas = compute_sas_code(
+            pairing_code=pairing["pairing_code"],
+            cert_sha256=pin,
+            pairing_session_id=pairing["pairing_session_id"],
+            device_id=paired_id,
+            client_nonce=nonce,
+            server_nonce=req["server_nonce"],
+        )
+        console_request(
+            record, "/api/sync-approve", {"request_id": req["request_id"], "sas_code": sas}
+        )
+        self.assertIsNone(self._wait_idle(record)["error"])
+        st_done, done = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/pair/complete",
+            expected_cert_sha256=pin,
+            body={
+                "request_id": req["request_id"],
+                "device_id": paired_id,
+                "client_nonce": nonce,
+                "sas_code": sas,
+            },
+        )
+        self.assertEqual(st_done, 200)
+        base_hdr = {
+            "Authorization": f"Bearer {done['device_token']}",
+            "X-Device-Id": paired_id,
+        }
+        console_request(
+            record,
+            "/api/sync-authorize",
+            {
+                "device_id": paired_id,
+                "source_device_id": biz_id,
+                "travel_id": hz_tid,
+                "branch_id": hz_fork_bid,
+                "can_read_expense_snapshot": True,
+                "can_read_itinerary_snapshot": True,
+            },
+        )
+        self.assertIsNone(self._wait_idle(record)["error"])
+
+        st_sc, bd_sc = pinned_https_request(
+            host,
+            port,
+            "GET",
+            "/exchange/scope",
+            expected_cert_sha256=pin,
+            headers={**base_hdr, "X-Exchange-Scope-Version": "0.1.0-candidate.2"},
+        )
+        self.assertEqual(st_sc, 200)
+        gv = bd_sc["scope"]["grant_version"]
+        auth_hdr = {**base_hdr, "X-Exchange-Grant-Version": gv}
+
+        create_raw = json.dumps(
+            {
+                "profile": "p1-host-control-1",
+                "kind": "expense.create",
+                "operation": {
+                    "dataset_id": dataset_id,
+                    "source_device_id": biz_id,
+                    "operation_id": "op-qa-open-1",
+                },
+                "target": {
+                    "travel_id": hz_tid,
+                    "branch_id": hz_fork_bid,
+                    "entity_id": "exp-qa-open-1",
+                },
+                "expected_revision_id": hz_fork_head,
+                "payload": {
+                    "title": "西溪摇橹船票",
+                    "amount_cents": 1723,
+                    "currency": "CNY",
+                    "paid_on": None,
+                    "category": "ticket",
+                    "day": None,
+                    "activity_id": None,
+                    "notes": "手机离线记账",
+                    "receipt_ids": [],
+                    "allow_shared_receipts": False,
+                    "budget_item_id": None,
+                    "settles_budget": False,
+                },
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        st_cr, bd_cr = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-create",
+            expected_cert_sha256=pin,
+            raw_body=create_raw,
+            headers=auth_hdr,
+        )
+        self.assertEqual(st_cr, 200)
+        mobile_head = bd_cr["receipt"]["result_revision_id"]
+
+        # 2. Verify conflict protection when another database (qa/qa.sqlite) is running,
+        #    and verify runtime.validate accepts lan-sync/trip/travel.sqlite under qa/.
+        qa_dir = prepare(self.folder / "qa")
+        other_db = (qa_dir / "qa.sqlite").resolve()
+        ready_doc = {
+            "ready": True,
+            "errors": [],
+            "mode": "wsl",
+            "backend_python": str(backend_py),
+            "node": "node",
+            "dist": ".next-desktop-wsl",
+            "build_id": "fixture-build",
+        }
+        other_running = {
+            "ready": True,
+            "selection": {
+                "profile": "application-qa",
+                "mode": "wsl",
+                "project": str(repo_root),
+                "backend_cwd": str(repo_root / "backend"),
+                "database": str(other_db),
+                "env_file": str((qa_dir / "qa.env").resolve()),
+            },
+            "services": [
+                {"role": "backend", "port": 18411, "database": str(other_db), "healthy": True},
+                {"role": "frontend", "port": 18412, "healthy": True},
+            ],
+        }
+        with (
+            patch("desktop.console.doctor", return_value=ready_doc),
+            patch("desktop.application.doctor", return_value=ready_doc),
+            patch("desktop.console.current", return_value=other_running),
+            patch("desktop.console.ensure_host_ports"),
+        ):
+            local_console = Console(self.folder)
+            local_console.active = qa_dir
+            local_console.inspect(
+                {
+                    "profile": "application-qa",
+                    "database": str(trip_db),
+                    "ports": [18411, 18412],
+                }
+            )
+            self.assertEqual(local_console.preview["selection"]["database"], str(trip_db))
+            runtime_validate(qa_dir, local_console.preview["selection"], [18411, 18412])
+            with self.assertRaises(ValueError) as conflict_err:
+                local_console.launch({"confirmation": local_console.preview["confirmation"]})
+            self.assertIn("qa.sqlite", str(conflict_err.exception))
+            self.assertIn("已保留原实例", str(conflict_err.exception))
+            self.assertIn("请先停止当前应用", str(conflict_err.exception))
+            self.assertEqual(local_console.active, qa_dir)
+            self.assertFalse((self.folder / "preferences.json").exists())
+
+        # 3. Launch REAL application-qa backend (desktop/backend.py -> browser_server.py) on the
+        #    EXACT same lan-sync/trip/travel.sqlite while lan_pairing is running concurrently!
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            qa_backend_port = sock.getsockname()[1]
+        qa_env_file = qa_dir / "qa.env"
+        if not qa_env_file.exists():
+            qa_env_file.write_text("# Isolated QA\n", encoding="utf-8")
+        svc_token = secrets.token_hex(16)
+        svc_instance = secrets.token_hex(8)
+        qa_env = {
+            **os.environ,
+            "APP_ENV_FILE": str(qa_env_file),
+            "APP_HOST": "127.0.0.1",
+            "APP_PORT": str(qa_backend_port),
+            "SESSION_DB_PATH": str(trip_db),
+            "TRAVELFLOW_PROBE_INSTANCE": svc_instance,
+            "TRAVELFLOW_SERVICE_TOKEN": svc_token,
+            "TRAVELFLOW_RUNTIME_PROFILE": "application-qa",
+            "LLM_API_KEY": "",
+            "SEARCH_API_KEY": "",
+            "AMAP_API_KEY": "",
+            "PYTHONIOENCODING": "utf-8",
+        }
+        backend_proc = subprocess.Popen(
+            [
+                str(backend_py),
+                str(repo_root / "desktop" / "backend.py"),
+                "serve",
+                "--port",
+                str(qa_backend_port),
+            ],
+            cwd=repo_root / "backend",
+            env=qa_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def qa_api(method: str, path: str, body=None, headers=None):
+            req_headers = {"Content-Type": "application/json", **(headers or {})}
+            data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
+            req_obj = urllib.request.Request(
+                f"http://127.0.0.1:{qa_backend_port}{path}",
+                data=data,
+                headers=req_headers,
+                method=method,
+            )
+            with opener.open(req_obj, timeout=10) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        try:
+            ready_deadline = time.monotonic() + 20.0
+            rt_info = None
+            while time.monotonic() < ready_deadline:
+                if backend_proc.poll() is not None:
+                    err_txt = (backend_proc.stderr.read() or b"").decode("utf-8", errors="replace")
+                    self.fail(f"application-qa backend exited early: {err_txt[-2000:]}")
+                try:
+                    rt_info = qa_api(
+                        "GET",
+                        "/_travelflow_runtime",
+                        headers={"X-TravelFlow-Control": svc_token},
+                    )
+                    break
+                except (OSError, urllib.error.URLError):
+                    time.sleep(0.1)
+            self.assertIsNotNone(rt_info)
+            assert rt_info is not None
+            self.assertEqual(rt_info["database"], str(trip_db))
+            self.assertEqual(rt_info["config_source"], "fixed-qa")
+            self.assertTrue(rt_info["database_opened"])
+
+            # Normal travel page APIs read the selected trip & non-primary branch + mobile expense.
+            sess_detail = qa_api("GET", f"/api/sessions/{hz_tid}")
+            self.assertEqual(sess_detail["session"]["title"], "杭州两日游")
+            self.assertIn(hz_fork_bid, {b["id"] for b in sess_detail["branches"]})
+            branch_versions = sess_detail["versions"][hz_fork_bid]
+            self.assertEqual(branch_versions[-1]["id"], mobile_head)
+
+            msgs = qa_api("GET", f"/api/branches/{hz_fork_bid}/messages")
+            self.assertIn("messages", msgs)
+
+            ver_before = qa_api("GET", f"/api/versions/{mobile_head}")
+            exps_before = ver_before["itinerary"]["expenses"]
+            mobile_exp = next((e for e in exps_before if e["id"] == "exp-qa-open-1"), None)
+            self.assertIsNotNone(mobile_exp)
+            assert mobile_exp is not None
+            self.assertEqual(mobile_exp["amount_cents"], 1723)
+            self.assertEqual(mobile_exp["title"], "西溪摇橹船票")
+
+            # Edit amount (17.23 -> 21.50) with the exact TravelLedger ExpenseInput payload.
+            edit_payload = {
+                "title": mobile_exp["title"],
+                "amount": "21.50",
+                "category": mobile_exp["category"],
+                "day": mobile_exp["day"],
+                "activity_id": mobile_exp["activity_id"],
+                "notes": mobile_exp["notes"],
+                "receipt_ids": mobile_exp.get("receipt_ids") or [],
+                "budget_item_id": mobile_exp["budget_item_id"],
+                "settles_budget": mobile_exp["settles_budget"],
+            }
+            ver_after = qa_api(
+                "PUT", f"/api/versions/{mobile_head}/expenses/exp-qa-open-1", edit_payload
+            )
+            edited_head = ver_after["version"]["id"]
+            self.assertNotEqual(edited_head, mobile_head)
+            exps_after = ver_after["itinerary"]["expenses"]
+            self.assertEqual(len(exps_after), 2)
+            self.assertEqual(
+                next(e["amount_cents"] for e in exps_after if e["id"] == "exp-qa-open-1"),
+                2150,
+            )
+
+            # Management page immediately sees updated ledger & 1 pending outbound patch!
+            snap_after_edit = console_request(record, "/api/state")
+            self.assertEqual(snap_after_edit["sync"]["trip"]["head_revision_id"], edited_head)
+            self.assertEqual(snap_after_edit["sync"]["trip"]["paid_cents"], 4200 + 2150)
+            self.assertEqual(snap_after_edit["sync"]["trip"]["pending_outbound_count"], 1)
+            self.assertEqual(snap_after_edit["sync"]["trip"]["confirmed_outbound_count"], 0)
+
+            # Paired mobile client pulls the patch enqueued by the travel page & confirms it.
+            st_pull, bd_pull = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-patch/pull",
+                expected_cert_sha256=pin,
+                raw_body=b"{}",
+                headers=auth_hdr,
+            )
+            self.assertEqual(st_pull, 200)
+            self.assertEqual(len(bd_pull["items"]), 1)
+            patch_item = bd_pull["items"][0]
+            self.assertEqual(patch_item["entity_id"], "exp-qa-open-1")
+            self.assertEqual(patch_item["expected_revision_id"], mobile_head)
+            self.assertEqual(patch_item["source_revision_id"], edited_head)
+            patch_cmd = json.loads(patch_item["raw_command_json"])
+            self.assertEqual(patch_cmd["patch"]["amount_cents"], 2150)
+
+            confirm_receipt = {
+                "ok": True,
+                "replayed": False,
+                "state": "committed",
+                "receipt": {
+                    "operation": {
+                        "dataset_id": patch_item["dataset_id"],
+                        "source_device_id": patch_item["source_device_id"],
+                        "operation_id": patch_item["operation_id"],
+                    },
+                    "kind": "expense.patch",
+                    "canonical_profile": "p1-host-intent-c14n-1",
+                    "intent_sha256": patch_item["intent_sha256"],
+                    "effect": "changed",
+                    "result_revision_id": "m-rev-qa-open-2",
+                    "synced_desktop_revision_id": edited_head,
+                    "travel_id": hz_tid,
+                    "branch_id": hz_fork_bid,
+                    "entity_id": "exp-qa-open-1",
+                    "origin_direction": "received",
+                },
+            }
+            st_conf, bd_conf = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-patch/confirm",
+                expected_cert_sha256=pin,
+                raw_body=json.dumps(confirm_receipt, ensure_ascii=False).encode("utf-8"),
+                headers=auth_hdr,
+            )
+            self.assertEqual(st_conf, 200)
+            self.assertTrue(bd_conf["confirmed"])
+
+            # Other branches remain untouched!
+            snap_confirmed = console_request(record, "/api/state")
+            self.assertEqual(snap_confirmed["sync"]["trip"]["pending_outbound_count"], 0)
+            self.assertEqual(snap_confirmed["sync"]["trip"]["confirmed_outbound_count"], 1)
+            avail_by_id = {
+                (t["travel_id"], b["branch_id"]): b["paid_cents"]
+                for t in snap_confirmed["sync"]["available_trips"]
+                for b in t["branches"]
+            }
+            self.assertEqual(avail_by_id[(hz_tid, hz["main_branch_id"])], 15000)
+            self.assertEqual(avail_by_id[(hz_tid, hz_fork_bid)], 4200 + 2150)
+        finally:
+            try:
+                qa_api("POST", "/_travelflow_shutdown", headers={"X-TravelFlow-Control": svc_token})
+            except Exception:
+                backend_proc.terminate()
+            try:
+                backend_proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                backend_proc.kill()
+                backend_proc.wait(timeout=5)
+            for stream in (backend_proc.stdout, backend_proc.stderr):
+                if stream is not None:
+                    stream.close()
+
+        # 4. Persist isolated sync DB selection through Console.inspect/launch, close & reopen
+        #    the real console, and confirm the reopened data source & ledger state!
+        with (
+            patch("desktop.console.doctor", return_value=ready_doc),
+            patch("desktop.application.doctor", return_value=ready_doc),
+            patch("desktop.console.current", return_value=None),
+            patch("desktop.console.ensure_host_ports"),
+            patch("desktop.console.start"),
+        ):
+            local_console = Console(self.folder)
+            local_console.inspect(
+                {
+                    "profile": "application-qa",
+                    "database": str(trip_db),
+                    "ports": [18411, 18412],
+                }
+            )
+            local_console.launch({"confirmation": local_console.preview["confirmation"]})
+
+        close_console(self.folder)
+        record2 = open_console(self.folder, browser=False)
+        snap_reopened = console_request(record2, "/api/state")
+        self.assertEqual(snap_reopened["preferences"]["profile"], "application-qa")
+        self.assertEqual(snap_reopened["preferences"]["database"], str(trip_db))
+        self.assertEqual(snap_reopened["sync"]["trip_db"], str(trip_db))
+        self.assertEqual(snap_reopened["sync"]["trip"]["travel_id"], hz_tid)
+        self.assertEqual(snap_reopened["sync"]["trip"]["branch_id"], hz_fork_bid)
+        self.assertEqual(snap_reopened["sync"]["trip"]["paid_cents"], 4200 + 2150)
+        self.assertEqual(snap_reopened["sync"]["trip"]["pending_outbound_count"], 0)
+        self.assertEqual(snap_reopened["sync"]["trip"]["confirmed_outbound_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

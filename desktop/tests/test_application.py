@@ -26,6 +26,46 @@ class ApplicationPreflightTests(unittest.TestCase):
                 application_selection(folder, "application-qa", outside)
             self.assertFalse(outside.exists())
 
+    def test_qa_allows_sibling_isolated_sync_trip_db_and_rejects_symlinks_or_uninitialized(self):
+        with tempfile.TemporaryDirectory() as directory:
+            console_dir = prepare(Path(directory) / "console")
+            qa_dir = prepare(console_dir / "qa")
+            sync_root = prepare(console_dir / "lan-sync")
+            trip_dir = prepare(sync_root / "trip")
+            sync_db = trip_dir / "travel.sqlite"
+            sync_db.write_bytes(b"")
+
+            # Missing context.json -> still rejected.
+            with self.assertRaises(ValueError):
+                application_selection(qa_dir, "application-qa", sync_db)
+
+            # With initialized context.json -> explicitly allowed under console's qa folder.
+            (sync_root / "context.json").write_text('{"dataset_id":"test"}\n', encoding="utf-8")
+            chosen = application_selection(qa_dir, "application-qa", sync_db)
+            self.assertEqual(chosen["profile"], "application-qa")
+            self.assertEqual(chosen["database"], str(sync_db.resolve()))
+            self.assertEqual(chosen["env_file"], str((qa_dir / "qa.env").resolve()))
+
+            # Non-qa folder name or unrelated sibling file -> still rejected.
+            other_dir = prepare(console_dir / "other")
+            with self.assertRaises(ValueError):
+                application_selection(other_dir, "application-qa", sync_db)
+            other_db = trip_dir / "other.sqlite"
+            other_db.write_bytes(b"")
+            with self.assertRaises(ValueError):
+                application_selection(qa_dir, "application-qa", other_db)
+
+            # Symlinked travel.sqlite pointing outside -> strictly rejected.
+            outside = Path(directory) / "personal.sqlite"
+            outside.write_bytes(b"")
+            sync_db.unlink()
+            try:
+                sync_db.symlink_to(outside)
+            except OSError:
+                return
+            with self.assertRaises(ValueError):
+                application_selection(qa_dir, "application-qa", sync_db)
+
     def test_application_requires_explicit_existing_config(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

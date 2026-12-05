@@ -525,3 +525,21 @@ $env:TRAVELFLOW_SYNC_PYTHON = "$env:TEMP\travelflow-win-py313-venv\Scripts\pytho
   2. **授权后服务端权威作用域核对**：桌面端可新增需已配对凭据鉴权（`Authorization` + `X-Device-Id`）的只读接口 `GET /exchange/scope`，返回当前 `device_exchange_grants` 绑定的权威 `(dataset_id, travel_id, travel_title, branch_id, branch_title)` 与 4 项独立权限位（`can_write`、`can_lookup_receipt`、`can_read_expense_snapshot`、`can_read_itinerary_snapshot`）；新版手机在首次拉取快照、恢复重连或发现 `403 unauthorized` 时调用该接口核对服务端权威目标与本机绑定是否一致，若不一致则禁止静默覆盖缓存并引导用户确认切换或重新配对。
   3. **多旅本地数据与待发队列隔离**：新版手机若支持切换或管理多趟旅行，须按 `(dataset_id, travel_id, branch_id)` 分桶持久化消费缓存、行程缓存与待发操作队列；禁止把旧目标的未送达命令发往新目标，并在收到目标切换提示时显式保留而非静默丢弃旧目标本地记录。
   4. **日常个人旅行库边界**：日常个人旅行库接入仍不在本阶段范围内，须单独评审备份恢复与误选防护后再开放。
+
+## 8. 从桌面正常旅行页面打开同一份隔离同步库（2026-12-05）
+
+### 8.1 既有数据库核对
+
+| 入口 | 实际打开的数据库 | 备注 |
+| --- | --- | --- |
+| 局域网同步服务（`desktop/lan_sync.py` → `desktop/lan_pairing.py`） | `<state_dir>/lan-sync/trip/travel.sqlite` | 首次启动由 `exchange_trip_handoff.py init-trip` 初始化虚构隔离库，WAL 模式 + `BEGIN IMMEDIATE` |
+| 隔离体验（`application-qa`，`desktop/application.py` + `desktop/backend.py`） | 默认 `<state_dir>/qa/qa.sqlite`；现支持同一管理目录下的 `<state_dir>/lan-sync/trip/travel.sqlite` | 使用固定 `<state_dir>/qa/qa.env` 与空外部密钥（不触碰个人 `.env`）；`is_allowed_qa_database` 仅放行 `qa/` 目录内库与同管理目录下已初始化且非符号链接的 `lan-sync/trip/travel.sqlite`，任意外部库与符号链接仍拒绝 |
+| 真实应用（`application`） | 用户显式 `--env-file` / `--database` 指定的库 | 不受隔离同步入口改写 |
+| 正常旅行页面（`frontend/app/chat/[sessionId]/page.tsx`） | 经 `application-qa` 后端读取当前打开库 | 原生支持 `/chat/<travel_id>?branch=<branch_id>` 直达所选分支，`TravelLedger` / `BudgetPanel` 保存金额更正直走 `PUT /api/versions/{version_id}/expenses/{expense_id}` 并自动原子入队 `exchange_outbound_operations` |
+
+### 8.2 管理页入口与保护
+
+- 管理页在同步区明确显示 `隔离同步数据库`（`sync.trip_db`），与上方运行状态的 `实际打开的数据`（来自后端实时 `PRAGMA database_list`）可直接对照。
+- **未启动旅行助手时**：点击「在隔离体验中填入并预览此库」自动填入 `profile = application-qa`、`database = <state_dir>/lan-sync/trip/travel.sqlite` 并复用既有 `/api/inspect` → 人工勾选确认 → `/api/start` 路径启动；同时将选择持久化到 `preferences.json`，关闭重开管理器后仍保留该数据来源。
+- **已运行同一隔离同步库且就绪时**：管理页显示直达链接「在旅行页面打开「<旅行名> / <分支名>」」（`/chat/<travel_id>?branch=<branch_id>`），随管理页切换目标旅行／分支即时更新；目标归档或不可用时隐藏链接。
+- **已有实例打开其他数据库时**：管理页禁用一键填入并隐藏打开链接，以告警明确列出当前打开库与隔离同步库、说明**已保留原实例**；后端 `Console.launch` 同样拒绝切换并保留原运行实例与配置，须先点击「停止旅行助手」后再切换。
