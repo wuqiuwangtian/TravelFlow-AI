@@ -40,7 +40,7 @@ from desktop.runtime import (
     recover as recover_runtime,
 )
 
-CONSOLE_VERSION = 11
+CONSOLE_VERSION = 12
 ASSETS = Path(__file__).with_name("ui")
 _LAUNCHED = []
 
@@ -346,7 +346,12 @@ class Console:
             if running and (
                 self.active != folder or identity(running["selection"]) != identity(chosen)
             ):
-                raise ValueError("请先停止当前应用，再切换配置或数据。")
+                running_db = running.get("selection", {}).get("database") or ""
+                detail = f"（当前打开：{running_db}）" if running_db else ""
+                raise ValueError(
+                    f"已有运行中的实例正在使用其他配置或数据库{detail}；"
+                    "已保留原实例，请先停止当前应用，再切换配置或数据。"
+                )
         if not running:
             ensure_host_ports(self.folder, preview["ports"])
         # Persist the target before launch so a failed/slow startup remains stoppable on reopen.

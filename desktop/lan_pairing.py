@@ -738,10 +738,10 @@ class _TripExchangeBridge:
         from exchange_trip_handoff import (  # type: ignore[import-not-found]
             _OfflineNoopLLM,
             _OfflineNoopSearch,
-            _validate_handoff_database,
+            validate_handoff_database,
         )
 
-        self.trip_db = _validate_handoff_database(trip_db)
+        self.trip_db = validate_handoff_database(trip_db)
         self.op_timeout = float(op_timeout)
         self.shutdown_drain_timeout = max(0.0, float(shutdown_drain_timeout))
         self.cancel_wait_timeout = max(0.05, float(cancel_wait_timeout))

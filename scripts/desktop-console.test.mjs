@@ -634,3 +634,205 @@ test('management UI selects target trip/branch, previews target before auth, and
   const authBtnDisabled = findAll(list, (n) => n.dataset?.action === 'sync-authorize')[0];
   assert.equal(authBtnDisabled.disabled, true);
 });
+
+test('management UI opens isolated sync trip/branch via application-qa and preserves other running databases', async () => {
+  const posts = [];
+  const makeEl = (tag) => {
+    const listeners = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      className: '',
+      _text: '',
+      get textContent() { return this._text; },
+      set textContent(v) { this._text = String(v); if (this._text === '') this.children = []; },
+      value: '',
+      href: '#',
+      checked: false,
+      disabled: false,
+      hidden: false,
+      type: '',
+      dataset: {},
+      children: [],
+      appendChild(child) { this.children.push(child); return child; },
+      addEventListener(name, cb) { listeners.set(name, cb); },
+      dispatchEvent(ev) { listeners.get(ev.type)?.(ev); },
+      focus() {},
+      click() { listeners.get('click')?.(); },
+    };
+  };
+  const nodes = new Map();
+  const node = (id) => {
+    if (!nodes.has(id)) nodes.set(id, makeEl('div'));
+    return nodes.get(id);
+  };
+  node('backend-port').value = '8000';
+  node('frontend-port').value = '3100';
+  const syncDbPath = '/tmp/console/lan-sync/trip/travel.sqlite';
+  const otherDbPath = '/tmp/console/qa/qa.sqlite';
+  const fixture = {
+    mode: 'wsl',
+    preferences: {},
+    runtime: null,
+    runtime_unverified: false,
+    state_error: null,
+    sync: {
+      running: true,
+      windows_native: false,
+      backend_python_ready: true,
+      bind_candidates: ['127.0.0.1'],
+      config: { bind_host: '127.0.0.1', port: 18443, san_ips: [] },
+      lan_host: '127.0.0.1',
+      lan_port: 18443,
+      cert_sha256: 'd'.repeat(64),
+      exchange_enabled: true,
+      pairing: null,
+      pairing_json: null,
+      pending_requests: [],
+      devices: [],
+      exchange_grants: [],
+      observed_source_devices: {},
+      available_trips: [],
+      target_unavailable: false,
+      target_error: null,
+      trip_db: syncDbPath,
+      trip_db_exists: true,
+      trip: {
+        title: '北京三日游',
+        branch_title: '主方案',
+        dataset_id: 'p3-d1-handoff-dataset',
+        travel_id: '92ba6a148a17',
+        branch_id: 'f4f921d01f4e',
+        database: syncDbPath,
+        head_revision_id: '9639db1eb3b8',
+        expense_count: 2,
+        paid_cents: 10358,
+        pending_outbound_count: 0,
+        confirmed_outbound_count: 0,
+      },
+    },
+  };
+  const context = vm.createContext({
+    document: {
+      getElementById: node,
+      querySelectorAll: () => [],
+      createElement: makeEl,
+      createTextNode: (text) => ({ nodeType: 3, textContent: text, children: [] }),
+      documentElement: { dataset: {} },
+      visibilityState: 'visible',
+      addEventListener() {},
+    },
+    window: { confirm: () => true, addEventListener() {} },
+    location: { hash: '#fixture' },
+    history: { replaceState() {} },
+    sessionStorage: { setItem() {} },
+    fetch: (path, options) => Promise.resolve().then(() => {
+      if (options?.method === 'POST') {
+        posts.push({ path, body: JSON.parse(options.body) });
+        return response({ accepted: true });
+      }
+      return response(fixture);
+    }),
+    AbortController,
+    setInterval() {},
+    setTimeout: () => Symbol(),
+    clearTimeout() {},
+  });
+  vm.runInContext(source, context);
+  await tick();
+  await vm.runInContext('refresh()', context);
+
+  // 1. Idle state: shows isolated sync DB, hides direct trip link, enables fill-and-preview button.
+  assert.equal(node('sync-db').textContent, syncDbPath);
+  assert.equal(node('sync-open-trip').hidden, true);
+  assert.equal(node('sync-use-trip-db').hidden, false);
+  assert.equal(node('sync-use-trip-db').disabled, false);
+
+  // Clicking fill-and-preview populates application-qa + syncDbPath and posts /api/inspect.
+  node('sync-use-trip-db').click();
+  await tick();
+  await tick();
+  await tick();
+  assert.equal(node('profile').value, 'application-qa');
+  assert.equal(node('env-file').value, '');
+  assert.equal(node('database').value, syncDbPath);
+  assert.deepEqual(posts[0], {
+    path: '/api/inspect',
+    body: {
+      profile: 'application-qa',
+      env_file: '',
+      database: syncDbPath,
+      ports: [8000, 3100],
+    },
+  });
+
+  // 2. When another database is already open: preserves instance, hides trip link, disables button,
+  //    and shows explicit warning naming both databases.
+  fixture.runtime = {
+    ready: true,
+    checked_at: 100,
+    selection: { profile: 'application-qa', database: otherDbPath, env_file: '/tmp/console/qa/qa.env' },
+    services: [
+      { role: 'backend', port: 8000, database: otherDbPath, healthy: true },
+      { role: 'frontend', port: 3100, healthy: true },
+    ],
+  };
+  await vm.runInContext('refresh()', context);
+  assert.equal(node('sync-open-trip').hidden, true);
+  assert.equal(node('sync-use-trip-db').disabled, true);
+  assert.equal(node('sync-app-notice').hidden, false);
+  assert.equal(node('sync-app-notice').className, 'sync-warn');
+  assert.match(node('sync-app-notice').textContent, /qa\.sqlite/);
+  assert.match(node('sync-app-notice').textContent, /travel\.sqlite/);
+  assert.match(node('sync-app-notice').textContent, /已保留原实例/);
+
+  // 3. When TravelFlow is running on the SAME isolated sync DB & ready:
+  //    hides fill button and links directly to /chat/<travel_id>?branch=<branch_id>.
+  fixture.runtime = {
+    ready: true,
+    checked_at: 200,
+    selection: { profile: 'application-qa', database: syncDbPath, env_file: '/tmp/console/qa/qa.env' },
+    services: [
+      { role: 'backend', port: 8000, database: syncDbPath, healthy: true },
+      { role: 'frontend', port: 3100, healthy: true },
+    ],
+  };
+  await vm.runInContext('refresh()', context);
+  assert.equal(node('sync-use-trip-db').hidden, true);
+  assert.equal(node('sync-open-trip').hidden, false);
+  assert.equal(
+    node('sync-open-trip').href,
+    'http://127.0.0.1:3100/chat/92ba6a148a17?branch=f4f921d01f4e',
+  );
+  assert.match(node('sync-open-trip').textContent, /北京三日游 \/ 主方案/);
+
+  delete fixture.runtime.services[0].database;
+  await vm.runInContext('refresh()', context);
+  assert.equal(node('sync-open-trip').hidden, true);
+  fixture.runtime.services[0].database = syncDbPath;
+  fixture.runtime_unverified = true;
+  await vm.runInContext('refresh()', context);
+  assert.equal(node('sync-open-trip').hidden, true);
+  fixture.runtime_unverified = false;
+
+  // Switching selected trip/branch immediately updates the travel-page deep link.
+  fixture.sync.trip = {
+    ...fixture.sync.trip,
+    title: '杭州两日游',
+    branch_title: '西溪备选',
+    travel_id: '7e4a9c2b10f5',
+    branch_id: 'd9f1b3c5e812',
+  };
+  await vm.runInContext('refresh()', context);
+  assert.equal(
+    node('sync-open-trip').href,
+    'http://127.0.0.1:3100/chat/7e4a9c2b10f5?branch=d9f1b3c5e812',
+  );
+  assert.match(node('sync-open-trip').textContent, /杭州两日游 \/ 西溪备选/);
+
+  // Unavailable target hides the direct trip link.
+  fixture.sync.target_unavailable = true;
+  fixture.sync.trip = null;
+  await vm.runInContext('refresh()', context);
+  assert.equal(node('sync-open-trip').hidden, true);
+  assert.equal(node('sync-app-notice').className, 'sync-warn');
+});

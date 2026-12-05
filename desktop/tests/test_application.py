@@ -26,6 +26,44 @@ class ApplicationPreflightTests(unittest.TestCase):
                 application_selection(folder, "application-qa", outside)
             self.assertFalse(outside.exists())
 
+    def test_qa_rejects_symlinks_and_uninitialized_sync_trip_db(self):
+        with tempfile.TemporaryDirectory() as directory:
+            console_dir = prepare(Path(directory) / "console")
+            qa_dir = prepare(console_dir / "qa")
+            sync_root = prepare(console_dir / "lan-sync")
+            trip_dir = prepare(sync_root / "trip")
+            sync_db = trip_dir / "travel.sqlite"
+            sync_db.write_bytes(b"")
+
+            # Missing context.json -> still rejected.
+            with self.assertRaises(ValueError):
+                application_selection(qa_dir, "application-qa", sync_db)
+
+            # A context beside an empty file does not identify an initialized trip.
+            (sync_root / "context.json").write_text('{"dataset_id":"test"}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                application_selection(qa_dir, "application-qa", sync_db)
+
+            # Non-qa folder name or unrelated sibling file -> still rejected.
+            other_dir = prepare(console_dir / "other")
+            with self.assertRaises(ValueError):
+                application_selection(other_dir, "application-qa", sync_db)
+            other_db = trip_dir / "other.sqlite"
+            other_db.write_bytes(b"")
+            with self.assertRaises(ValueError):
+                application_selection(qa_dir, "application-qa", other_db)
+
+            # Symlinked travel.sqlite pointing outside -> strictly rejected.
+            outside = Path(directory) / "personal.sqlite"
+            outside.write_bytes(b"")
+            sync_db.unlink()
+            try:
+                sync_db.symlink_to(outside)
+            except OSError:
+                return
+            with self.assertRaises(ValueError):
+                application_selection(qa_dir, "application-qa", sync_db)
+
     def test_application_requires_explicit_existing_config(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

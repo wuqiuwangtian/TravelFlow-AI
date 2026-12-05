@@ -48,6 +48,14 @@ function showError(message) { byId("error").hidden = !message; byId("error").tex
 function formatYuan(cents) {
   return typeof cents === "number" ? (cents / 100).toFixed(2) + " 元（" + cents + " 分）" : "—";
 }
+function sameDbPath(a, b) {
+  if (!a || !b) return false;
+  const norm = (p) =>
+    state?.mode === "windows-native"
+      ? String(p).replace(/\//g, "\\").toLowerCase()
+      : String(p);
+  return norm(a) === norm(b);
+}
 function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -105,6 +113,11 @@ function renderSync(busy) {
       : "未监听";
   byId("sync-cert").textContent = sync.cert_sha256 || "尚未生成（首次启动时创建）";
   const trip = sync.trip;
+  const syncDb = trip?.database || (sync.trip_db_exists ? sync.trip_db : "");
+  const syncDbEl = byId("sync-db");
+  if (syncDbEl) {
+    syncDbEl.textContent = syncDb || "尚未初始化（首次启动同步服务时创建）";
+  }
   const availableTrips = Array.isArray(sync.available_trips) ? sync.available_trips : [];
   byId("sync-trip").textContent = targetUnavailable
     ? (targetError || "当前已选中的旅行已归档或分支不可用，请重新选择可用旅行与分支。")
@@ -116,6 +129,77 @@ function renderSync(busy) {
     : trip && trip.expense_count !== null
       ? `${trip.expense_count} 笔消费 · 共 ${formatYuan(trip.paid_cents)} · 分支头 ${trip.head_revision_id} · 待发更正 ${trip.pending_outbound_count} / 已确认 ${trip.confirmed_outbound_count}`
       : "尚未初始化";
+
+  const useTripDbBtn = byId("sync-use-trip-db");
+  const openTripLink = byId("sync-open-trip");
+  const appNoticeEl = byId("sync-app-notice");
+  const runtime = state?.runtime || null;
+  const backendSvc = runtime?.services?.find((service) => service.role === "backend");
+  const frontendSvc = runtime?.services?.find((service) => service.role === "frontend");
+  const actualDb = backendSvc?.database || "";
+  const sameDbRunning = Boolean(runtime && actualDb && syncDb && sameDbPath(actualDb, syncDb));
+  const otherDbRunning = Boolean(runtime && syncDb && (!actualDb || !sameDbPath(actualDb, syncDb)));
+  const tripUrl =
+    connected && sameDbRunning && runtime?.ready && !state.runtime_unverified && !state.state_error && frontendSvc && trip && !targetUnavailable
+      ? `http://127.0.0.1:${frontendSvc.port}/chat/${encodeURIComponent(trip.travel_id)}?branch=${encodeURIComponent(trip.branch_id)}`
+      : "";
+  if (openTripLink) {
+    openTripLink.hidden = !tripUrl;
+    if (tripUrl) {
+      openTripLink.href = tripUrl;
+      openTripLink.textContent = `在旅行页面打开「${trip.title} / ${trip.branch_title || trip.branch_id}」`;
+    } else {
+      openTripLink.href = "#";
+      openTripLink.textContent = "在旅行页面打开当前隔离旅行与分支";
+    }
+  }
+  if (useTripDbBtn) {
+    useTripDbBtn.hidden = !syncDb || sameDbRunning;
+    useTripDbBtn.disabled =
+      busy ||
+      !syncDb ||
+      sameDbRunning ||
+      otherDbRunning ||
+      Boolean(state?.runtime_unverified) ||
+      Boolean(state?.state_error) ||
+      targetUnavailable;
+  }
+  if (appNoticeEl) {
+    if (!syncDb) {
+      appNoticeEl.hidden = true;
+      appNoticeEl.textContent = "";
+    } else if (otherDbRunning) {
+      appNoticeEl.hidden = false;
+      appNoticeEl.className = "sync-warn";
+      appNoticeEl.textContent =
+        `已有运行中的旅行助手实例正在打开其他数据库（${actualDb || "未知路径"}），与当前隔离同步库（${syncDb}）不同；已保留原实例，请先点击上方「停止旅行助手」，再填入隔离同步库并预览启动。`;
+    } else if (state?.runtime_unverified || state?.state_error) {
+      appNoticeEl.hidden = false;
+      appNoticeEl.className = "sync-warn";
+      appNoticeEl.textContent =
+        "当前存在未确认的运行实例状态；已保留现场，请先核对并恢复运行状态后再打开隔离同步库。";
+    } else if (sameDbRunning && targetUnavailable) {
+      appNoticeEl.hidden = false;
+      appNoticeEl.className = "sync-warn";
+      appNoticeEl.textContent =
+        "旅行助手已打开隔离同步库，但当前选中的旅行或分支不可用；请先在下方重新选择可用目标。";
+    } else if (sameDbRunning && !runtime?.ready) {
+      appNoticeEl.hidden = false;
+      appNoticeEl.className = "sync-warn";
+      appNoticeEl.textContent =
+        "旅行助手正在打开此隔离同步库但健康检查尚未通过；请等待就绪或停止后重试。";
+    } else if (sameDbRunning && trip) {
+      appNoticeEl.hidden = false;
+      appNoticeEl.className = "hint";
+      appNoticeEl.textContent =
+        "旅行助手已打开同一隔离同步数据库，点击上方按钮可直接进入所选旅行与分支查看手机新增消费并更正金额。";
+    } else {
+      appNoticeEl.hidden = false;
+      appNoticeEl.className = "hint";
+      appNoticeEl.textContent =
+        "点击「在隔离体验中填入并预览此库」将复用隔离体验（application-qa）启动入口打开此虚构隔离库，不会读取个人数据库或 .env。";
+    }
+  }
 
   const targetErrEl = byId("sync-target-error");
   if (targetErrEl) {
@@ -763,6 +847,27 @@ byId("sync-start").addEventListener("click", () => syncAction("sync-start", {
 }));
 byId("sync-stop").addEventListener("click", () => syncAction("sync-stop", {}));
 byId("sync-open-pairing").addEventListener("click", () => syncAction("sync-open-pairing", { ttl_seconds: 120 }));
+byId("sync-use-trip-db")?.addEventListener("click", () => {
+  const sync = state?.sync;
+  const syncDb = sync?.trip?.database || (sync?.trip_db_exists ? sync?.trip_db : "");
+  if (
+    !syncDb ||
+    state?.runtime ||
+    state?.runtime_unverified ||
+    state?.state_error ||
+    sync?.target_unavailable
+  ) {
+    return;
+  }
+  byId("profile").value = "application-qa";
+  byId("env-file").value = "";
+  byId("database").value = syncDb;
+  dirty = true;
+  byId("confirm").checked = false;
+  byId("initialize").checked = false;
+  render();
+  action("inspect");
+});
 byId("sync-trip-select")?.addEventListener("change", () => {
   const tid = byId("sync-trip-select").value;
   const trips = state?.sync?.available_trips || [];

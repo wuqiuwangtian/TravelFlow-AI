@@ -69,19 +69,12 @@ from app.services.exchange_snapshot import read_authorized_expense_snapshot  # n
 from app.services.itinerary_snapshot import read_authorized_itinerary_snapshot  # noqa: E402
 from app.storage.database import create_connection  # noqa: E402
 from app.storage.session_store import SessionStore  # noqa: E402
-
-HANDOFF_FORMAT = "travelflow-p3-trip-handoff/0-draft"
-HANDOFF_APPLICATION_ID = 0x54465033  # 'TFP3'
-HANDOFF_REQUIRED_TABLES = frozenset(
-    {
-        "handoff_trip_meta",
-        "sessions",
-        "branches",
-        "versions",
-        "plans",
-        "exchange_operation_receipts",
-    }
+from scripts.handoff_database import (  # noqa: E402
+    HANDOFF_APPLICATION_ID,
+    HANDOFF_FORMAT,
+    validate_handoff_database,
 )
+
 SCOPE_REQUIRED_KEYS = frozenset(
     {
         "dataset_id",
@@ -301,7 +294,7 @@ async def _seed_second_fictional_trip_conn(conn: Any) -> dict[str, Any]:
 
 async def _add_second_fictional_trip(db_path: Path) -> dict[str, Any]:
     """Idempotently add the deterministic second fictional trip to an isolated handoff DB."""
-    resolved_db = _validate_handoff_database(db_path)
+    resolved_db = validate_handoff_database(db_path)
     conn = await create_connection(resolved_db)
     try:
         seeded = await _seed_second_fictional_trip_conn(conn)
@@ -359,44 +352,6 @@ def _write_exclusive_bytes(path: Path, content: bytes) -> None:
     except BaseException:
         path.unlink(missing_ok=True)
         raise
-
-
-def _validate_handoff_database(db_path: Path) -> Path:
-    """Read-only verification that db_path is an isolated handoff copy created by init-trip."""
-    if db_path.is_symlink() or not db_path.is_file():
-        raise ValueError("invalid_handoff_database")
-    resolved = db_path.resolve(strict=True)
-    # Opening even a read-only SQLite connection can create WAL/SHM files.
-    # init-trip stamps and closes this database before handing it to callers.
-    with resolved.open("rb") as stream:
-        stream.seek(68)  # SQLite database header: four-byte big-endian application_id.
-        if stream.read(4) != HANDOFF_APPLICATION_ID.to_bytes(4, "big"):
-            raise ValueError("invalid_handoff_database")
-    try:
-        with closing(sqlite3.connect(f"{resolved.as_uri()}?mode=ro", uri=True, timeout=5.0)) as db:
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA trusted_schema=OFF")
-            app_id = db.execute("PRAGMA application_id").fetchone()[0]
-            if app_id != HANDOFF_APPLICATION_ID:
-                raise ValueError("invalid_handoff_database")
-            tables = {
-                row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")
-            }
-            if not tables >= HANDOFF_REQUIRED_TABLES:
-                raise ValueError("invalid_handoff_database")
-            meta = db.execute(
-                "SELECT handoff_format, fixture_database_sha256 FROM handoff_trip_meta WHERE id = 1"
-            ).fetchone()
-            if (
-                meta is None
-                or meta["handoff_format"] != HANDOFF_FORMAT
-                or not isinstance(meta["fixture_database_sha256"], str)
-                or len(meta["fixture_database_sha256"]) != 64
-            ):
-                raise ValueError("invalid_handoff_database")
-    except sqlite3.Error:
-        raise ValueError("invalid_handoff_database") from None
-    return resolved
 
 
 def _load_scope(scope_path: Path) -> ExchangeReceiveScope:
@@ -637,7 +592,7 @@ async def _run_receive(
     *,
     fault: str | None = None,
 ) -> dict[str, Any]:
-    resolved_db = _validate_handoff_database(db_path)
+    resolved_db = validate_handoff_database(db_path)
     scope = _load_scope(scope_path)
     conn = await create_connection(resolved_db)
     settings = Settings(_env_file=None, amap_api_key=None)
@@ -672,7 +627,7 @@ async def _run_receive(
 
 
 async def _run_lookup(db_path: Path, scope_path: Path, raw_bytes: bytes) -> dict[str, Any]:
-    resolved_db = _validate_handoff_database(db_path)
+    resolved_db = validate_handoff_database(db_path)
     scope = _load_scope(scope_path)
     conn = await create_connection(resolved_db)
     try:
@@ -689,7 +644,7 @@ async def _inspect_trip(
     fork_branch_id: str | None = None,
 ) -> dict[str, Any]:
     """Read real trip ledger through existing FastAPI endpoints (no listening socket)."""
-    resolved_db = _validate_handoff_database(db_path)
+    resolved_db = validate_handoff_database(db_path)
     conn = await create_connection(resolved_db)
     settings = Settings(_env_file=None, amap_api_key=None)
     store = SessionStore(conn)
@@ -806,7 +761,7 @@ async def _prepare_outbound(
     query_out: Path | None = None,
 ) -> dict[str, Any]:
     """Durably mark an outbound patch verification_pending and return/write raw command bytes."""
-    resolved_db = _validate_handoff_database(db_path)
+    resolved_db = validate_handoff_database(db_path)
     reserved = {Path(f"{resolved_db}{suffix}") for suffix in ("", "-wal", "-shm", "-journal")}
     for output in (command_out, query_out):
         if output is None:
@@ -863,7 +818,7 @@ async def _confirm_outbound(
     raw_response_bytes: bytes,
 ) -> dict[str, Any]:
     """Verify a raw mobile receipt/lookup response and atomically confirm the outbound row."""
-    resolved_db = _validate_handoff_database(db_path)
+    resolved_db = validate_handoff_database(db_path)
     try:
         raw_response = json.loads(raw_response_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -898,7 +853,7 @@ async def _edit_expense_amount(
     amount: str,
 ) -> dict[str, Any]:
     """Edit only the amount of an expense via the real FastAPI PUT /api/versions/... endpoint."""
-    resolved_db = _validate_handoff_database(db_path)
+    resolved_db = validate_handoff_database(db_path)
     conn = await create_connection(resolved_db)
     settings = Settings(_env_file=None, amap_api_key=None)
     try:
@@ -984,7 +939,7 @@ async def _run_expense_snapshot(
     source_device_id: str,
 ) -> dict[str, Any]:
     """Read an authorized read-only expense snapshot from an isolated handoff DB."""
-    resolved_db = _validate_handoff_database(db_path)
+    resolved_db = validate_handoff_database(db_path)
     scope = _load_scope(scope_path)
     if (
         not scope.can_read_expense_snapshot
@@ -1016,7 +971,7 @@ async def _run_itinerary_snapshot(
     source_device_id: str,
 ) -> dict[str, Any]:
     """Read an authorized day-by-day read-only itinerary snapshot from an isolated handoff DB."""
-    resolved_db = _validate_handoff_database(db_path)
+    resolved_db = validate_handoff_database(db_path)
     scope = _load_scope(scope_path)
     if (
         not scope.can_read_itinerary_snapshot
@@ -1050,7 +1005,7 @@ async def _run_exchange_scope(
     grant_version: str | None = None,
 ) -> dict[str, Any]:
     """Read authoritative read-only exchange scope from an isolated handoff DB."""
-    resolved_db = _validate_handoff_database(db_path)
+    resolved_db = validate_handoff_database(db_path)
     scope = _load_scope(scope_path)
     if (
         source_device_id not in scope.authorized_devices
@@ -1076,7 +1031,7 @@ async def _run_exchange_scope(
 
 async def _outbound_status(db_path: Path, *, branch_id: str | None = None) -> dict[str, Any]:
     """Read persisted outbound operations (pending vs confirmed) on an isolated handoff DB."""
-    resolved_db = _validate_handoff_database(db_path)
+    resolved_db = validate_handoff_database(db_path)
     conn = await create_connection(resolved_db)
     try:
         store = SessionStore(conn)

@@ -1314,6 +1314,8 @@ class LanSyncManager:
                 "target_unavailable": target_unavailable,
                 "target_error": target_state["error"],
                 "unavailable_target": target_state["unavailable_target"],
+                "trip_db": str(self.trip_db),
+                "trip_db_exists": bool(self.trip_db.is_file() and ctx is not None),
                 "trip": trip_info,
             }
 
@@ -1342,5 +1344,7 @@ class LanSyncManager:
             "target_unavailable": target_unavailable,
             "target_error": target_state["error"],
             "unavailable_target": target_state["unavailable_target"],
+            "trip_db": str(self.trip_db),
+            "trip_db_exists": bool(self.trip_db.is_file() and ctx is not None),
             "trip": trip_info,
         }
