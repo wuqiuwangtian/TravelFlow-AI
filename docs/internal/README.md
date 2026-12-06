@@ -13,6 +13,7 @@
 | [PRODUCT_ROADMAP.md](PRODUCT_ROADMAP.md) | 有效产品目标、任务顺序与完成条件 |
 | [handoff/DEVELOPMENT.md](handoff/DEVELOPMENT.md) | 环境、检查命令、隔离测试服务与 Windows 核对方法 |
 | [handoff/VALIDATION.md](handoff/VALIDATION.md) | 验证摘要与临时材料处置 |
+| [handoff/SYNC_EXISTING_TRIP_ASSESSMENT.md](handoff/SYNC_EXISTING_TRIP_ASSESSMENT.md) | 现有桌面旅行接入同步范围（原库直接授权 vs D1 独立副本）的可复跑对比评估 |
 | [ordinary-flow.md](ordinary-flow.md) | 普通用户主流程走查、修复与逐批证据 |
 | [FRONTEND_UPGRADE_PLAN.md](FRONTEND_UPGRADE_PLAN.md) | 前端升级历史计划与交付顺序 |
 
