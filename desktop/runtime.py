@@ -663,22 +663,45 @@ def check_database_owner(chosen, *, missing_ok=True):
     return record, owner
 
 
+def claim_database_owner(chosen, *, retry_incomplete_timeout=0.0):
+    """Atomically claim or verify ``<db>.travelflow-owner.json`` across Windows and WSL.
+
+    Uses ``O_CREAT | O_EXCL`` (``open(..., 'x')``), which is atomic on NTFS across both
+    Windows native and WSL processes even when advisory file locks do not exclude each other.
+    """
+    path = Path(chosen["database"])
+    if not path.parent.is_dir():
+        raise RuntimeError("Database parent directory is missing")
+    record, owner = check_database_owner(chosen)
+    try:
+        stream = record.open("x", encoding="utf-8")
+    except FileExistsError:
+        deadline = time.monotonic() + max(0.0, float(retry_incomplete_timeout))
+        while True:
+            try:
+                check_database_owner(chosen, missing_ok=False)
+                break
+            except RuntimeError as exc:
+                if "尚未写完或已损坏" in str(exc) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                    continue
+                raise
+    else:
+        with stream:
+            json.dump(owner, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+    return record, owner
+
+
 @contextmanager
 def database_lock(chosen):
     path = Path(chosen["database"])
     if not path.parent.is_dir():
         raise RuntimeError("Database parent directory is missing")
     # Report foreign ownership before touching a lock on the other filesystem.
-    record, owner = check_database_owner(chosen)
+    check_database_owner(chosen)
     with file_lock(path.with_name(path.name + ".travelflow.lock")):
         # Windows byte locks and WSL flock can both succeed on the same NTFS file.
-        try:
-            stream = record.open("x", encoding="utf-8")
-        except FileExistsError:
-            check_database_owner(chosen, missing_ok=False)
-        else:
-            with stream:
-                json.dump(owner, stream)
-                stream.flush()
-                os.fsync(stream.fileno())
+        claim_database_owner(chosen)
         yield
