@@ -1388,3 +1388,189 @@ test('management UI previews running normal-app DB target and backup, confirms e
     body: { source_mode: 'isolated' },
   });
 });
+
+test('management UI routes kind=handoff directly to isolated entry and disables source switches when stop is unverified', async () => {
+  const makeEl = (tag) => {
+    const listeners = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      className: '',
+      _text: '',
+      get textContent() { return this._text; },
+      set textContent(v) { this._text = String(v); if (this._text === '') this.children = []; },
+      value: '',
+      checked: false,
+      disabled: false,
+      hidden: false,
+      href: '',
+      dataset: {},
+      children: [],
+      appendChild(child) { this.children.push(child); return child; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      trigger(type) { for (const fn of listeners.get(type) || []) fn({ target: this }); },
+      click() { if (!this.disabled) this.trigger('click'); },
+      focus() {},
+      scrollIntoView() {},
+    };
+  };
+  const nodes = new Map();
+  const node = (id) => {
+    if (!nodes.has(id)) nodes.set(id, makeEl('div'));
+    return nodes.get(id);
+  };
+
+  let modeState = 'isolated';
+  let lockHeld = false;
+  let rtKind = 'handoff';
+  let rtStatus = 'enabled'; // Raw status=enabled with kind=handoff must still route to isolated entry!
+  const previewObj = {
+    confirmation: 'conf-lock-1',
+    database: '/tmp/app-db/travel.sqlite',
+    db_status: 'unenabled',
+    travel_id: 'trip-1',
+    travel_title: '虚构旅行',
+    branch_id: 'br-1',
+    branch_title: '备选分支',
+    expense_count: 1,
+    paid_cents: 1000,
+    backup_mode: 'default_root',
+    backup_location: '/tmp/app-db/backups',
+    needs_restored_copy_confirm: false,
+    will_switch_source: true,
+    other_source_grant_count: 0,
+  };
+
+  const makeFixture = () => ({
+    mode: 'wsl',
+    project: '/repo',
+    state_dir: '/state',
+    preferences: { profile: 'application', env_file: '', database: '/tmp/handoff/travel.sqlite', ports: [8000, 3100] },
+    defaults: { database: '/default.db', env_file: '/default.env', qa_database: '/qa.db', ports: [8000, 3100], qa_ports: [18000, 13100] },
+    doctor: { ready: true, errors: [] },
+    runtime: {
+      ready: true,
+      selection: { profile: 'application', database: '/tmp/handoff/travel.sqlite' },
+      services: [{ role: 'backend', port: 8000, database: '/tmp/handoff/travel.sqlite', healthy: true }],
+    },
+    runtime_unverified: false,
+    state_error: null,
+    busy: null,
+    error: null,
+    preview: null,
+    sync: {
+      running: false,
+      service_lock_held: lockHeld,
+      service_stop_unverified: lockHeld,
+      windows_native: false,
+      backend_python_ready: true,
+      bind_candidates: ['127.0.0.1'],
+      config: {
+        bind_host: '127.0.0.1',
+        port: 18443,
+        san_ips: [],
+        source_mode: modeState,
+        source_database: modeState === 'runtime_source' ? '/tmp/src/travel.sqlite' : null,
+      },
+      source_mode: modeState,
+      source_database: modeState === 'runtime_source' ? '/tmp/src/travel.sqlite' : null,
+      source_db_status: modeState === 'runtime_source' ? 'enabled' : 'handoff',
+      source_db_error: null,
+      pre_enable_backup: null,
+      trip_db: '/state/lan-sync/trip/travel.sqlite',
+      trip_db_exists: true,
+      trip: {
+        title: '北京三日游',
+        dataset_id: 'ds-iso',
+        travel_id: 't-iso',
+        branch_id: 'b-iso',
+        branch_title: '主方案',
+        head_revision_id: 'v1',
+        expense_count: 0,
+        paid_cents: 0,
+        pending_outbound_count: 0,
+        confirmed_outbound_count: 0,
+      },
+      available_trips: [],
+      devices: [],
+      exchange_grants: [],
+      exchange_grant_history: [],
+      pending_requests: [],
+      outbound_corrections: {
+        summary: { total: 0, deliverable: 0, undeliverable_revoked: 0, undeliverable_ungranted: 0, unknown_origin: 0, confirmed: 0 },
+        items: [],
+      },
+      runtime_source: {
+        available: true,
+        database: '/tmp/handoff/travel.sqlite',
+        kind: rtKind,
+        status: rtStatus,
+        is_handoff: rtKind === 'handoff',
+        can_enable: rtKind !== 'handoff',
+        reason: rtKind === 'handoff' ? '当前旅行助手打开的是隔离测试旅行库（handoff），请直接使用隔离测试旅行同步入口。' : null,
+        trips: [{ travel_id: 'trip-1', title: '虚构旅行', branches: [{ branch_id: 'br-1', title: '备选分支', is_primary: false, expense_count: 1 }] }],
+        matches_active_sync_source: false,
+      },
+      source_preview: rtKind === 'handoff' ? null : previewObj,
+    },
+  });
+
+  const context = vm.createContext({
+    document: {
+      getElementById: node,
+      querySelectorAll: () => [],
+      createElement: makeEl,
+      createTextNode: (text) => ({ nodeType: 3, textContent: text, children: [] }),
+      documentElement: { dataset: {} },
+      visibilityState: 'visible',
+      addEventListener() {},
+    },
+    window: { confirm: () => true, addEventListener() {} },
+    location: { hash: '#fixture' },
+    history: { replaceState() {} },
+    sessionStorage: { setItem() {} },
+    fetch: () => Promise.resolve(response(makeFixture())),
+    AbortController,
+    setInterval() {},
+    setTimeout: () => Symbol(),
+    clearTimeout() {},
+  });
+  vm.runInContext(source, context);
+  await tick();
+  await vm.runInContext('refresh()', context);
+
+  // 1. kind=handoff in isolated mode: form & preview stay hidden; direct jump button visible!
+  assert.equal(node('sync-runtime-source-form').hidden, true);
+  assert.equal(node('sync-source-preview-box').hidden, true);
+  assert.match(node('sync-runtime-source-hint').textContent, /隔离测试旅行库/);
+  assert.equal(node('sync-source-fallback-actions').hidden, false);
+  assert.equal(node('sync-goto-isolated-entry').hidden, false);
+  assert.equal(node('sync-switch-isolated-alt').hidden, true);
+
+  // 2. runtime_source + server.lock still held (stop unverified): switch disabled, stop enabled!
+  modeState = 'runtime_source';
+  lockHeld = true;
+  await vm.runInContext('refresh()', context);
+  assert.equal(node('sync-switch-isolated-alt').hidden, false);
+  assert.equal(node('sync-switch-isolated-alt').disabled, true);
+  assert.equal(node('sync-stop').disabled, false);
+  assert.equal(node('sync-start').disabled, true);
+  assert.match(node('sync-state').textContent, /无法确认旧同步服务已完全停止/);
+
+  // 3. Normal source preview while lock is held: enable submit remains disabled even when checked!
+  rtKind = 'source';
+  rtStatus = 'unenabled';
+  await vm.runInContext('refresh()', context);
+  node('sync-enable-confirm').checked = true;
+  node('sync-enable-confirm').trigger('change');
+  assert.equal(node('sync-enable-submit').disabled, true);
+  assert.match(node('sync-prev-switch-warn').textContent, /无法确认旧同步服务已完全停止/);
+
+  // 4. Once lock is released, both enable and switch re-enable cleanly.
+  lockHeld = false;
+  await vm.runInContext('refresh()', context);
+  assert.equal(node('sync-enable-submit').disabled, false);
+  assert.equal(node('sync-switch-isolated').disabled, false);
+});

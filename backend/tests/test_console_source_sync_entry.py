@@ -648,3 +648,167 @@ def test_console_source_sync_restored_copy_requires_explicit_confirmation(tmp_pa
     )
     assert en_copy["dataset_id"] != ds_orig
     assert en_copy["kind"] == "restored_copy"
+
+
+def test_lock_held_with_unresponsive_health_blocks_enable_and_switch_until_real_stop(
+    tmp_path: Path, monkeypatch
+):
+    """Real server holding server.lock with unresponsive /control/health blocks both actions."""
+    from desktop.lan_sync import _is_state_dir_locked
+
+    monkeypatch.setenv("TRAVELFLOW_SYNC_PYTHON", sys.executable)
+    console_dir = prepare(tmp_path / "console-lock-guard")
+    db1 = tmp_path / "app-db-1" / "travel.sqlite"
+    db2 = tmp_path / "app-db-2" / "travel.sqlite"
+    db1.parent.mkdir(mode=0o700)
+    db2.parent.mkdir(mode=0o700)
+    seed1 = _create_fictional_normal_db(
+        db1, primary_title="虚构杭州三日游", secondary_title="虚构宁波两日游"
+    )
+    seed2 = _create_fictional_normal_db(
+        db2, primary_title="虚构厦门两日游", secondary_title="虚构泉州两日游"
+    )
+    rt1 = _fake_app_runtime(db1)
+    rt2 = _fake_app_runtime(db2)
+
+    mgr = LanSyncManager(console_dir)
+    p1 = mgr.preview_source_sync(
+        runtime=rt1, travel_id=seed1["trip1_id"], branch_id=seed1["trip1_fork_branch"]
+    )
+    en1 = mgr.enable_runtime_source(runtime=rt1, confirmation=p1["confirmation"])
+    ds1 = en1["dataset_id"]
+
+    # Start real sync service on db1, pair & authorize a device so grants exist.
+    mgr.start(bind_host="127.0.0.1", port=0)
+    try:
+        dev1 = _pair_and_authorize(
+            mgr,
+            device_id="lock-guard-phone-1",
+            device_name="锁校验测试手机",
+            source_device_id="lock-guard-biz-1",
+        )
+        assert dev1["headers"]["X-Device-Id"] == "lock-guard-phone-1"
+        assert _is_state_dir_locked(mgr.pairing_dir) is True
+
+        # Preview db2 while old service on db1 is still running.
+        p2 = mgr.preview_source_sync(
+            runtime=rt2, travel_id=seed2["trip1_id"], branch_id=seed2["trip1_fork_branch"]
+        )
+        cfg_before = json.loads(mgr.config_path.read_text(encoding="utf-8"))
+
+        # Simulate /control/health failing / timing out while real server still holds server.lock!
+        # Also test a fresh manager (self._proc is None) to prove the lock check works alone.
+        mgr_reopened = LanSyncManager(console_dir)
+        p2_re = mgr_reopened.preview_source_sync(
+            runtime=rt2, travel_id=seed2["trip1_id"], branch_id=seed2["trip1_fork_branch"]
+        )
+        orig_call_mgr = mgr._control_call
+        orig_call_re = mgr_reopened._control_call
+
+        def _drop_health(orig):
+            def _wrapped(method, path, body=None, *, timeout=4.0):
+                if path == "/control/health":
+                    return None
+                return orig(method, path, body, timeout=timeout)
+
+            return _wrapped
+
+        monkeypatch.setattr(mgr, "_control_call", _drop_health(orig_call_mgr))
+        monkeypatch.setattr(mgr_reopened, "_control_call", _drop_health(orig_call_re))
+
+        # Snapshot must report unverified stop (lock still held).
+        snap_unv = mgr_reopened.snapshot(rt2)
+        assert snap_unv["running"] is False
+        assert snap_unv["service_lock_held"] is True
+        assert snap_unv["service_stop_unverified"] is True
+
+        # 1) switch_source_mode MUST refuse on both original and reopened manager!
+        for target_mgr in (mgr, mgr_reopened):
+            try:
+                target_mgr.switch_source_mode(source_mode="isolated")
+                raise AssertionError("switch_source_mode must fail while server.lock is held")
+            except ValueError as exc:
+                assert "无法确认旧同步服务已完全停止" in str(exc)
+
+        # 2) enable_runtime_source MUST refuse on both managers, keeping db2 unenabled!
+        for target_mgr, prev_tok in (
+            (mgr, p2["confirmation"]),
+            (mgr_reopened, p2_re["confirmation"]),
+        ):
+            try:
+                target_mgr.enable_runtime_source(runtime=rt2, confirmation=prev_tok)
+                raise AssertionError("enable_runtime_source must fail while server.lock is held")
+            except ValueError as exc:
+                assert "无法确认旧同步服务已完全停止" in str(exc)
+
+        # Config, device grants, and db2 state MUST remain completely untouched!
+        assert json.loads(mgr.config_path.read_text(encoding="utf-8")) == cfg_before
+        assert inspect_sync_database(db2)["status"] == "unenabled"
+        snap_after_fail = mgr_reopened.snapshot(rt2)
+        assert snap_after_fail["source_mode"] == "runtime_source"
+        assert snap_after_fail["source_database"] == str(db1.resolve())
+        assert len(snap_after_fail["exchange_grants"]) == 1
+        assert snap_after_fail["exchange_grants"][0]["dataset_id"] == ds1
+        assert snap_after_fail["source_preview"] is not None
+
+        # Restore health & cleanly stop the real sync service -> lock released!
+        monkeypatch.setattr(mgr, "_control_call", orig_call_mgr)
+        monkeypatch.setattr(mgr_reopened, "_control_call", orig_call_re)
+        mgr.stop()
+        assert _is_state_dir_locked(mgr.pairing_dir) is False
+    finally:
+        if _is_state_dir_locked(mgr.pairing_dir):
+            mgr.stop()
+
+    # After clean stop, BOTH switch_source_mode AND enable_runtime_source succeed cleanly!
+    sw = mgr_reopened.switch_source_mode(source_mode="isolated")
+    assert sw["source_mode"] == "isolated"
+    assert mgr_reopened.snapshot(rt2)["source_mode"] == "isolated"
+
+    p2_retry = mgr_reopened.preview_source_sync(
+        runtime=rt2, travel_id=seed2["trip1_id"], branch_id=seed2["trip1_fork_branch"]
+    )
+    en2 = mgr_reopened.enable_runtime_source(runtime=rt2, confirmation=p2_retry["confirmation"])
+    assert en2["dataset_id"] != ds1
+    assert inspect_sync_database(db2)["status"] == "enabled"
+    assert mgr_reopened.snapshot(rt2)["source_mode"] == "runtime_source"
+    assert mgr_reopened.snapshot(rt2)["source_database"] == str(db2.resolve())
+
+
+def test_handoff_database_in_running_app_rejected_at_inspect_and_preview(
+    tmp_path: Path, monkeypatch
+):
+    """A handoff DB (inspect kind='handoff', status='enabled') must route to isolated entry."""
+    monkeypatch.setenv("TRAVELFLOW_SYNC_PYTHON", sys.executable)
+    console_dir = prepare(tmp_path / "console-handoff-guard")
+    mgr = LanSyncManager(console_dir)
+
+    # Create a real isolated handoff database via the existing init flow.
+    ctx = mgr._ensure_isolated_trip(Path(sys.executable))
+    handoff_db = mgr.trip_db
+    raw_info = inspect_sync_database(handoff_db)
+    assert raw_info["kind"] == "handoff"
+    assert raw_info["status"] == "enabled"
+
+    # Running normal app pointing at that handoff DB must NOT be shown as enableable!
+    rt_handoff = _fake_app_runtime(handoff_db)
+    snap = mgr.snapshot(rt_handoff)
+    rt_src = snap["runtime_source"]
+    assert rt_src["available"] is True
+    assert rt_src["kind"] == "handoff"
+    assert rt_src["status"] == "handoff"
+    assert rt_src["is_handoff"] is True
+    assert rt_src["can_enable"] is False
+    assert "隔离测试旅行" in (rt_src["reason"] or "")
+
+    # Preview MUST fail immediately and direct straight to the isolated entry!
+    try:
+        mgr.preview_source_sync(
+            runtime=rt_handoff,
+            travel_id=ctx["travel_id"],
+            branch_id=ctx["branch_id"],
+        )
+        raise AssertionError("preview_source_sync must reject kind=handoff immediately")
+    except ValueError as exc:
+        assert "隔离测试旅行" in str(exc)
+    assert mgr.snapshot(rt_handoff)["source_preview"] is None

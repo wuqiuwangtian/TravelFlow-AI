@@ -101,9 +101,11 @@ function renderSync(busy) {
     : "当前处于非 Windows 原生环境，支持从正在运行的旅行助手原库启用同步或使用隔离测试旅行；物理手机局域网直连请使用 Windows 原生环境。";
   const targetUnavailable = Boolean(sync.target_unavailable);
   const targetError = sync.target_error || "";
-  byId("sync-fields").disabled = busy || Boolean(sync.running);
-  byId("sync-start").disabled = busy || Boolean(sync.running) || !sync.backend_python_ready || sourceDbBroken;
-  byId("sync-stop").disabled = busy || !sync.running;
+  const stopUnverified = Boolean(!sync.running && (sync.service_stop_unverified || sync.service_lock_held));
+  const serviceActiveOrLocked = Boolean(sync.running || stopUnverified);
+  byId("sync-fields").disabled = busy || serviceActiveOrLocked;
+  byId("sync-start").disabled = busy || serviceActiveOrLocked || !sync.backend_python_ready || sourceDbBroken;
+  byId("sync-stop").disabled = busy || (!sync.running && !stopUnverified);
   byId("sync-open-pairing").disabled = busy || !sync.running || targetUnavailable || sourceDbBroken;
   const savedPort = Number(sync.config?.port || 0);
   byId("sync-state").textContent = !connected
@@ -112,9 +114,11 @@ function renderSync(busy) {
       ? "未找到后端 Python 3.13+ 虚拟环境，请先准备环境与构建或配置 TRAVELFLOW_SYNC_PYTHON。"
       : sync.running
         ? `同步服务运行中（https://${sync.lan_host}:${sync.lan_port}）`
-        : savedPort > 0
-          ? `同步服务已停止（重启将沿用已保存端口 ${savedPort} 与同一证书）`
-          : "同步服务已停止（首次启动将自动分配并保存端口）";
+        : stopUnverified
+          ? "无法确认旧同步服务已完全停止（同步状态目录锁仍被占用或健康检查无响应）；已保留当前配置、授权和数据库状态，请点击「停止同步服务」确认停服后重试。"
+          : savedPort > 0
+            ? `同步服务已停止（重启将沿用已保存端口 ${savedPort} 与同一证书）`
+            : "同步服务已停止（首次启动将自动分配并保存端口）";
   byId("sync-endpoint").textContent = sync.running
     ? `https://${sync.lan_host}:${sync.lan_port}`
     : savedPort > 0
@@ -289,13 +293,19 @@ function renderSync(busy) {
   const rtFallbackActions = byId("sync-source-fallback-actions");
   const switchBtn = byId("sync-switch-isolated");
   const switchAltBtn = byId("sync-switch-isolated-alt");
+  const gotoIsolatedBtn = byId("sync-goto-isolated-entry");
   const rtAvailable = Boolean(rtSrc?.available);
+  const rtIsHandoff = Boolean(
+    rtAvailable && (rtSrc?.is_handoff || rtSrc?.kind === "handoff" || rtSrc?.status === "handoff")
+  );
   const rtTrips = Array.isArray(rtSrc?.trips) ? rtSrc.trips : [];
   if (rtHintEl) {
     if (!rtSrc) {
       rtHintEl.textContent = "启动真实应用（application）并运行就绪后，可从旅行助手实际打开的数据库选择旅行与分支，预览目标与备份位置并确认启用。";
     } else if (!rtAvailable) {
       rtHintEl.textContent = rtSrc.reason || "尚未检测到正在运行的真实应用实例。";
+    } else if (rtIsHandoff) {
+      rtHintEl.textContent = `当前旅行助手打开的是隔离测试旅行库（${rtSrc.database || ""}），无需在此按原库启用同步；请直接使用或切回已有的隔离测试旅行同步入口。`;
     } else if (rtSrc.reason) {
       rtHintEl.textContent = rtSrc.reason;
     } else if (rtSrc.matches_active_sync_source) {
@@ -304,14 +314,23 @@ function renderSync(busy) {
       rtHintEl.textContent = "已从正在运行的旅行助手读取到实际数据库；请先选择旅行与分支，预览目标与启用前 D1 备份位置，确认后再启用同步。";
     }
   }
-  const showRtForm = Boolean(rtAvailable && rtSrc?.can_enable && rtTrips.length > 0);
+  const showRtForm = Boolean(rtAvailable && !rtIsHandoff && rtSrc?.can_enable && rtTrips.length > 0);
   if (rtFormEl) rtFormEl.hidden = !showRtForm;
   if (switchBtn) {
     switchBtn.hidden = !isRuntimeSource;
-    switchBtn.disabled = busy || Boolean(sync.running);
+    switchBtn.disabled = busy || serviceActiveOrLocked;
   }
-  if (rtFallbackActions) rtFallbackActions.hidden = showRtForm || !isRuntimeSource;
-  if (switchAltBtn) switchAltBtn.disabled = busy || Boolean(sync.running);
+  const showSwitchAlt = !showRtForm && isRuntimeSource;
+  const showGotoIsolated = !showRtForm && !isRuntimeSource && rtIsHandoff;
+  if (rtFallbackActions) rtFallbackActions.hidden = !(showSwitchAlt || showGotoIsolated);
+  if (switchAltBtn) {
+    switchAltBtn.hidden = !showSwitchAlt;
+    switchAltBtn.disabled = busy || serviceActiveOrLocked;
+  }
+  if (gotoIsolatedBtn) {
+    gotoIsolatedBtn.hidden = !showGotoIsolated;
+    gotoIsolatedBtn.disabled = busy;
+  }
 
   const dbStatusLabels = {
     unenabled: "未启用同步（启用前将自动创建并校验 D1 备份）",
@@ -393,7 +412,7 @@ function renderSync(busy) {
     if (prevBtn) prevBtn.disabled = busy || !connected;
   }
 
-  const srcPreview = !syncSourcePreviewDirty && connected ? (sync.source_preview || null) : null;
+  const srcPreview = !syncSourcePreviewDirty && connected && !rtIsHandoff ? (sync.source_preview || null) : null;
   const srcPreviewBox = byId("sync-source-preview-box");
   if (srcPreview?.confirmation !== lastSyncSourceConfirmation) {
     lastSyncSourceConfirmation = srcPreview?.confirmation || null;
@@ -432,6 +451,8 @@ function renderSync(busy) {
         }
         if (sync.running) {
           warnParts.push("同步服务当前正在运行，请先点击上方「停止同步服务」后再确认启用。");
+        } else if (stopUnverified) {
+          warnParts.push("无法确认旧同步服务已完全停止（同步状态目录锁仍被占用），请先点击上方「停止同步服务」确认停服后再重试确认启用。");
         }
         warnEl.hidden = warnParts.length === 0;
         warnEl.textContent = warnParts.join(" ");
@@ -446,7 +467,7 @@ function renderSync(busy) {
       if (submitBtn) {
         submitBtn.disabled =
           busy ||
-          Boolean(sync.running) ||
+          serviceActiveOrLocked ||
           !confirmChk?.checked ||
           (Boolean(srcPreview.needs_restored_copy_confirm) && !restoredChk?.checked);
       }
@@ -1402,6 +1423,11 @@ for (const id of ["sync-switch-isolated", "sync-switch-isolated-alt"]) {
     syncAction("sync-switch-source", { source_mode: "isolated" });
   });
 }
+byId("sync-goto-isolated-entry")?.addEventListener("click", () => {
+  const target = byId("sync-start") && !byId("sync-start").disabled ? byId("sync-start") : byId("sync-heading");
+  target?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+  target?.focus?.();
+});
 byId("sync-copy-pairing").addEventListener("click", async () => {
   const text = byId("sync-pairing-json").value;
   if (!text) return;

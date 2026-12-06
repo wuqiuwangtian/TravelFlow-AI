@@ -4069,6 +4069,207 @@ class ConsoleTests(unittest.TestCase):
             reopened.submit("sync-stop", {})
             wait_idle(reopened)
 
+    def test_console_lock_held_and_handoff_detection_guards(self):
+        """Cross-platform (WSL + Windows native) guard for server.lock and kind=handoff."""
+        import gzip
+        import shutil
+
+        from desktop.lan_sync import _is_state_dir_locked, sync_backend_python
+        from desktop.runtime import mode as runtime_mode
+        from desktop.sync_database import inspect_sync_database
+
+        backend_py = sync_backend_python()
+        if backend_py is None:
+            self.skipTest("backend Python 3.13+ venv not available")
+
+        fixture_dir = Path(__file__).resolve().parent / "fixtures" / "d1"
+        expected = json.loads((fixture_dir / "expected.json").read_text(encoding="utf-8"))
+        source_db = self.folder / "lock-src-app" / "travel.sqlite"
+        source_db.parent.mkdir(parents=True, exist_ok=True)
+        with (
+            gzip.open(fixture_dir / "fictional-trip.sqlite.gz", "rb") as src,
+            source_db.open("wb") as dst,
+        ):
+            shutil.copyfileobj(src, dst)
+        with closing(sqlite3.connect(source_db)) as db:
+            db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS exchange_operation_receipts (
+                    dataset_id TEXT NOT NULL,
+                    source_device_id TEXT NOT NULL,
+                    operation_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    canonical_profile TEXT NOT NULL,
+                    intent_sha256 TEXT NOT NULL,
+                    canonical_intent_json TEXT NOT NULL,
+                    effect TEXT NOT NULL,
+                    result_version_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    branch_id TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    origin_direction TEXT NOT NULL DEFAULT 'received',
+                    committed_at TEXT NOT NULL,
+                    PRIMARY KEY (dataset_id, source_device_id, operation_id)
+                );
+                CREATE TABLE IF NOT EXISTS exchange_outbound_operations (
+                    dataset_id TEXT NOT NULL,
+                    source_device_id TEXT NOT NULL,
+                    operation_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    canonical_profile TEXT NOT NULL,
+                    intent_sha256 TEXT NOT NULL,
+                    canonical_intent_json TEXT NOT NULL,
+                    raw_command_json TEXT NOT NULL,
+                    expected_revision_id TEXT NOT NULL,
+                    source_revision_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    branch_id TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    origin_dataset_id TEXT,
+                    origin_source_device_id TEXT,
+                    origin_operation_id TEXT,
+                    delivery_state TEXT NOT NULL DEFAULT 'unsent',
+                    confirmed_mobile_revision_id TEXT,
+                    confirmed_effect TEXT,
+                    last_error TEXT,
+                    last_raw_response_json TEXT,
+                    confirmed_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (dataset_id, source_device_id, operation_id)
+                );
+                """
+            )
+            db.commit()
+
+        def make_runtime(db_path: Path) -> dict:
+            return {
+                "ready": True,
+                "checked_at": 1000,
+                "selection": {
+                    "profile": "application",
+                    "mode": runtime_mode(),
+                    "database": str(db_path.resolve()),
+                    "env_file": str(self.folder / "dummy.env"),
+                },
+                "services": [
+                    {
+                        "role": "backend",
+                        "port": 18910,
+                        "database": str(db_path.resolve()),
+                        "healthy": True,
+                    },
+                    {"role": "frontend", "port": 18911, "healthy": True},
+                ],
+            }
+
+        def wait_idle(c: Console, timeout: float = 30.0) -> dict:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                snap = c.snapshot()
+                if not snap.get("busy"):
+                    return snap
+                time.sleep(0.05)
+            self.fail("console stayed busy")
+
+        console = Console(self.folder)
+        console.active = self.folder / "instances" / "fake-app"
+
+        # 1. Start real sync server on isolated handoff DB -> creates handoff DB & acquires lock.
+        console.submit("sync-start", {"bind_host": "127.0.0.1", "port": 0})
+        snap_iso_run = wait_idle(console)
+        self.assertTrue(snap_iso_run["sync"]["running"])
+        self.assertTrue(_is_state_dir_locked(console.sync.pairing_dir))
+        handoff_db = Path(snap_iso_run["sync"]["trip_db"])
+
+        try:
+            # 2. If running app opens handoff DB (kind=handoff, status=enabled), inspect & preview
+            #    must reject immediately and direct to the isolated-trip entry!
+            raw_h = inspect_sync_database(handoff_db)
+            self.assertEqual(raw_h["kind"], "handoff")
+            self.assertEqual(raw_h["status"], "enabled")
+            with patch("desktop.console.current", return_value=make_runtime(handoff_db)):
+                snap_h = console.snapshot()
+                rt_h = snap_h["sync"]["runtime_source"]
+                self.assertEqual(rt_h["kind"], "handoff")
+                self.assertEqual(rt_h["status"], "handoff")
+                self.assertTrue(rt_h["is_handoff"])
+                self.assertFalse(rt_h["can_enable"])
+                self.assertIn("隔离测试旅行", rt_h["reason"] or "")
+
+                console.submit(
+                    "sync-preview-source",
+                    {
+                        "travel_id": snap_iso_run["sync"]["trip"]["travel_id"],
+                        "branch_id": snap_iso_run["sync"]["trip"]["branch_id"],
+                    },
+                )
+                snap_h_prev = wait_idle(console)
+                self.assertIn("隔离测试旅行", snap_h_prev["error"] or "")
+                self.assertIsNone(snap_h_prev["sync"]["source_preview"])
+
+            # 3. With a second Console (no _proc handle) and /control/health returning None while
+            #    the real sync server still holds server.lock, BOTH enable & switch MUST fail!
+            console2 = Console(self.folder)
+            console2.active = self.folder / "instances" / "fake-app"
+            with patch("desktop.console.current", return_value=make_runtime(source_db)):
+                console2.submit(
+                    "sync-preview-source",
+                    {
+                        "travel_id": expected["session"],
+                        "branch_id": expected["fork_branch"],
+                    },
+                )
+                snap_prev = wait_idle(console2)
+                self.assertIsNone(snap_prev["error"])
+                prev_tok = snap_prev["sync"]["source_preview"]["confirmation"]
+
+                orig_call = console2.sync._control_call
+
+                def drop_health(method, path, body=None, *, timeout=4.0):
+                    if path == "/control/health":
+                        return None
+                    return orig_call(method, path, body, timeout=timeout)
+
+                with patch.object(console2.sync, "_control_call", side_effect=drop_health):
+                    snap_locked = console2.snapshot()
+                    self.assertFalse(snap_locked["sync"]["running"])
+                    self.assertTrue(snap_locked["sync"]["service_lock_held"])
+                    self.assertTrue(snap_locked["sync"]["service_stop_unverified"])
+
+                    console2.submit(
+                        "sync-enable-source",
+                        {"confirmation": prev_tok, "allow_restored_copy": False},
+                    )
+                    snap_en_blocked = wait_idle(console2)
+                    self.assertIn("无法确认旧同步服务已完全停止", snap_en_blocked["error"] or "")
+                    self.assertEqual(inspect_sync_database(source_db)["status"], "unenabled")
+                    self.assertEqual(snap_en_blocked["sync"]["source_mode"], "isolated")
+
+                    console2.submit("sync-switch-source", {"source_mode": "isolated"})
+                    snap_sw_blocked = wait_idle(console2)
+                    self.assertIn("无法确认旧同步服务已完全停止", snap_sw_blocked["error"] or "")
+        finally:
+            console.submit("sync-stop", {})
+            wait_idle(console)
+
+        # 4. Once real service is cleanly stopped (lock released), enable & switch succeed!
+        self.assertFalse(_is_state_dir_locked(console.sync.pairing_dir))
+        with patch("desktop.console.current", return_value=make_runtime(source_db)):
+            console2.submit(
+                "sync-enable-source",
+                {"confirmation": prev_tok, "allow_restored_copy": False},
+            )
+            snap_en_ok = wait_idle(console2)
+            self.assertIsNone(snap_en_ok["error"])
+            self.assertEqual(snap_en_ok["sync"]["source_mode"], "runtime_source")
+            self.assertEqual(inspect_sync_database(source_db)["status"], "enabled")
+
+            console2.submit("sync-switch-source", {"source_mode": "isolated"})
+            snap_sw_ok = wait_idle(console2)
+            self.assertIsNone(snap_sw_ok["error"])
+            self.assertEqual(snap_sw_ok["sync"]["source_mode"], "isolated")
+
 
 if __name__ == "__main__":
     unittest.main()

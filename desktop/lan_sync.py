@@ -188,7 +188,10 @@ def _translate_sync_db_error(raw_error: str) -> str:
     if text == "sync_restored_copy_not_enabled":
         return "该恢复副本尚未显式启用同步；请先预览并确认分配独立数据集身份。"
     if text == "cannot_enable_handoff_as_source":
-        return "当前打开的是隔离测试旅行库，请直接使用隔离测试旅行同步入口。"
+        return (
+            "当前旅行助手打开的是隔离测试旅行库（handoff），无需通过原库流程启用同步；"
+            "请直接使用或切回已有的隔离测试旅行同步入口。"
+        )
     if text == "invalid_sync_database":
         return "该文件不是有效的 TravelFlow 行程数据库，无法启用同步。"
     return text or "原库同步操作失败，已保留原状态。"
@@ -265,6 +268,7 @@ def inspect_runtime_source(
             "database": None,
             "status": None,
             "kind": None,
+            "is_handoff": False,
             "enabled": False,
             "can_enable": False,
             "dataset_id": None,
@@ -275,13 +279,18 @@ def inspect_runtime_source(
             "matches_active_sync_source": False,
         }
     info = inspect_sync_database(resolved_db)
-    status = str(info.get("status") or "invalid")
+    raw_status = str(info.get("status") or "invalid")
+    raw_kind = str(info.get("kind") or "")
+    is_handoff = raw_kind == "handoff" or raw_status == "handoff"
+    status = "handoff" if is_handoff else raw_status
     trips = _read_available_trips(resolved_db) if status != "invalid" else []
-    can_enable = status in ("unenabled", "enable_incomplete", "enabled", "restored_copy") and bool(
-        trips
+    can_enable = (
+        not is_handoff
+        and status in ("unenabled", "enable_incomplete", "enabled", "restored_copy")
+        and bool(trips)
     )
     reason: str | None = None
-    if status == "handoff":
+    if is_handoff:
         reason = _translate_sync_db_error("cannot_enable_handoff_as_source")
     elif status == "owner_mismatch":
         reason = _translate_sync_db_error(f"sync_owner_mismatch: {info.get('reason') or ''}")
@@ -299,6 +308,7 @@ def inspect_runtime_source(
         "database": str(resolved_db),
         "status": status,
         "kind": info.get("kind"),
+        "is_handoff": is_handoff,
         "enabled": bool(info.get("enabled")),
         "can_enable": can_enable,
         "dataset_id": info.get("dataset_id"),
@@ -884,8 +894,11 @@ class LanSyncManager:
         if cfg.get("source_mode") == "runtime_source" and cfg.get("source_database"):
             db_path = Path(str(cfg["source_database"]))
             info = inspect_sync_database(db_path)
-            status = str(info.get("status") or "invalid")
-            if status == "enabled":
+            raw_status = str(info.get("status") or "invalid")
+            raw_kind = str(info.get("kind") or "")
+            is_handoff = raw_kind == "handoff" or raw_status == "handoff"
+            status = "handoff" if is_handoff else raw_status
+            if not is_handoff and status == "enabled":
                 resolved_db = Path(str(info["database"]))
                 dataset_id = str(info["dataset_id"])
                 return {
@@ -903,7 +916,9 @@ class LanSyncManager:
                         "authorized_devices": [],
                     },
                 }
-            if status == "owner_mismatch":
+            if is_handoff:
+                err_msg = _translate_sync_db_error("cannot_enable_handoff_as_source")
+            elif status == "owner_mismatch":
                 err_msg = _translate_sync_db_error(
                     f"sync_owner_mismatch: {info.get('reason') or ''}"
                 )
@@ -943,6 +958,22 @@ class LanSyncManager:
             "context": ctx if ready else None,
         }
 
+    def _is_owned_proc_alive(self) -> bool:
+        with self._lock:
+            proc = self._proc
+        return proc is not None and proc.poll() is None
+
+    def _ensure_sync_service_stopped(self, action_label: str) -> None:
+        """Fail closed unless old sync server is confirmed stopped (health, child proc, lock)."""
+        live = self._control_call("GET", "/control/health")
+        if live is not None and live[0] == 200 and live[1].get("ok"):
+            raise ValueError(f"同步服务正在运行；请先停止同步服务，再{action_label}。")
+        if self._is_owned_proc_alive() or _is_state_dir_locked(self.pairing_dir):
+            raise ValueError(
+                "无法确认旧同步服务已完全停止（同步状态目录锁仍被占用或进程尚未退出）；"
+                f"已保留当前配置、授权和数据库状态，请先停止同步服务并在确认停服后重试{action_label}。"
+            )
+
     def preview_source_sync(
         self,
         *,
@@ -968,9 +999,13 @@ class LanSyncManager:
             raise ValueError(rt_err or "无法从正在运行的旅行助手读取实际数据库。")
 
         db_info = inspect_sync_database(resolved_db)
-        status = str(db_info.get("status") or "invalid")
-        if status == "handoff":
+        raw_status = str(db_info.get("status") or "invalid")
+        raw_kind = str(db_info.get("kind") or "")
+        if raw_kind == "handoff" or raw_status == "handoff":
+            with self._lock:
+                self._source_preview = None
             raise ValueError(_translate_sync_db_error("cannot_enable_handoff_as_source"))
+        status = raw_status
         if status == "owner_mismatch":
             raise ValueError(
                 _translate_sync_db_error(f"sync_owner_mismatch: {db_info.get('reason') or ''}")
@@ -1075,9 +1110,7 @@ class LanSyncManager:
         """Explicitly enable sync + verified D1 backup on the previewed running normal-app DB."""
         if type(allow_restored_copy) is not bool:
             raise ValueError("恢复副本确认参数必须是布尔值。")
-        live = self._control_call("GET", "/control/health")
-        if live is not None and live[0] == 200 and live[1].get("ok"):
-            raise ValueError("同步服务正在运行；请先停止同步服务，再启用或切换同步数据源。")
+        self._ensure_sync_service_stopped("启用或切换同步数据源")
 
         with self._lock:
             stored = self._source_preview
@@ -1103,6 +1136,15 @@ class LanSyncManager:
             raise ValueError(
                 rt_err or "正在运行的旅行助手数据库已发生变化，请重新预览后再确认启用同步。"
             )
+
+        db_info = inspect_sync_database(resolved_db)
+        if (
+            str(db_info.get("kind") or "") == "handoff"
+            or str(db_info.get("status") or "") == "handoff"
+        ):
+            with self._lock:
+                self._source_preview = None
+            raise ValueError(_translate_sync_db_error("cannot_enable_handoff_as_source"))
 
         if internal["needs_restored_copy_confirm"] and not allow_restored_copy:
             raise ValueError(
@@ -1152,9 +1194,7 @@ class LanSyncManager:
         """Switch sync back to the isolated fictional trip entry without transferring grants."""
         if source_mode != "isolated":
             raise ValueError("仅支持切回隔离测试旅行入口；启用正常应用库请通过预览并确认流程。")
-        live = self._control_call("GET", "/control/health")
-        if live is not None and live[0] == 200 and live[1].get("ok"):
-            raise ValueError("同步服务正在运行；请先停止同步服务后再切换同步数据源。")
+        self._ensure_sync_service_stopped("切换同步数据源")
         cfg = self._load_config()
         cfg["source_mode"] = "isolated"
         cfg["source_database"] = None
@@ -1731,8 +1771,10 @@ class LanSyncManager:
         )
         source_preview: dict[str, Any] | None = None
         if stored_preview is not None:
-            if runtime_source["available"] and _same_path(
-                runtime_source["database"], stored_preview[0]["database"]
+            if (
+                runtime_source["available"]
+                and runtime_source["can_enable"]
+                and _same_path(runtime_source["database"], stored_preview[0]["database"])
             ):
                 source_preview = stored_preview[0]
             else:
@@ -1951,6 +1993,8 @@ class LanSyncManager:
                         }
             return {
                 "running": True,
+                "service_lock_held": True,
+                "service_stop_unverified": False,
                 "windows_native": mode() == "windows-native",
                 "backend_python_ready": backend_py is not None,
                 "state_dir": str(self.pairing_dir),
@@ -1982,8 +2026,11 @@ class LanSyncManager:
         with self._lock:
             if self._latest_pairing is observed_pairing:
                 self._latest_pairing = None
+        lock_held = self._is_owned_proc_alive() or _is_state_dir_locked(self.pairing_dir)
         return {
             "running": False,
+            "service_lock_held": lock_held,
+            "service_stop_unverified": lock_held,
             "windows_native": mode() == "windows-native",
             "backend_python_ready": backend_py is not None,
             "state_dir": str(self.pairing_dir),
