@@ -30,6 +30,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from desktop.runtime import ROOT, database_lock, mode
 from desktop.sync_database import enable_source_sync, inspect_sync_database, validate_sync_database
@@ -217,6 +218,38 @@ def _worker_main(argv: list[str]) -> int:
                 "integrity": integrity,
             }
         )
+        return 0
+
+    if action == "exit-before-publish":
+        # Exit abruptly right BEFORE os.link publishes `<db>.travelflow-owner.json`.
+        from desktop import runtime as rt
+
+        def _abort_before_link(src: Any, dst: Any) -> None:
+            os._exit(91)
+
+        with (
+            patch.object(rt.os, "link", side_effect=_abort_before_link),
+            database_lock(_app_selection(db_path)),
+        ):
+            pass
+        return 0
+
+    if action == "exit-after-publish":
+        # Exit abruptly right AFTER os.link publishes complete `<db>.travelflow-owner.json`,
+        # before unlinking the staged temp file or opening SQLite.
+        from desktop import runtime as rt
+
+        real_link = os.link
+
+        def _abort_after_link(src: Any, dst: Any) -> None:
+            real_link(src, dst)
+            os._exit(92)
+
+        with (
+            patch.object(rt.os, "link", side_effect=_abort_after_link),
+            database_lock(_app_selection(db_path)),
+        ):
+            pass
         return 0
 
     if action == "same-mode-both-orders":
@@ -427,7 +460,7 @@ class CrossModeSyncTests(unittest.TestCase):
     def test_simultaneous_windows_and_wsl_startup_one_wins_one_fails_closed(self) -> None:
         assert WINDOWS_PYTHON is not None
         for idx, (win_kind, wsl_kind) in enumerate(
-            (("app", "enable"), ("enable", "app"), ("enable", "enable"))
+            (("app", "app"), ("app", "enable"), ("enable", "app"), ("enable", "enable"))
         ):
             db_wsl, db_win = self._make_ntfs_db(f"race-{idx}-{win_kind}-{wsl_kind}")
             win_ready = self.ntfs_dir / f"race-{idx}-win.ready"
@@ -478,9 +511,11 @@ class CrossModeSyncTests(unittest.TestCase):
                 self.assertEqual(len(losers), 1, f"win={win_res} wsl={wsl_res}")
 
                 winner, loser = winners[0], losers[0]
-                self.assertTrue(
-                    "归属其他" in loser["error"] or "尚未写完或已损坏" in loser["error"],
-                    f"Unexpected loser error: {loser}",
+                # Atomic stage-and-link ensures loser sees ONLY complete foreign ownership,
+                # never a 0-byte or half-written owner record.
+                self.assertIn("归属其他", loser["error"], f"Unexpected loser error: {loser}")
+                self.assertNotIn(
+                    "尚未写完或已损坏", loser["error"], f"Observed incomplete owner: {loser}"
                 )
                 owner = json.loads(
                     db_wsl.with_name(db_wsl.name + ".travelflow-owner.json").read_text(
@@ -548,6 +583,74 @@ class CrossModeSyncTests(unittest.TestCase):
         self.assertEqual(wsl_reopened["integrity"], "ok")
         self.assertEqual(inspect_sync_database(db2_wsl)["dataset_id"], ds2)
 
+    def test_publish_before_and_after_exit_same_mode_retry_and_existing_owner_protection(
+        self,
+    ) -> None:
+        """Verify pre-publish and post-publish exits on shared NTFS for both Windows and WSL."""
+        assert WINDOWS_PYTHON is not None
+        for label, py_exe, other_py, expected_mode in (
+            ("win", WINDOWS_PYTHON, sys.executable, "windows-native"),
+            ("wsl", sys.executable, WINDOWS_PYTHON, "wsl"),
+        ):
+            # 1. Pre-publish exit: owner file does NOT exist (unclaimed); same-mode retry succeeds!
+            db_pre_wsl, db_pre_win = self._make_ntfs_db(f"pre-pub-{label}")
+            db_arg = db_pre_win if expected_mode == "windows-native" else str(db_pre_wsl)
+            owner_pre = db_pre_wsl.with_name(db_pre_wsl.name + ".travelflow-owner.json")
+
+            p_pre = _spawn_worker(py_exe, ["exit-before-publish", db_arg])
+            p_pre.communicate(timeout=20)
+            self.assertEqual(p_pre.returncode, 91)
+            self.assertFalse(owner_pre.exists(), f"{label} left owner file on pre-publish exit")
+            self.assertEqual(inspect_sync_database(db_pre_wsl)["status"], "unenabled")
+
+            rc, retried_pre = _run_worker(
+                py_exe, ["same-mode-reopen", db_arg, f"{label}-pre-publish-retry-ok"]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(retried_pre["ok"])
+            self.assertEqual(retried_pre["mode"], expected_mode)
+            self.assertEqual(retried_pre["title"], f"{label}-pre-publish-retry-ok")
+            self.assertEqual(retried_pre["integrity"], "ok")
+            self.assertEqual(
+                json.loads(owner_pre.read_text(encoding="utf-8"))["mode"], expected_mode
+            )
+
+            # 2. Post-publish exit: owner file ALREADY contains complete valid JSON; foreign mode
+            #    is rejected with complete-owner message (and existing bytes preserved), while
+            #    same-mode retry succeeds cleanly!
+            db_post_wsl, db_post_win = self._make_ntfs_db(f"post-pub-{label}")
+            db_post_arg = db_post_win if expected_mode == "windows-native" else str(db_post_wsl)
+            other_arg = str(db_post_wsl) if expected_mode == "windows-native" else db_post_win
+            owner_post = db_post_wsl.with_name(db_post_wsl.name + ".travelflow-owner.json")
+
+            p_post = _spawn_worker(py_exe, ["exit-after-publish", db_post_arg])
+            p_post.communicate(timeout=20)
+            self.assertEqual(p_post.returncode, 92)
+            self.assertTrue(owner_post.is_file(), f"{label} missing owner after post-publish exit")
+            published_bytes = owner_post.read_bytes()
+            self.assertEqual(json.loads(published_bytes)["mode"], expected_mode)
+
+            # Foreign mode immediately sees complete ownership (never incomplete/corrupt) and
+            # preserves the existing owner file byte-for-byte.
+            rc, foreign_res = _run_worker(other_py, ["probe-compete", other_arg])
+            self.assertEqual(rc, 0)
+            for op in ("database_lock", "enable_source_sync", "validate_sync_database"):
+                self.assertFalse(foreign_res[op]["ok"], f"Foreign mode allowed {op}")
+                self.assertIn("归属其他", foreign_res[op]["error"])
+                self.assertNotIn("尚未写完或已损坏", foreign_res[op]["error"])
+            self.assertEqual(owner_post.read_bytes(), published_bytes)
+
+            # Same-mode retry succeeds cleanly and preserves the existing owner record bytes.
+            rc, retried_post = _run_worker(
+                py_exe, ["same-mode-reopen", db_post_arg, f"{label}-post-publish-retry-ok"]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(retried_post["ok"])
+            self.assertEqual(retried_post["mode"], expected_mode)
+            self.assertEqual(retried_post["title"], f"{label}-post-publish-retry-ok")
+            self.assertEqual(retried_post["integrity"], "ok")
+            self.assertEqual(owner_post.read_bytes(), published_bytes)
+
     def test_same_mode_windows_native_both_orders_on_ntfs(self) -> None:
         assert WINDOWS_PYTHON is not None
         _, db1_win = self._make_ntfs_db("win-same-order1")
@@ -567,6 +670,8 @@ if __name__ == "__main__":
         "race",
         "crash-while-holding",
         "same-mode-reopen",
+        "exit-before-publish",
+        "exit-after-publish",
         "same-mode-both-orders",
     ):
         raise SystemExit(_worker_main(sys.argv[1:]))

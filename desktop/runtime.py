@@ -663,34 +663,33 @@ def check_database_owner(chosen, *, missing_ok=True):
     return record, owner
 
 
-def claim_database_owner(chosen, *, retry_incomplete_timeout=0.0):
-    """Atomically claim or verify ``<db>.travelflow-owner.json`` across Windows and WSL.
+def claim_database_owner(chosen):
+    """Atomically publish or verify ``<db>.travelflow-owner.json`` across Windows and WSL.
 
-    Uses ``O_CREAT | O_EXCL`` (``open(..., 'x')``), which is atomic on NTFS across both
-    Windows native and WSL processes even when advisory file locks do not exclude each other.
+    Stages the complete JSON record into a sibling temporary file, fsyncs and closes it,
+    then publishes via ``os.link(staged, record)`` (atomic create-if-not-exists on both
+    POSIX and NTFS). Other processes therefore only ever observe either "not yet claimed"
+    or a complete owner record, while any existing owner record is preserved untouched.
     """
     path = Path(chosen["database"])
     if not path.parent.is_dir():
         raise RuntimeError("Database parent directory is missing")
     record, owner = check_database_owner(chosen)
+    if record.exists():
+        return record, owner
+    descriptor, name = tempfile.mkstemp(prefix=record.name + ".", dir=record.parent)
+    staged = Path(name)
     try:
-        stream = record.open("x", encoding="utf-8")
-    except FileExistsError:
-        deadline = time.monotonic() + max(0.0, float(retry_incomplete_timeout))
-        while True:
-            try:
-                check_database_owner(chosen, missing_ok=False)
-                break
-            except RuntimeError as exc:
-                if "尚未写完或已损坏" in str(exc) and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                    continue
-                raise
-    else:
-        with stream:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             json.dump(owner, stream)
             stream.flush()
             os.fsync(stream.fileno())
+        try:
+            os.link(staged, record)
+        except FileExistsError:
+            check_database_owner(chosen, missing_ok=False)
+    finally:
+        staged.unlink(missing_ok=True)
     return record, owner
 
 

@@ -215,12 +215,12 @@ def claim_source_sync_owner(db_path: Path) -> None:
 
     Reuses ``desktop.runtime.claim_database_owner`` with the ``application`` profile so that:
     - Same-mode normal application (`application`) and source sync share the same ownership record.
-    - Windows native and WSL competing on the same NTFS file are serialized by NTFS atomic
-      ``O_CREAT | O_EXCL`` before either competitor opens SQLite for business writes.
+    - Windows native and WSL competing on the same NTFS file only ever observe either an
+      unclaimed path or a complete owner record published via atomic ``os.link``.
     """
     resolved = Path(db_path).resolve(strict=True)
     try:
-        claim_database_owner(_application_selection(resolved), retry_incomplete_timeout=0.3)
+        claim_database_owner(_application_selection(resolved))
     except RuntimeError as exc:
         raise ValueError(f"sync_owner_mismatch: {exc}") from None
 
