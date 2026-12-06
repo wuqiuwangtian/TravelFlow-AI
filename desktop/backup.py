@@ -112,6 +112,50 @@ def create_backup(source, target):
         return {"kind": "backup", "source": str(source), "path": str(folder), **info}
 
 
+def verify_backup(package):
+    """Read-only verification of a published D1 backup package without copying it."""
+    if package.is_symlink() or not package.is_dir():
+        raise ValueError("备份包目录不存在或类型无效。")
+    package = package.resolve(strict=True)
+    manifest = package / MANIFEST
+    snapshot = package / SNAPSHOT
+    if (
+        manifest.is_symlink()
+        or snapshot.is_symlink()
+        or not manifest.is_file()
+        or not snapshot.is_file()
+    ):
+        raise ValueError("备份包不完整，缺少独立的清单或快照文件。")
+    with manifest.open("rb") as stream:
+        raw = stream.read(4097)
+    if len(raw) > 4096:
+        raise ValueError("备份清单过大。")
+    try:
+        info = json.loads(raw)
+    except ValueError as error:
+        raise ValueError("备份清单损坏，无法解析。") from error
+    if not isinstance(info, dict) or info.get("format") != FORMAT:
+        raise ValueError("无法识别此版本的备份包。")
+    if type(info.get("size")) is not int or snapshot.stat().st_size != info["size"]:
+        raise ValueError("快照文件大小与备份清单不符。")
+    digest = checksum(snapshot)
+    if digest != info.get("sha256"):
+        raise ValueError("快照 SHA-256 与清单不符。")
+    try:
+        validate_database(snapshot)
+    except sqlite3.Error as error:
+        raise ValueError(f"备份快照的 SQLite 校验失败（{error}）。") from error
+    return {
+        "kind": "backup",
+        "path": str(package),
+        "snapshot": str(snapshot),
+        "manifest": str(manifest),
+        "format": FORMAT,
+        "size": info["size"],
+        "sha256": digest,
+    }
+
+
 def restore_backup(package, target):
     package = package.resolve(strict=True)
     if target.resolve().is_relative_to(package):

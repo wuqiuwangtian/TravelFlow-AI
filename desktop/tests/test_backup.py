@@ -13,7 +13,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from desktop.backup import MANIFEST, SNAPSHOT, create_backup, restore_backup
+from desktop.backup import MANIFEST, SNAPSHOT, create_backup, restore_backup, verify_backup
 
 FIXTURE = Path(__file__).parent / "fixtures" / "d1"
 
@@ -146,3 +146,26 @@ with patch("desktop.backup.shutil.copyfileobj", pause_copy):
         with self.assertRaisesRegex(ValueError, "TravelFlow"):
             restore_backup(self.package, self.target)
         self.assertFalse(self.target.exists())
+
+    def test_verify_backup_validates_and_rejects_incomplete_or_tampered_packages(self):
+        created = create_backup(self.source, self.package)
+        verified = verify_backup(self.package)
+        self.assertEqual(verified["sha256"], created["sha256"])
+        self.assertEqual(verified["size"], created["size"])
+
+        # Missing manifest is rejected.
+        manifest = self.package / MANIFEST
+        saved_manifest = manifest.read_bytes()
+        manifest.unlink()
+        with self.assertRaisesRegex(ValueError, "不完整"):
+            verify_backup(self.package)
+        manifest.write_bytes(saved_manifest)
+
+        # Tampered snapshot bytes fail SHA-256 verification.
+        snapshot = self.package / SNAPSHOT
+        orig_bytes = snapshot.read_bytes()
+        snapshot.write_bytes(b"X" + orig_bytes[1:])
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            verify_backup(self.package)
+        snapshot.write_bytes(orig_bytes)
+        self.assertEqual(verify_backup(self.package)["sha256"], created["sha256"])
