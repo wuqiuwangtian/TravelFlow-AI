@@ -22,6 +22,7 @@ import json
 import os
 import secrets
 import sqlite3
+import struct
 import tempfile
 import threading
 import time
@@ -37,12 +38,16 @@ from backend.scripts.handoff_database import (
     validate_handoff_database,
 )
 
+from desktop import backup as d1_backup
 from desktop.runtime import ROOT, check_database_owner, claim_database_owner, mode
 
 SYNC_IDENTITY_FORMAT = "travelflow-source-sync-identity/1"
 SYNC_IDENTITY_TABLE = "sync_dataset_identity"
 SIDECAR_SUFFIX = ".travelflow-sync-identity.json"
 ENABLE_LOCK_SUFFIX = ".travelflow-sync-enable.lock"
+PRE_ENABLE_BACKUP_RECORD_SUFFIX = ".travelflow-pre-sync-backup.json"
+PRE_ENABLE_BACKUP_DIR_SUFFIX = ".travelflow-pre-sync-backups"
+PRE_ENABLE_BACKUP_RECORD_FORMAT = "travelflow-pre-sync-backup/1"
 
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[Path, threading.Lock] = {}
@@ -70,6 +75,8 @@ CREATE TABLE IF NOT EXISTS {SYNC_IDENTITY_TABLE} (
     copied_from_dataset_id TEXT,
     activation_state TEXT NOT NULL DEFAULT 'active'
         CHECK (activation_state IN ('pending', 'active')),
+    pre_enable_backup_path TEXT,
+    pre_enable_backup_sha256 TEXT,
     enabled_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -85,6 +92,8 @@ class SyncDatabaseIdentity:
     dataset_id: str
     copied_from_dataset_id: str | None = None
     enabled_at: str | None = None
+    pre_enable_backup_path: str | None = None
+    pre_enable_backup_sha256: str | None = None
 
 
 def sync_identity_sidecar_path(db_path: Path) -> Path:
@@ -95,6 +104,16 @@ def sync_identity_sidecar_path(db_path: Path) -> Path:
 def sync_enable_lock_path(db_path: Path) -> Path:
     """Return the adjacent lock path serializing concurrent sync enablement."""
     return db_path.with_name(db_path.name + ENABLE_LOCK_SUFFIX)
+
+
+def pre_enable_backup_record_path(db_path: Path) -> Path:
+    """Return the adjacent pointer file recording the verified pre-enable D1 backup."""
+    return db_path.with_name(db_path.name + PRE_ENABLE_BACKUP_RECORD_SUFFIX)
+
+
+def pre_enable_backups_root(db_path: Path) -> Path:
+    """Return the default sibling directory holding pre-enable D1 backup packages."""
+    return db_path.with_name(db_path.name + PRE_ENABLE_BACKUP_DIR_SUFFIX)
 
 
 def _safe_str_equal(left: str, right: str) -> bool:
@@ -355,13 +374,342 @@ def _row_activation_state(row: sqlite3.Row) -> str:
     return "invalid"
 
 
-def _ensure_activation_state_column(db: sqlite3.Connection) -> None:
+def _ensure_sync_identity_columns(db: sqlite3.Connection) -> None:
     cols = {row[1] for row in db.execute(f"PRAGMA table_info({SYNC_IDENTITY_TABLE})").fetchall()}
-    if cols and "activation_state" not in cols:
+    if not cols:
+        return
+    if "activation_state" not in cols:
         db.execute(
             f"ALTER TABLE {SYNC_IDENTITY_TABLE} "
             "ADD COLUMN activation_state TEXT NOT NULL DEFAULT 'active'"
         )
+    if "pre_enable_backup_path" not in cols:
+        db.execute(f"ALTER TABLE {SYNC_IDENTITY_TABLE} ADD COLUMN pre_enable_backup_path TEXT")
+    if "pre_enable_backup_sha256" not in cols:
+        db.execute(f"ALTER TABLE {SYNC_IDENTITY_TABLE} ADD COLUMN pre_enable_backup_sha256 TEXT")
+
+
+def _row_backup_info(row: sqlite3.Row) -> dict[str, str] | None:
+    keys = row.keys()
+    if "pre_enable_backup_path" not in keys or "pre_enable_backup_sha256" not in keys:
+        return None
+    b_path = row["pre_enable_backup_path"]
+    b_sha = row["pre_enable_backup_sha256"]
+    if isinstance(b_path, str) and b_path and isinstance(b_sha, str) and len(b_sha) == 64:
+        return {"path": b_path, "sha256": b_sha}
+    return None
+
+
+def _committed_content_sha256(db_path: Path, *, immutable: bool = False) -> str:
+    """Compute a deterministic SHA-256 digest of all committed user schema and table rows.
+
+    Opens ``db_path`` read-only inside a single ``BEGIN`` snapshot transaction so committed WAL
+    frames are always observed and uncommitted transactions are ignored. Excludes internal
+    ``sqlite_%`` tables and ``sync_dataset_identity`` so the digest matches between a live
+    WAL-mode source database and its D1 ``DELETE``-mode ``snapshot.sqlite``.
+    """
+    resolved = db_path.resolve(strict=True)
+    uri = resolved.as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=ro")
+    digest = hashlib.sha256()
+
+    def _feed_bytes(tag: bytes, data: bytes) -> None:
+        digest.update(tag)
+        digest.update(struct.pack(">Q", len(data)))
+        digest.update(data)
+
+    def _feed_val(val: Any) -> None:
+        if val is None:
+            digest.update(b"N")
+        elif isinstance(val, int) and not isinstance(val, bool):
+            _feed_bytes(b"I", str(val).encode("ascii"))
+        elif isinstance(val, float):
+            digest.update(b"F")
+            digest.update(struct.pack(">d", val))
+        elif isinstance(val, str):
+            _feed_bytes(b"S", val.encode("utf-8"))
+        elif isinstance(val, (bytes, bytearray, memoryview)):
+            _feed_bytes(b"B", bytes(val))
+        else:
+            _feed_bytes(b"O", repr(val).encode("utf-8"))
+
+    with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5.0)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA busy_timeout=5000")
+        if not immutable:
+            db.execute("BEGIN")
+        try:
+            schema_rows = db.execute(
+                "SELECT type, name, tbl_name, sql FROM sqlite_schema "
+                "WHERE name NOT LIKE 'sqlite_%' AND name != ? "
+                "ORDER BY type, name, tbl_name, sql",
+                (SYNC_IDENTITY_TABLE,),
+            ).fetchall()
+            _feed_val(len(schema_rows))
+            tables: list[str] = []
+            for obj_type, name, tbl_name, sql in schema_rows:
+                _feed_val(obj_type)
+                _feed_val(name)
+                _feed_val(tbl_name)
+                _feed_val(sql)
+                if obj_type == "table":
+                    tables.append(str(name))
+
+            for table in sorted(tables):
+                quoted = '"' + table.replace('"', '""') + '"'
+                cols = db.execute(f"PRAGMA table_info({quoted})").fetchall()
+                _feed_val(table)
+                _feed_val(len(cols))
+                for col in cols:
+                    for field in col:
+                        _feed_val(field)
+                try:
+                    cur = db.execute(f"SELECT rowid, * FROM {quoted} ORDER BY rowid")
+                except sqlite3.OperationalError:
+                    order_cols = ", ".join(str(i) for i in range(1, len(cols) + 1))
+                    sql_q = (
+                        f"SELECT * FROM {quoted} ORDER BY {order_cols}"
+                        if order_cols
+                        else f"SELECT * FROM {quoted}"
+                    )
+                    cur = db.execute(sql_q)
+                row_count = 0
+                for row in cur:
+                    row_count += 1
+                    _feed_val(len(row))
+                    for val in row:
+                        _feed_val(val)
+                _feed_val(row_count)
+        finally:
+            if not immutable and db.in_transaction:
+                db.execute("ROLLBACK")
+    return digest.hexdigest()
+
+
+def _read_pre_enable_backup_record(resolved_db: Path) -> tuple[dict[str, Any] | None, str | None]:
+    rec_path = pre_enable_backup_record_path(resolved_db)
+    if rec_path.is_symlink():
+        return None, "backup_record_symlink"
+    if not rec_path.exists():
+        return None, "backup_record_missing"
+    if not rec_path.is_file():
+        return None, "backup_record_invalid"
+    try:
+        raw = rec_path.read_bytes()
+        if len(raw) > 8192:
+            return None, "backup_record_invalid"
+        parsed = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None, "backup_record_invalid"
+    if not isinstance(parsed, dict):
+        return None, "backup_record_invalid"
+    if parsed.get("format") != PRE_ENABLE_BACKUP_RECORD_FORMAT:
+        return None, "backup_record_format_mismatch"
+    if parsed.get("database") != str(resolved_db) or parsed.get("mode") != mode():
+        return None, "backup_record_scope_mismatch"
+    b_path = parsed.get("backup_path")
+    b_sha = parsed.get("sha256")
+    c_sha = parsed.get("content_sha256")
+    if not isinstance(b_path, str) or not b_path or not isinstance(b_sha, str) or len(b_sha) != 64:
+        return None, "backup_record_invalid"
+    if not isinstance(c_sha, str) or len(c_sha) != 64:
+        return None, "backup_record_missing_content_sha256"
+    return parsed, None
+
+
+def _write_pre_enable_backup_record(rec_path: Path, payload: dict[str, Any]) -> None:
+    """Atomically publish `<db>.travelflow-pre-sync-backup.json` via stage + fsync."""
+    if rec_path.is_symlink():
+        raise ValueError("sync_pre_enable_backup_invalid: 备份记录路径不能是符号链接。")
+    descriptor, name = tempfile.mkstemp(prefix=rec_path.name + ".", dir=rec_path.parent)
+    staged = Path(name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        _chmod_0600(staged)
+        try:
+            os.link(staged, rec_path)
+        except FileExistsError:
+            os.replace(staged, rec_path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _verify_recorded_backup(
+    backup_path: Path,
+    *,
+    expected_sha256: str,
+    expected_content_sha256: str,
+    current_content_sha256: str,
+) -> dict[str, Any]:
+    verified = d1_backup.verify_backup(backup_path)
+    if not _safe_str_equal(str(verified["sha256"]), expected_sha256):
+        raise ValueError("备份快照摘要与启用前记录不符。")
+    backup_content_sha = _committed_content_sha256(Path(verified["snapshot"]), immutable=True)
+    if not _safe_str_equal(backup_content_sha, expected_content_sha256):
+        raise ValueError("备份内容摘要与记录不符。")
+    if not _safe_str_equal(backup_content_sha, current_content_sha256):
+        raise ValueError("backup_stale_for_current_database")
+    return {**verified, "content_sha256": backup_content_sha}
+
+
+def _ensure_pre_enable_backup(
+    resolved_db: Path,
+    *,
+    backup_dir: Path | None,
+    db_already_pending: bool,
+    pending_backup: dict[str, str] | None,
+) -> dict[str, Any]:
+    """Ensure a verified D1 pre-enable backup matches the current committed database content.
+
+    - On interrupted retry, reuses a previously recorded backup ONLY AFTER verifying D1
+      integrity/SHA-256 AND proving its committed database content matches ``resolved_db``.
+    - If ``resolved_db`` was edited or replaced at the same path since the interrupted attempt
+      (old backup itself is intact and verified, but its committed content differs from
+      ``resolved_db``), preserves the old backup untouched and creates + verifies a brand-new
+      D1 backup for the current database.
+    - Whenever match cannot be confirmed (unreadable DB content, corrupt/missing-digest backup
+      record, missing/tampered recorded backup, or creation/verification error), fails closed
+      and leaves the database unenabled.
+    """
+    rec_path = pre_enable_backup_record_path(resolved_db)
+    if rec_path.is_symlink():
+        raise ValueError("sync_pre_enable_backup_invalid: 备份记录路径不能是符号链接。")
+
+    try:
+        current_content_sha = _committed_content_sha256(resolved_db, immutable=False)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        raise ValueError(
+            f"sync_pre_enable_backup_failed: 无法读取当前原库已提交内容摘要（{exc}）。"
+        ) from None
+
+    # 1. Check any previously recorded pre-enable backup (from SQLite pending row or pointer file).
+    recorded, rec_err = _read_pre_enable_backup_record(resolved_db)
+    if rec_err not in (None, "backup_record_missing"):
+        raise ValueError(
+            "sync_pre_enable_backup_invalid: "
+            f"启用前备份记录无效或缺少内容摘要，无法确认与当前库一致（{rec_err}）。"
+        )
+
+    if pending_backup is not None and not (
+        recorded is not None
+        and (
+            pending_backup == {"path": recorded["backup_path"], "sha256": recorded["sha256"]}
+            or pending_backup == recorded.get("replaces_pending_backup")
+        )
+    ):
+        raise ValueError(
+            "sync_pre_enable_backup_invalid: 启用前备份记录与待完成状态不匹配，无法确认可恢复备份。"
+        )
+    if recorded is not None:
+        cand_path = Path(recorded["backup_path"])
+        try:
+            verified = _verify_recorded_backup(
+                cand_path,
+                expected_sha256=recorded["sha256"],
+                expected_content_sha256=recorded["content_sha256"],
+                current_content_sha256=current_content_sha,
+            )
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            if str(exc) != "backup_stale_for_current_database":
+                raise ValueError(f"sync_pre_enable_backup_invalid: {exc}") from None
+            if backup_dir is not None:
+                try:
+                    if Path(backup_dir).resolve() == cand_path.resolve():
+                        raise ValueError(
+                            "sync_pre_enable_backup_failed: 已有备份不对应当前原库内容，"
+                            "已保留旧备份；请为当前库指定新的备份目录。"
+                        ) from None
+                except OSError:
+                    pass
+            # Old backup is intact and verified, and we positively confirmed the current DB's
+            # committed content changed (edited or swapped at the same path): preserve the old
+            # backup untouched and create + verify a brand-new D1 backup below.
+        else:
+            if backup_dir is not None:
+                target_raw = Path(backup_dir)
+                if target_raw.is_symlink():
+                    raise ValueError("sync_pre_enable_backup_failed: 备份目标路径不能是符号链接。")
+                if target_raw.exists() and target_raw.resolve() != Path(verified["path"]):
+                    raise ValueError(
+                        "sync_pre_enable_backup_failed: 目标已存在，请为本次操作选择一个新的目录。"
+                    )
+            return {
+                "path": str(verified["path"]),
+                "sha256": str(verified["sha256"]),
+                "content_sha256": str(verified["content_sha256"]),
+                "size": int(verified["size"]),
+                "created_at": recorded.get("created_at") or datetime.now(UTC).isoformat(),
+                "created": False,
+                "reused": True,
+            }
+    elif db_already_pending:
+        raise ValueError(
+            "sync_pre_enable_backup_invalid: 启用前备份记录缺失或已损坏，无法确认可恢复备份。"
+        )
+
+    # 2. Allocate a brand-new, never-existing target directory and create + verify D1 backup.
+    if backup_dir is not None:
+        target = Path(backup_dir)
+        if target.is_symlink():
+            raise ValueError("sync_pre_enable_backup_failed: 备份目标路径不能是符号链接。")
+        if target.exists():
+            raise ValueError(
+                "sync_pre_enable_backup_failed: 目标已存在，请为本次操作选择一个新的目录。"
+            )
+        if not target.parent.is_dir():
+            raise ValueError("sync_pre_enable_backup_failed: 备份父目录不存在。")
+    else:
+        root = pre_enable_backups_root(resolved_db)
+        if root.is_symlink() or (root.exists() and not root.is_dir()):
+            raise ValueError("sync_pre_enable_backup_failed: 默认备份目录异常。")
+        root.mkdir(mode=0o700, exist_ok=True)
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        target = root / f"pre-sync-{stamp}-{secrets.token_hex(4)}"
+        while target.exists():
+            target = root / f"pre-sync-{stamp}-{secrets.token_hex(4)}"
+
+    try:
+        created = d1_backup.create_backup(resolved_db, target)
+        verified = d1_backup.verify_backup(Path(created["path"]))
+        backup_content_sha = _committed_content_sha256(Path(verified["snapshot"]), immutable=True)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        raise ValueError(f"sync_pre_enable_backup_failed: {exc}") from None
+
+    if not _safe_str_equal(str(verified["sha256"]), str(created["sha256"])):
+        raise ValueError("sync_pre_enable_backup_failed: 备份创建后校验摘要不一致。")
+
+    created_at = datetime.now(UTC).isoformat()
+    pointer = {
+        "format": PRE_ENABLE_BACKUP_RECORD_FORMAT,
+        "database": str(resolved_db),
+        "mode": mode(),
+        "backup_path": str(verified["path"]),
+        "sha256": str(verified["sha256"]),
+        "content_sha256": backup_content_sha,
+        "size": int(verified["size"]),
+        "created_at": created_at,
+    }
+    if pending_backup is not None:
+        # The pointer is published before the pending SQLite row can adopt its successor.
+        pointer["replaces_pending_backup"] = pending_backup
+    try:
+        _write_pre_enable_backup_record(rec_path, pointer)
+    except OSError as exc:
+        raise ValueError(f"sync_pre_enable_backup_failed: 无法记录备份位置（{exc}）。") from None
+
+    return {
+        "path": str(verified["path"]),
+        "sha256": str(verified["sha256"]),
+        "content_sha256": backup_content_sha,
+        "size": int(verified["size"]),
+        "created_at": created_at,
+        "created": True,
+        "reused": False,
+    }
 
 
 def inspect_sync_database(db_path: Path) -> dict[str, Any]:
@@ -540,6 +888,7 @@ def inspect_sync_database(db_path: Path) -> dict[str, Any]:
             "pending_dataset_id": str(row["dataset_id"]),
             "copied_from_dataset_id": row["copied_from_dataset_id"],
             "copied_from_database": None,
+            "pre_enable_backup": _row_backup_info(row),
         }
     if status == "enabled":
         return {
@@ -551,6 +900,7 @@ def inspect_sync_database(db_path: Path) -> dict[str, Any]:
             "dataset_id": str(row["dataset_id"]),
             "copied_from_dataset_id": row["copied_from_dataset_id"],
             "copied_from_database": None,
+            "pre_enable_backup": _row_backup_info(row),
             "enabled_at": str(row["enabled_at"]),
             "updated_at": str(row["updated_at"]),
         }
@@ -586,12 +936,15 @@ def validate_sync_database(db_path: Path, *, allow_source: bool = False) -> Sync
 
     info = inspect_sync_database(Path(db_path))
     if info["status"] == "enabled":
+        backup_info = info.get("pre_enable_backup") or {}
         return SyncDatabaseIdentity(
             db_path=Path(info["database"]),
             kind=str(info["kind"]),
             dataset_id=str(info["dataset_id"]),
             copied_from_dataset_id=info.get("copied_from_dataset_id"),
             enabled_at=info.get("enabled_at"),
+            pre_enable_backup_path=backup_info.get("path"),
+            pre_enable_backup_sha256=backup_info.get("sha256"),
         )
     if info["status"] == "unenabled":
         raise ValueError("sync_not_enabled")
@@ -609,16 +962,27 @@ def validate_sync_database(db_path: Path, *, allow_source: bool = False) -> Sync
     raise ValueError("invalid_sync_database")
 
 
-def enable_source_sync(db_path: Path, *, allow_restored_copy: bool = False) -> dict[str, Any]:
+def enable_source_sync(
+    db_path: Path,
+    *,
+    allow_restored_copy: bool = False,
+    backup_dir: Path | None = None,
+) -> dict[str, Any]:
     """Explicitly enable persistent sync dataset identity on a normal-application SQLite DB.
 
-    Uses a cross-process/thread lock and two-phase activation (`pending` -> sidecar -> `active`):
+    Creates and verifies a D1 pre-enable backup before mutating the database on first enablement:
+    - Uses a cross-process/thread lock and two-phase activation (`pending` -> sidecar -> `active`).
+    - First enablement creates and verifies a D1 backup via `desktop.backup.create_backup` and
+      `desktop.backup.verify_backup` BEFORE writing `sync_dataset_identity`. If backup creation
+      or verification fails, the database stays unenabled.
     - Idempotent on an already-active source DB (or already-active restored copy): returns
-      the exact existing ``dataset_id`` with ``reused=True``.
+      the exact existing ``dataset_id`` and existing ``pre_enable_backup`` (`reused=True`)
+      without overwriting or recreating backups.
     - Crash-safe on initial enablement: if a write failure or process exit interrupts a first
-      enablement before activation completes (`activation_state == 'pending'`), validation stays
+      enablement after backup succeeds or while `activation_state == 'pending'`, validation stays
       fail-closed (`sync_not_enabled` / `sync_restored_copy_not_enabled`) and retrying (including
-      concurrent retries) safely converges to a single active ``dataset_id``.
+      concurrent retries) reuses the verified pre-enable backup and converges to one active
+      ``dataset_id``.
     - Strict post-activation tamper check: once `activation_state == 'active'`, deleting or
       tampering with the sidecar fails closed with ``sync_identity_mismatch`` on both validation
       and `enable_source_sync`.
@@ -660,16 +1024,31 @@ def enable_source_sync(db_path: Path, *, allow_restored_copy: bool = False) -> d
         ):
             raise ValueError("sync_restored_copy_requires_explicit_confirm")
 
-        # Atomically claim or verify `<db>.travelflow-owner.json` BEFORE opening SQLite for write
+        # Atomically claim or verify `<db>.travelflow-owner.json` BEFORE backup or SQLite write
         # so simultaneous Windows native vs WSL starters fail closed before mutating the database.
         claim_source_sync_owner(resolved)
 
         if status == "enabled":
+            existing_backup = info.get("pre_enable_backup")
+            if existing_backup is not None:
+                existing_backup = {**existing_backup, "created": False, "reused": True}
             return {
                 **info,
+                "pre_enable_backup": existing_backup,
                 "created": False,
                 "reused": True,
             }
+
+        # Pre-enable D1 backup protection: create + verify (or reuse intact recorded backup on
+        # interrupted retry) strictly BEFORE mutating SQLite `sync_dataset_identity`.
+        backup_result = _ensure_pre_enable_backup(
+            resolved,
+            backup_dir=backup_dir,
+            db_already_pending=(status == "enable_incomplete"),
+            pending_backup=info.get("pre_enable_backup") if status == "enable_incomplete" else None,
+        )
+        backup_path_str = str(backup_result["path"])
+        backup_sha_str = str(backup_result["sha256"])
 
         copied_from_dataset_id = info.get("copied_from_dataset_id")
         origin_kind = (
@@ -699,7 +1078,7 @@ def enable_source_sync(db_path: Path, *, allow_restored_copy: bool = False) -> d
                     raise ValueError("invalid_sync_database")
 
                 if SYNC_IDENTITY_TABLE in tables:
-                    _ensure_activation_state_column(db)
+                    _ensure_sync_identity_columns(db)
                     existing_row = db.execute(
                         f"SELECT * FROM {SYNC_IDENTITY_TABLE} WHERE id = 1"
                     ).fetchone()
@@ -715,6 +1094,7 @@ def enable_source_sync(db_path: Path, *, allow_restored_copy: bool = False) -> d
                     if cur_act == "active":
                         if cur_status == "enabled":
                             db.execute("ROLLBACK")
+                            row_b = _row_backup_info(existing_row)
                             return {
                                 "status": "enabled",
                                 "kind": str(existing_row["origin_kind"]),
@@ -724,6 +1104,11 @@ def enable_source_sync(db_path: Path, *, allow_restored_copy: bool = False) -> d
                                 "dataset_id": str(existing_row["dataset_id"]),
                                 "copied_from_dataset_id": existing_row["copied_from_dataset_id"],
                                 "copied_from_database": None,
+                                "pre_enable_backup": (
+                                    {**row_b, "created": False, "reused": True}
+                                    if row_b is not None
+                                    else None
+                                ),
                                 "enabled_at": str(existing_row["enabled_at"]),
                                 "updated_at": str(existing_row["updated_at"]),
                                 "created": False,
@@ -748,9 +1133,12 @@ def enable_source_sync(db_path: Path, *, allow_restored_copy: bool = False) -> d
                                 raise ValueError("sync_restored_copy_requires_explicit_confirm")
                             copied_from_dataset_id = str(existing_row["dataset_id"])
                             origin_kind = "restored_copy"
-                        elif cur_status == "enabled":
+                        elif cur_status == "enabled" and _row_backup_info(existing_row) == {
+                            "path": backup_path_str,
+                            "sha256": backup_sha_str,
+                        }:
                             # Previous attempt finished Phase 2 (sidecar written) before failing
-                            # Phase 3: keep the exact pending dataset_id + sidecar and finalize!
+                            # Phase 3, and the same backup was reused: finalize immediately!
                             dataset_id = str(existing_row["dataset_id"])
                             origin_kind = str(existing_row["origin_kind"])
                             copied_from_dataset_id = existing_row["copied_from_dataset_id"]
@@ -773,9 +1161,17 @@ def enable_source_sync(db_path: Path, *, allow_restored_copy: bool = False) -> d
                             db.execute(
                                 f"UPDATE {SYNC_IDENTITY_TABLE} "
                                 "SET runtime_mode = ?, instance_binding_sha256 = ?, "
-                                "    updated_at = ? "
+                                "pre_enable_backup_path = ?, "
+                                "pre_enable_backup_sha256 = ?, "
+                                "updated_at = ? "
                                 "WHERE id = 1 AND activation_state = 'pending'",
-                                (mode(), binding_sha256, now_iso),
+                                (
+                                    mode(),
+                                    binding_sha256,
+                                    backup_path_str,
+                                    backup_sha_str,
+                                    now_iso,
+                                ),
                             )
                             db.execute("COMMIT")
                             sidecar_payload = {
@@ -786,6 +1182,8 @@ def enable_source_sync(db_path: Path, *, allow_restored_copy: bool = False) -> d
                                 "instance_binding_token": binding_token,
                                 "origin_kind": origin_kind,
                                 "copied_from_dataset_id": copied_from_dataset_id,
+                                "pre_enable_backup_path": backup_path_str,
+                                "pre_enable_backup_sha256": backup_sha_str,
                                 "enabled_at": enabled_at,
                             }
                     else:
@@ -802,12 +1200,14 @@ def enable_source_sync(db_path: Path, *, allow_restored_copy: bool = False) -> d
                     binding_token = secrets.token_hex(32)
                     binding_sha256 = hashlib.sha256(binding_token.encode("utf-8")).hexdigest()
                     db.execute(SYNC_IDENTITY_SCHEMA)
+                    _ensure_sync_identity_columns(db)
                     db.execute(
                         f"INSERT OR REPLACE INTO {SYNC_IDENTITY_TABLE}("
                         "id, identity_format, dataset_id, database_path, runtime_mode, "
                         "instance_binding_sha256, origin_kind, copied_from_dataset_id, "
-                        "activation_state, enabled_at, updated_at"
-                        ") VALUES (1, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+                        "activation_state, pre_enable_backup_path, pre_enable_backup_sha256, "
+                        "enabled_at, updated_at"
+                        ") VALUES (1, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
                         (
                             SYNC_IDENTITY_FORMAT,
                             dataset_id,
@@ -816,6 +1216,8 @@ def enable_source_sync(db_path: Path, *, allow_restored_copy: bool = False) -> d
                             binding_sha256,
                             origin_kind,
                             copied_from_dataset_id,
+                            backup_path_str,
+                            backup_sha_str,
                             now_iso,
                             now_iso,
                         ),
@@ -829,6 +1231,8 @@ def enable_source_sync(db_path: Path, *, allow_restored_copy: bool = False) -> d
                         "instance_binding_token": binding_token,
                         "origin_kind": origin_kind,
                         "copied_from_dataset_id": copied_from_dataset_id,
+                        "pre_enable_backup_path": backup_path_str,
+                        "pre_enable_backup_sha256": backup_sha_str,
                         "enabled_at": now_iso,
                     }
             except BaseException:
@@ -870,6 +1274,7 @@ def enable_source_sync(db_path: Path, *, allow_restored_copy: bool = False) -> d
             raise RuntimeError("Failed to verify persisted sync dataset identity")
         return {
             **verified,
+            "pre_enable_backup": backup_result,
             "created": True,
             "reused": False,
         }
@@ -980,6 +1385,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_enable.add_argument("--database", type=Path, required=True)
     p_enable.add_argument(
+        "--backup-dir",
+        type=Path,
+        default=None,
+        help="Optional explicit new directory for the pre-enable D1 backup package",
+    )
+    p_enable.add_argument(
         "--allow-restored-copy",
         action="store_true",
         help="Explicitly confirm allocating a new distinct dataset_id on a D1 restored copy",
@@ -995,7 +1406,9 @@ def main(argv: list[str] | None = None) -> int:
             result = inspect_sync_database(args.database)
         elif args.command == "enable":
             result = enable_source_sync(
-                args.database, allow_restored_copy=bool(args.allow_restored_copy)
+                args.database,
+                allow_restored_copy=bool(args.allow_restored_copy),
+                backup_dir=args.backup_dir,
             )
         else:
             result = list_sync_targets(args.database, allow_source=bool(args.allow_source))

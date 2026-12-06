@@ -29,6 +29,8 @@ from desktop.sync_database import (
     enable_source_sync,
     inspect_sync_database,
     list_sync_targets,
+    pre_enable_backup_record_path,
+    pre_enable_backups_root,
     sync_identity_sidecar_path,
     validate_sync_database,
     validate_sync_target,
@@ -570,6 +572,355 @@ class SyncDatabaseIdentityTests(unittest.TestCase):
 
         self.assertEqual(set(outputs), {pending_ds})
         self.assertEqual(validate_sync_database(retry_db, allow_source=True).dataset_id, pending_ds)
+
+    def test_pre_enable_backup_created_verified_and_preserved_on_repeat_and_concurrent(
+        self,
+    ) -> None:
+        # 1. Explicit backup_dir on first enable creates & verifies D1 backup before mutating DB.
+        explicit_backup = self.root / "explicit-pre-backup"
+        enabled = enable_source_sync(self.source_db, backup_dir=explicit_backup)
+        self.assertEqual(enabled["status"], "enabled")
+        b_info = enabled["pre_enable_backup"]
+        self.assertIsNotNone(b_info)
+        self.assertEqual(Path(b_info["path"]), explicit_backup.resolve())
+        self.assertTrue(b_info["created"])
+        self.assertFalse(b_info["reused"])
+
+        verified = d1_backup.verify_backup(explicit_backup)
+        self.assertEqual(verified["sha256"], b_info["sha256"])
+        snap_before = (explicit_backup / d1_backup.SNAPSHOT).read_bytes()
+        manifest_before = (explicit_backup / d1_backup.MANIFEST).read_bytes()
+
+        # Backup snapshot was taken BEFORE sync_dataset_identity was written to source_db!
+        with closing(sqlite3.connect(explicit_backup / d1_backup.SNAPSHOT)) as bdb:
+            btables = {
+                r[0] for r in bdb.execute("SELECT name FROM sqlite_schema WHERE type='table'")
+            }
+        self.assertNotIn("sync_dataset_identity", btables)
+
+        # inspect_sync_database and validate_sync_database both expose the backup location.
+        insp = inspect_sync_database(self.source_db)
+        self.assertEqual(insp["pre_enable_backup"]["path"], str(explicit_backup.resolve()))
+        self.assertEqual(insp["pre_enable_backup"]["sha256"], b_info["sha256"])
+        val = validate_sync_database(self.source_db, allow_source=True)
+        self.assertEqual(val.pre_enable_backup_path, str(explicit_backup.resolve()))
+        self.assertEqual(val.pre_enable_backup_sha256, b_info["sha256"])
+
+        # 2. Repeat enable (even with another backup_dir) keeps identity & backup untouched.
+        unused_dir = self.root / "must-not-be-created"
+        again = enable_source_sync(self.source_db, backup_dir=unused_dir)
+        self.assertTrue(again["reused"])
+        self.assertEqual(again["dataset_id"], enabled["dataset_id"])
+        self.assertEqual(again["pre_enable_backup"]["path"], str(explicit_backup.resolve()))
+        self.assertTrue(again["pre_enable_backup"]["reused"])
+        self.assertFalse(unused_dir.exists())
+        self.assertEqual((explicit_backup / d1_backup.SNAPSHOT).read_bytes(), snap_before)
+        self.assertEqual((explicit_backup / d1_backup.MANIFEST).read_bytes(), manifest_before)
+
+        # 3. Concurrent first enable creates EXACTLY ONE backup package and one dataset_id.
+        conc_db = self.root / "conc-backup" / "travel.sqlite"
+        _unpack_normal_app_fixture(conc_db)
+        barrier = threading.Barrier(6)
+
+        def _worker() -> dict:
+            barrier.wait(timeout=10.0)
+            return enable_source_sync(conc_db)
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            res = list(pool.map(lambda _: _worker(), range(6)))
+
+        self.assertEqual(len({r["dataset_id"] for r in res}), 1)
+        backup_paths = {r["pre_enable_backup"]["path"] for r in res}
+        self.assertEqual(len(backup_paths), 1)
+        backup_pkgs = list(pre_enable_backups_root(conc_db).iterdir())
+        self.assertEqual(len(backup_pkgs), 1)
+
+    def test_pre_enable_backup_failure_keeps_unenabled_and_rejects_incomplete_backup(self) -> None:
+        # 1. Backup creation error keeps DB strictly unenabled (no identity table, no sidecar).
+        with (
+            patch(
+                "desktop.sync_database.d1_backup.create_backup",
+                side_effect=OSError("simulated disk full"),
+            ),
+            self.assertRaisesRegex(ValueError, "sync_pre_enable_backup_failed"),
+        ):
+            enable_source_sync(self.source_db)
+
+        self.assertEqual(inspect_sync_database(self.source_db)["status"], "unenabled")
+        self.assertFalse(sync_identity_sidecar_path(self.source_db).exists())
+        self.assertFalse(pre_enable_backup_record_path(self.source_db).exists())
+        with self.assertRaisesRegex(ValueError, "sync_not_enabled"):
+            validate_sync_database(self.source_db, allow_source=True)
+        with closing(sqlite3.connect(self.source_db)) as db:
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+        self.assertNotIn("sync_dataset_identity", tables)
+
+        # 2. Backup verification failure also keeps DB strictly unenabled.
+        with (
+            patch(
+                "desktop.sync_database.d1_backup.verify_backup",
+                side_effect=ValueError("simulated corrupt snapshot"),
+            ),
+            self.assertRaisesRegex(ValueError, "sync_pre_enable_backup_failed"),
+        ):
+            enable_source_sync(self.source_db, backup_dir=self.root / "verify-fail-pkg")
+        self.assertEqual(inspect_sync_database(self.source_db)["status"], "unenabled")
+        with self.assertRaisesRegex(ValueError, "sync_not_enabled"):
+            validate_sync_database(self.source_db, allow_source=True)
+
+        # 3. Pre-existing incomplete backup directory (e.g. .partial left from a killed copy)
+        #    is NEVER treated as success and NEVER overwritten!
+        incomplete_dir = self.root / "incomplete-backup"
+        incomplete_dir.mkdir()
+        partial_marker = incomplete_dir / ".partial"
+        partial_marker.write_bytes(b"truncated-sqlite")
+        with self.assertRaisesRegex(ValueError, "sync_pre_enable_backup_failed"):
+            enable_source_sync(self.source_db, backup_dir=incomplete_dir)
+        self.assertEqual(partial_marker.read_bytes(), b"truncated-sqlite")
+        self.assertEqual(inspect_sync_database(self.source_db)["status"], "unenabled")
+
+        # 4. Subsequent clean enable into a fresh directory succeeds cleanly.
+        clean_dir = self.root / "clean-backup"
+        ok = enable_source_sync(self.source_db, backup_dir=clean_dir)
+        self.assertEqual(ok["status"], "enabled")
+        self.assertEqual(Path(ok["pre_enable_backup"]["path"]), clean_dir.resolve())
+
+    def test_interrupted_enable_after_backup_reuses_backup_and_rejects_tampered_backup(
+        self,
+    ) -> None:
+        # Case A: Process exits AFTER backup succeeded & pointer written, BEFORE Phase 1 SQLite!
+        db_a = self.root / "interrupt-after-backup" / "travel.sqlite"
+        _unpack_normal_app_fixture(db_a)
+        explicit_a = self.root / "backup-after-crash"
+        env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+        crash_script = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "from unittest.mock import patch\n"
+            "import desktop.sync_database as sd\n"
+            "orig_write = sd._write_pre_enable_backup_record\n"
+            "def write_then_exit(path, value):\n"
+            "    orig_write(path, value)\n"
+            "    os._exit(85)\n"
+            "with patch.object(\n"
+            "    sd, '_write_pre_enable_backup_record', side_effect=write_then_exit\n"
+            "):\n"
+            "    sd.enable_source_sync(Path(sys.argv[1]), backup_dir=Path(sys.argv[2]))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", crash_script, str(db_a), str(explicit_a)],
+            cwd=REPO_ROOT,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 85)
+        self.assertEqual(inspect_sync_database(db_a)["status"], "unenabled")
+        snap_bytes = (explicit_a / d1_backup.SNAPSHOT).read_bytes()
+
+        # Retry reuses the already-verified backup without overwriting it!
+        retried_a = enable_source_sync(db_a, backup_dir=explicit_a)
+        self.assertEqual(retried_a["status"], "enabled")
+        self.assertTrue(retried_a["pre_enable_backup"]["reused"])
+        self.assertFalse(retried_a["pre_enable_backup"]["created"])
+        self.assertEqual(Path(retried_a["pre_enable_backup"]["path"]), explicit_a.resolve())
+        self.assertEqual((explicit_a / d1_backup.SNAPSHOT).read_bytes(), snap_bytes)
+
+        # Case B: Phase 2 sidecar failure -> retry reuses backup; if backup is tampered while
+        #         DB is already `pending`, retry MUST fail closed (never treat tampered as valid!).
+        db_b = self.root / "interrupt-phase2" / "travel.sqlite"
+        _unpack_normal_app_fixture(db_b)
+        explicit_b = self.root / "backup-phase2"
+        with (
+            patch("desktop.sync_database.os.replace", side_effect=OSError("sidecar fail")),
+            self.assertRaises(OSError),
+        ):
+            enable_source_sync(db_b, backup_dir=explicit_b)
+        self.assertEqual(inspect_sync_database(db_b)["status"], "enable_incomplete")
+
+        # Tamper with manifest -> retry MUST reject with sync_pre_enable_backup_invalid!
+        manifest_b = explicit_b / d1_backup.MANIFEST
+        saved_manifest_b = manifest_b.read_bytes()
+        manifest_b.unlink()
+        with self.assertRaisesRegex(ValueError, "sync_pre_enable_backup_invalid"):
+            enable_source_sync(db_b, backup_dir=explicit_b)
+        self.assertEqual(inspect_sync_database(db_b)["status"], "enable_incomplete")
+
+        # Restore intact manifest -> retry reuses verified backup and completes cleanly!
+        manifest_b.write_bytes(saved_manifest_b)
+        done_b = enable_source_sync(db_b, backup_dir=explicit_b)
+        self.assertEqual(done_b["status"], "enabled")
+        self.assertTrue(done_b["pre_enable_backup"]["reused"])
+        self.assertEqual(Path(done_b["pre_enable_backup"]["path"]), explicit_b.resolve())
+
+    def test_retry_backup_freshness_unchanged_edited_and_swapped_db(self) -> None:
+        """Retry reuses backup only when committed content matches; edited/swapped mints new."""
+        env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+        crash_script = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "from unittest.mock import patch\n"
+            "import desktop.sync_database as sd\n"
+            "orig_write = sd._write_pre_enable_backup_record\n"
+            "def write_then_exit(path, value):\n"
+            "    orig_write(path, value)\n"
+            "    os._exit(85)\n"
+            "with patch.object(\n"
+            "    sd, '_write_pre_enable_backup_record', side_effect=write_then_exit\n"
+            "):\n"
+            "    sd.enable_source_sync(Path(sys.argv[1]))\n"
+        )
+
+        def _interrupt_after_backup(db_path: Path) -> Path:
+            proc = subprocess.run(
+                [sys.executable, "-c", crash_script, str(db_path)],
+                cwd=REPO_ROOT,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 85)
+            self.assertEqual(inspect_sync_database(db_path)["status"], "unenabled")
+            rec = json.loads(pre_enable_backup_record_path(db_path).read_text(encoding="utf-8"))
+            return Path(rec["backup_path"])
+
+        def _read_session_and_amount(db_path: Path) -> tuple[str, str, int]:
+            with closing(sqlite3.connect(db_path)) as db:
+                sid, title = db.execute("SELECT id, title FROM sessions LIMIT 1").fetchone()
+                itinerary = json.loads(
+                    db.execute(
+                        "SELECT p.itinerary FROM versions v JOIN plans p ON p.version_id = v.id "
+                        "WHERE v.branch_id = ? ORDER BY v.seq DESC LIMIT 1",
+                        (db.execute("SELECT id FROM branches WHERE is_primary = 1").fetchone()[0],),
+                    ).fetchone()[0]
+                )
+                total = sum(int(e["amount_cents"]) for e in (itinerary.get("expenses") or []))
+                return str(sid), str(title), total
+
+        # 1. Unchanged DB: retry reuses existing backup (no second backup created).
+        db_same = self.root / "fresh-same" / "travel.sqlite"
+        _unpack_normal_app_fixture(db_same)
+        b_same = _interrupt_after_backup(db_same)
+        snap_same = (b_same / d1_backup.SNAPSHOT).read_bytes()
+        res_same = enable_source_sync(db_same)
+        self.assertTrue(res_same["pre_enable_backup"]["reused"])
+        self.assertEqual(Path(res_same["pre_enable_backup"]["path"]), b_same)
+        self.assertEqual(len(list(pre_enable_backups_root(db_same).iterdir())), 1)
+        self.assertEqual((b_same / d1_backup.SNAPSHOT).read_bytes(), snap_same)
+
+        # 2. Edited DB (committed WAL edit): preserves old backup and creates a verified new one.
+        db_edit = self.root / "fresh-edit" / "travel.sqlite"
+        _unpack_normal_app_fixture(db_edit)
+        b_edit_old = _interrupt_after_backup(db_edit)
+        snap_edit_old = (b_edit_old / d1_backup.SNAPSHOT).read_bytes()
+        with closing(sqlite3.connect(db_edit)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            head_vid = db.execute(
+                "SELECT id FROM versions WHERE branch_id = ? ORDER BY seq DESC LIMIT 1",
+                (self.expected["main_branch"],),
+            ).fetchone()[0]
+            itin = json.loads(
+                db.execute(
+                    "SELECT itinerary FROM plans WHERE version_id = ?", (head_vid,)
+                ).fetchone()[0]
+            )
+            itin["expenses"].append(
+                {
+                    "id": "added-before-retry",
+                    "title": "重试前新增消费",
+                    "amount_cents": 3500,
+                    "category": "ticket",
+                }
+            )
+            db.execute(
+                "UPDATE plans SET itinerary = ? WHERE version_id = ?",
+                (json.dumps(itin, ensure_ascii=False), head_vid),
+            )
+            db.commit()
+
+        # Refuses reusing stale backup_dir explicitly and stays unenabled.
+        with self.assertRaisesRegex(ValueError, "sync_pre_enable_backup_failed"):
+            enable_source_sync(db_edit, backup_dir=b_edit_old)
+        self.assertEqual(inspect_sync_database(db_edit)["status"], "unenabled")
+
+        res_edit = enable_source_sync(db_edit)
+        b_edit_new = Path(res_edit["pre_enable_backup"]["path"])
+        self.assertTrue(res_edit["pre_enable_backup"]["created"])
+        self.assertNotEqual(b_edit_new, b_edit_old)
+        self.assertEqual((b_edit_old / d1_backup.SNAPSHOT).read_bytes(), snap_edit_old)
+
+        rest_old = Path(d1_backup.restore_backup(b_edit_old, self.root / "rest-edit-old")["path"])
+        rest_new = Path(d1_backup.restore_backup(b_edit_new, self.root / "rest-edit-new")["path"])
+        self.assertEqual(_read_session_and_amount(rest_old)[2], 8635)
+        self.assertEqual(_read_session_and_amount(rest_new)[2], 8635 + 3500)
+
+        # 3. Swapped DB at exact same path: preserves old backup and creates a new backup for DB B.
+        db_swap = self.root / "fresh-swap" / "travel.sqlite"
+        _unpack_normal_app_fixture(db_swap)
+        b_swap_old = _interrupt_after_backup(db_swap)
+        snap_swap_old = (b_swap_old / d1_backup.SNAPSHOT).read_bytes()
+
+        db_other = self.root / "swap-source-b" / "travel.sqlite"
+        _unpack_normal_app_fixture(db_other)
+        with closing(sqlite3.connect(db_other)) as db:
+            db.execute("PRAGMA foreign_keys=OFF")
+            db.execute("UPDATE sessions SET id = 'trip-swapped-b', title = '虚构成都两日游'")
+            db.execute("UPDATE branches SET session_id = 'trip-swapped-b'")
+            db.execute("UPDATE receipt_assets SET session_id = 'trip-swapped-b'")
+            db.execute("UPDATE photo_assets SET session_id = 'trip-swapped-b'")
+            db.commit()
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        for suffix in ("-wal", "-shm"):
+            Path(str(db_swap) + suffix).unlink(missing_ok=True)
+        shutil.copy2(db_other, db_swap)
+
+        res_swap = enable_source_sync(db_swap)
+        b_swap_new = Path(res_swap["pre_enable_backup"]["path"])
+        self.assertTrue(res_swap["pre_enable_backup"]["created"])
+        self.assertNotEqual(b_swap_new, b_swap_old)
+        self.assertEqual((b_swap_old / d1_backup.SNAPSHOT).read_bytes(), snap_swap_old)
+
+        rest_swap_old = Path(
+            d1_backup.restore_backup(b_swap_old, self.root / "rest-swap-old")["path"]
+        )
+        rest_swap_new = Path(
+            d1_backup.restore_backup(b_swap_new, self.root / "rest-swap-new")["path"]
+        )
+        self.assertEqual(_read_session_and_amount(rest_swap_old)[0], self.expected["session"])
+        self.assertEqual(_read_session_and_amount(rest_swap_new)[0], "trip-swapped-b")
+
+        # 4. Unverifiable cases keep DB strictly unenabled:
+        # 4a. Unreadable committed content digest.
+        db_err = self.root / "fresh-unverifiable" / "travel.sqlite"
+        _unpack_normal_app_fixture(db_err)
+        with (
+            patch(
+                "desktop.sync_database._committed_content_sha256",
+                side_effect=sqlite3.DatabaseError("simulated content read failure"),
+            ),
+            self.assertRaisesRegex(ValueError, "sync_pre_enable_backup_failed"),
+        ):
+            enable_source_sync(db_err)
+        self.assertEqual(inspect_sync_database(db_err)["status"], "unenabled")
+
+        # 4b. Pointer missing content_sha256 -> cannot confirm match -> stays unenabled.
+        b_err = _interrupt_after_backup(db_err)
+        rec_file = pre_enable_backup_record_path(db_err)
+        orig_rec_bytes = rec_file.read_bytes()
+        rec_no_content = json.loads(orig_rec_bytes.decode("utf-8"))
+        rec_no_content.pop("content_sha256", None)
+        rec_file.write_text(json.dumps(rec_no_content), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "sync_pre_enable_backup_invalid"):
+            enable_source_sync(db_err)
+        self.assertEqual(inspect_sync_database(db_err)["status"], "unenabled")
+
+        # 4c. Recorded backup package manifest corrupted -> cannot confirm -> stays unenabled.
+        rec_file.write_bytes(orig_rec_bytes)
+        manifest_err = b_err / d1_backup.MANIFEST
+        saved_manifest = manifest_err.read_bytes()
+        manifest_err.write_text("{corrupt", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "sync_pre_enable_backup_invalid"):
+            enable_source_sync(db_err)
+        self.assertEqual(inspect_sync_database(db_err)["status"], "unenabled")
+        manifest_err.write_bytes(saved_manifest)
 
 
 if __name__ == "__main__":
