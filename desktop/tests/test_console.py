@@ -3645,6 +3645,430 @@ class ConsoleTests(unittest.TestCase):
         snap_final_stop = wait_sync_idle(record2)
         self.assertFalse(snap_final_stop["sync"]["running"])
 
+    def test_console_runtime_source_preview_backup_retry_reopen_and_switch_isolation(self):
+        """Item 13 console HTTP lifecycle (runnable on both WSL and Windows native)."""
+        import gzip
+        import shutil
+
+        from desktop import backup as d1_backup
+        from desktop.runtime import mode as runtime_mode
+        from desktop.sync_database import inspect_sync_database
+
+        backend_py = sync_backend_python()
+        if backend_py is None:
+            self.skipTest("backend Python 3.13+ venv not available")
+
+        fixture_dir = Path(__file__).resolve().parent / "fixtures" / "d1"
+        expected = json.loads((fixture_dir / "expected.json").read_text(encoding="utf-8"))
+        source_db = self.folder / "normal-app-temp" / "travel.sqlite"
+        source_db.parent.mkdir(parents=True, exist_ok=True)
+        with (
+            gzip.open(fixture_dir / "fictional-trip.sqlite.gz", "rb") as src,
+            source_db.open("wb") as dst,
+        ):
+            shutil.copyfileobj(src, dst)
+        # Ensure normal-app exchange tables exist as in a freshly initialized TravelFlow DB.
+        with closing(sqlite3.connect(source_db)) as db:
+            db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS exchange_operation_receipts (
+                    dataset_id TEXT NOT NULL,
+                    source_device_id TEXT NOT NULL,
+                    operation_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    canonical_profile TEXT NOT NULL,
+                    intent_sha256 TEXT NOT NULL,
+                    canonical_intent_json TEXT NOT NULL,
+                    effect TEXT NOT NULL,
+                    result_version_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    branch_id TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    origin_direction TEXT NOT NULL DEFAULT 'received',
+                    committed_at TEXT NOT NULL,
+                    PRIMARY KEY (dataset_id, source_device_id, operation_id)
+                );
+                CREATE TABLE IF NOT EXISTS exchange_outbound_operations (
+                    dataset_id TEXT NOT NULL,
+                    source_device_id TEXT NOT NULL,
+                    operation_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    canonical_profile TEXT NOT NULL,
+                    intent_sha256 TEXT NOT NULL,
+                    canonical_intent_json TEXT NOT NULL,
+                    raw_command_json TEXT NOT NULL,
+                    expected_revision_id TEXT NOT NULL,
+                    source_revision_id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    branch_id TEXT NOT NULL,
+                    entity_id TEXT NOT NULL,
+                    origin_dataset_id TEXT,
+                    origin_source_device_id TEXT,
+                    origin_operation_id TEXT,
+                    delivery_state TEXT NOT NULL DEFAULT 'unsent',
+                    confirmed_mobile_revision_id TEXT,
+                    confirmed_effect TEXT,
+                    last_error TEXT,
+                    last_raw_response_json TEXT,
+                    confirmed_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (dataset_id, source_device_id, operation_id)
+                );
+                """
+            )
+            db.commit()
+
+        fake_runtime = {
+            "ready": True,
+            "checked_at": 1000,
+            "selection": {
+                "profile": "application",
+                "mode": runtime_mode(),
+                "database": str(source_db.resolve()),
+                "env_file": str(self.folder / "dummy.env"),
+            },
+            "services": [
+                {
+                    "role": "backend",
+                    "port": 18900,
+                    "database": str(source_db.resolve()),
+                    "healthy": True,
+                },
+                {"role": "frontend", "port": 18901, "healthy": True},
+            ],
+        }
+
+        console = Console(self.folder)
+        console.active = self.folder / "instances" / "fake-app"
+
+        def wait_idle(c: Console, timeout: float = 30.0) -> dict:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                snap = c.snapshot()
+                if not snap.get("busy"):
+                    return snap
+                time.sleep(0.05)
+            self.fail("console stayed busy")
+
+        with patch("desktop.console.current", return_value=fake_runtime):
+            snap0 = console.snapshot()
+            rt_src = snap0["sync"]["runtime_source"]
+            self.assertTrue(rt_src["available"])
+            self.assertEqual(rt_src["database"], str(source_db.resolve()))
+            self.assertEqual(rt_src["status"], "unenabled")
+            self.assertTrue(rt_src["can_enable"])
+
+            # 1. Preview with occupied backup_dir -> backup fails cleanly, DB stays unenabled!
+            bad_dir = self.folder / "occupied-backup"
+            bad_dir.mkdir()
+            (bad_dir / "keep.txt").write_text("keep", encoding="utf-8")
+            console.submit(
+                "sync-preview-source",
+                {
+                    "travel_id": expected["session"],
+                    "branch_id": expected["fork_branch"],
+                    "backup_dir": str(bad_dir),
+                },
+            )
+            snap_prev_bad = wait_idle(console)
+            self.assertIsNone(snap_prev_bad["error"])
+            prev_bad = snap_prev_bad["sync"]["source_preview"]
+            self.assertIsNotNone(prev_bad)
+            self.assertEqual(prev_bad["backup_location"], str(bad_dir.resolve()))
+
+            console.submit(
+                "sync-enable-source",
+                {"confirmation": prev_bad["confirmation"], "allow_restored_copy": False},
+            )
+            snap_fail = wait_idle(console)
+            self.assertIn("启用前备份失败", snap_fail["error"] or "")
+            self.assertEqual(inspect_sync_database(source_db)["status"], "unenabled")
+            self.assertEqual(snap_fail["sync"]["source_mode"], "isolated")
+
+            # 2. Retry with a fresh backup dir -> preview -> confirm -> succeeds & verifies backup!
+            good_dir = self.folder / "verified-source-backup"
+            console.submit(
+                "sync-preview-source",
+                {
+                    "travel_id": expected["session"],
+                    "branch_id": expected["fork_branch"],
+                    "backup_dir": str(good_dir),
+                },
+            )
+            snap_prev_ok = wait_idle(console)
+            prev_ok = snap_prev_ok["sync"]["source_preview"]
+            console.submit(
+                "sync-enable-source",
+                {"confirmation": prev_ok["confirmation"], "allow_restored_copy": False},
+            )
+            snap_en = wait_idle(console)
+            self.assertIsNone(snap_en["error"])
+            self.assertEqual(snap_en["sync"]["source_mode"], "runtime_source")
+            self.assertEqual(snap_en["sync"]["source_database"], str(source_db.resolve()))
+            self.assertEqual(snap_en["sync"]["pre_enable_backup"]["path"], str(good_dir.resolve()))
+            d1_backup.verify_backup(good_dir)
+            ds_source = snap_en["sync"]["trip"]["dataset_id"]
+            self.assertEqual(snap_en["sync"]["trip"]["branch_id"], expected["fork_branch"])
+
+            # 3. Start sync on enabled source DB, pair & authorize mobile client!
+            console.submit("sync-start", {"bind_host": "127.0.0.1", "port": 0})
+            snap_run = wait_idle(console)
+            self.assertIsNone(snap_run["error"])
+            self.assertTrue(snap_run["sync"]["running"])
+            bundle = snap_run["sync"]["pairing"]
+            self.assertEqual(bundle["trip"]["dataset_id"], ds_source)
+            host, port, pin = bundle["lan_host"], int(bundle["lan_port"]), bundle["cert_sha256"]
+
+            nonce = "nonce-item13-win-wsl"
+            st_r, req = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/pair/request",
+                expected_cert_sha256=pin,
+                body={
+                    "pairing_session_id": bundle["pairing_session_id"],
+                    "pairing_code": bundle["pairing_code"],
+                    "device_id": "item13-con-dev-1",
+                    "device_name": "双端测试手机",
+                    "client_nonce": nonce,
+                },
+            )
+            self.assertEqual(st_r, 200)
+            sas = compute_sas_code(
+                pairing_code=bundle["pairing_code"],
+                cert_sha256=pin,
+                pairing_session_id=bundle["pairing_session_id"],
+                device_id="item13-con-dev-1",
+                client_nonce=nonce,
+                server_nonce=req["server_nonce"],
+            )
+            console.submit("sync-approve", {"request_id": req["request_id"], "sas_code": sas})
+            wait_idle(console)
+            st_c, comp = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/pair/complete",
+                expected_cert_sha256=pin,
+                body={
+                    "request_id": req["request_id"],
+                    "device_id": "item13-con-dev-1",
+                    "client_nonce": nonce,
+                    "sas_code": sas,
+                },
+            )
+            self.assertEqual(st_c, 200)
+            hdr = {
+                "Authorization": f"Bearer {comp['device_token']}",
+                "X-Device-Id": "item13-con-dev-1",
+            }
+            console.submit(
+                "sync-authorize",
+                {
+                    "device_id": "item13-con-dev-1",
+                    "source_device_id": "item13-con-biz-1",
+                    "travel_id": expected["session"],
+                    "branch_id": expected["fork_branch"],
+                },
+            )
+            wait_idle(console)
+
+            st_cr, res_cr = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-create",
+                expected_cert_sha256=pin,
+                raw_body=json.dumps(
+                    {
+                        "profile": "p1-host-control-1",
+                        "kind": "expense.create",
+                        "operation": {
+                            "dataset_id": ds_source,
+                            "source_device_id": "item13-con-biz-1",
+                            "operation_id": "op-con-src-1",
+                        },
+                        "target": {
+                            "travel_id": expected["session"],
+                            "branch_id": expected["fork_branch"],
+                            "entity_id": "exp-con-src-1",
+                        },
+                        "expected_revision_id": expected["fork_versions"][-1],
+                        "payload": {
+                            "title": "虚构车票",
+                            "amount_cents": 1723,
+                            "currency": "CNY",
+                            "paid_on": None,
+                            "category": "transport",
+                            "day": None,
+                            "activity_id": None,
+                            "notes": "item13-cross-platform",
+                            "receipt_ids": [],
+                            "allow_shared_receipts": False,
+                            "budget_item_id": None,
+                            "settles_budget": False,
+                        },
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8"),
+                headers=hdr,
+            )
+            self.assertEqual(st_cr, 200)
+            self.assertTrue(res_cr["ok"])
+            v_created = res_cr["receipt"]["result_revision_id"]
+
+            # Desktop edits mobile-created expense via real FastAPI route -> queues outbound patch!
+            dummy_env = self.folder / "fictional-backend.env"
+            dummy_env.write_text(
+                "LLM_PROVIDER=ollama\nSEARCH_PROVIDER=tavily\nSEARCH_API_KEY=test-only\n",
+                encoding="utf-8",
+            )
+            edit_script = "\n".join(
+                [
+                    "import os, sys",
+                    "from pathlib import Path",
+                    "os.environ['SESSION_DB_PATH'] = sys.argv[1]",
+                    "os.environ['APP_ENV_FILE'] = sys.argv[4]",
+                    "os.environ['LLM_PROVIDER'] = 'ollama'",
+                    "os.environ['SEARCH_PROVIDER'] = 'tavily'",
+                    "os.environ['SEARCH_API_KEY'] = 'test-only'",
+                    "sys.path.insert(0, str(Path(sys.argv[2]).resolve()))",
+                    "from fastapi.testclient import TestClient",
+                    "from app.main import app",
+                    "with TestClient(app) as c:",
+                    "    p = {",
+                    "        'title': '虚构车票',",
+                    "        'amount': '21.50',",
+                    "        'category': 'transport',",
+                    "        'notes': 'item13-cross-platform',",
+                    "    }",
+                    "    url = f'/api/versions/{sys.argv[3]}/expenses/exp-con-src-1'",
+                    "    r = c.put(url, json=p)",
+                    "    assert r.status_code == 200, r.text",
+                ]
+            )
+            repo_root = Path(__file__).resolve().parents[2]
+            edit_res = subprocess.run(
+                [
+                    str(backend_py),
+                    "-c",
+                    edit_script,
+                    str(source_db.resolve()),
+                    str(repo_root / "backend"),
+                    v_created,
+                    str(dummy_env.resolve()),
+                ],
+                cwd=str(self.folder),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(edit_res.returncode, 0, edit_res.stderr or edit_res.stdout)
+
+            # Mobile pulls and confirms the desktop outbound correction!
+            st_pl, pull_res = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-patch/pull",
+                expected_cert_sha256=pin,
+                body={},
+                headers=hdr,
+            )
+            self.assertEqual(st_pl, 200)
+            self.assertEqual(len(pull_res["items"]), 1)
+            p_item = pull_res["items"][0]
+            st_cf, cf_res = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-patch/confirm",
+                expected_cert_sha256=pin,
+                body={
+                    "ok": True,
+                    "replayed": False,
+                    "state": "committed",
+                    "receipt": {
+                        "operation": {
+                            "dataset_id": p_item["dataset_id"],
+                            "source_device_id": p_item["source_device_id"],
+                            "operation_id": p_item["operation_id"],
+                        },
+                        "kind": "expense.patch",
+                        "canonical_profile": "p1-host-intent-c14n-1",
+                        "intent_sha256": p_item["intent_sha256"],
+                        "effect": "changed",
+                        "result_revision_id": "m-con-rev-2",
+                        "synced_desktop_revision_id": p_item["source_revision_id"],
+                        "travel_id": expected["session"],
+                        "branch_id": expected["fork_branch"],
+                        "entity_id": "exp-con-src-1",
+                        "origin_direction": "received",
+                    },
+                },
+                headers=hdr,
+            )
+            self.assertEqual(st_cf, 200)
+            self.assertTrue(cf_res["confirmed"])
+
+            console.submit("sync-stop", {})
+            wait_idle(console)
+
+        # Verify SQLite ledger, receipts, and outbound correction queue directly!
+        with closing(sqlite3.connect(source_db)) as db:
+            db.row_factory = sqlite3.Row
+            rcpt_count = db.execute(
+                "SELECT COUNT(*) FROM exchange_operation_receipts WHERE branch_id = ?",
+                (expected["fork_branch"],),
+            ).fetchone()[0]
+            out_states = [
+                row[0]
+                for row in db.execute(
+                    "SELECT delivery_state FROM exchange_outbound_operations WHERE branch_id = ?",
+                    (expected["fork_branch"],),
+                ).fetchall()
+            ]
+        self.assertEqual(rcpt_count, 1)
+        self.assertEqual(out_states, ["confirmed"])
+
+        # 4. Reopen a brand-new Console (no running app): still points to source_db & backup!
+        reopened = Console(self.folder)
+        snap_re = reopened.snapshot()
+        self.assertEqual(snap_re["sync"]["source_mode"], "runtime_source")
+        self.assertEqual(snap_re["sync"]["source_database"], str(source_db.resolve()))
+        self.assertEqual(snap_re["sync"]["pre_enable_backup"]["path"], str(good_dir.resolve()))
+        self.assertEqual(snap_re["sync"]["trip"]["dataset_id"], ds_source)
+        self.assertEqual(snap_re["sync"]["trip"]["paid_cents"], 2150)
+        self.assertEqual(snap_re["sync"]["trip"]["confirmed_outbound_count"], 1)
+        self.assertEqual(snap_re["sync"]["trip"]["pending_outbound_count"], 0)
+
+        # 5. Switch back to isolated entry -> old source grant gets 403 and isolated works!
+        reopened.submit("sync-switch-source", {"source_mode": "isolated"})
+        snap_sw = wait_idle(reopened)
+        self.assertIsNone(snap_sw["error"])
+        self.assertEqual(snap_sw["sync"]["source_mode"], "isolated")
+
+        reopened.submit("sync-start", {})
+        snap_iso = wait_idle(reopened)
+        self.assertTrue(snap_iso["sync"]["running"])
+        try:
+            self.assertEqual(snap_iso["sync"]["exchange_grants"][0]["other_dataset"], True)
+            st_rej, body_rej = pinned_https_request(
+                snap_iso["sync"]["lan_host"],
+                int(snap_iso["sync"]["lan_port"]),
+                "GET",
+                "/exchange/scope",
+                expected_cert_sha256=pin,
+                headers=hdr,
+            )
+            self.assertEqual(st_rej, 403)
+            self.assertEqual(body_rej["error"], "exchange_not_authorized")
+        finally:
+            reopened.submit("sync-stop", {})
+            wait_idle(reopened)
+
 
 if __name__ == "__main__":
     unittest.main()

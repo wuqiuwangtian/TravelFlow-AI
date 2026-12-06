@@ -1133,3 +1133,258 @@ test('management UI distinguishes offline-deliverable vs revoked-undeliverable v
   assert.match(textTree(newCard), /不可复用于新设备/);
   assert.match(textTree(newCard), /未匹配当前配对映射/);
 });
+
+test('management UI previews running normal-app DB target and backup, confirms enable, and warns on other-dataset grants', async () => {
+  const posts = [];
+  const makeEl = (tag) => {
+    const listeners = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      className: '',
+      _text: '',
+      get textContent() { return this._text; },
+      set textContent(v) { this._text = String(v); if (this._text === '') this.children = []; },
+      value: '',
+      checked: false,
+      disabled: false,
+      hidden: false,
+      type: '',
+      dataset: {},
+      children: [],
+      appendChild(child) { this.children.push(child); return child; },
+      addEventListener(name, cb) { listeners.set(name, cb); },
+      focus() {},
+      click() { listeners.get('click')?.(); },
+      trigger(name) { listeners.get(name)?.(); },
+    };
+  };
+  const nodes = new Map();
+  const node = (id) => {
+    if (!nodes.has(id)) nodes.set(id, makeEl('div'));
+    return nodes.get(id);
+  };
+  const findAll = (root, pred, acc = []) => {
+    if (pred(root)) acc.push(root);
+    for (const c of root.children || []) findAll(c, pred, acc);
+    return acc;
+  };
+  const textTree = (root) => [root.textContent, ...(root.children || []).map(textTree)].join(' ');
+
+  const sourceDb = '/tmp/normal-app/travel.sqlite';
+  const backupPath = '/tmp/normal-app/pre-sync-backup-1';
+  const fixture = {
+    mode: 'wsl',
+    preferences: {},
+    runtime: {
+      ready: true,
+      checked_at: 500,
+      selection: { profile: 'application', database: sourceDb, env_file: '/tmp/dummy.env' },
+      services: [
+        { role: 'backend', port: 8000, database: sourceDb, healthy: true },
+        { role: 'frontend', port: 3100, healthy: true },
+      ],
+    },
+    sync: {
+      running: false,
+      windows_native: false,
+      backend_python_ready: true,
+      bind_candidates: ['127.0.0.1'],
+      config: { bind_host: '127.0.0.1', port: 0, san_ips: [], source_mode: 'isolated' },
+      source_mode: 'isolated',
+      source_database: '/tmp/console/lan-sync/trip/travel.sqlite',
+      source_db_status: 'handoff',
+      source_db_error: null,
+      pre_enable_backup: null,
+      runtime_source: {
+        available: true,
+        reason: null,
+        database: sourceDb,
+        status: 'unenabled',
+        kind: 'unenabled',
+        enabled: false,
+        can_enable: true,
+        dataset_id: null,
+        pre_enable_backup: null,
+        default_backup_root: '/tmp/normal-app/travel.sqlite.travelflow-pre-sync-backups',
+        matches_active_sync_source: false,
+        trips: [
+          {
+            travel_id: 'trip-suzhou',
+            title: '虚构苏州三日游',
+            branches: [
+              { branch_id: 'br-main', title: '主方案', is_primary: true, head_revision_id: 'v1', expense_count: 1, paid_cents: 8635, day_count: 2 },
+              { branch_id: 'br-fork', title: '虚构园林备选', is_primary: false, head_revision_id: 'v2', expense_count: 0, paid_cents: 0, day_count: 2 },
+            ],
+          },
+        ],
+      },
+      source_preview: null,
+      pending_requests: [],
+      devices: [
+        { device_id: 'dev-old-iso', device_name: '隔离旧手机', status: 'active', paired_at: '2026-12-06T00:00:00Z', revoked_at: null },
+      ],
+      exchange_grants: [
+        {
+          paired_device_id: 'dev-old-iso',
+          dataset_id: 'p3-d1-handoff-dataset',
+          source_device_id: 'biz-iso-1',
+          travel_id: '92ba6a148a17',
+          branch_id: 'f4f921d01f4e',
+          travel_title: '北京三日游',
+          branch_title: '主方案',
+          other_dataset: false,
+          can_write: 1,
+          can_lookup_receipt: 1,
+          can_read_expense_snapshot: 0,
+          can_read_itinerary_snapshot: 0,
+        },
+      ],
+      exchange_grant_history: [],
+      observed_source_devices: {},
+      outbound_corrections: { summary: { total: 0, pending_total: 0, deliverable: 0, undeliverable_revoked: 0, undeliverable_ungranted: 0, unknown_origin: 0, confirmed: 0 }, items: [] },
+      trip: {
+        title: '北京三日游',
+        branch_title: '主方案',
+        dataset_id: 'p3-d1-handoff-dataset',
+        travel_id: '92ba6a148a17',
+        branch_id: 'f4f921d01f4e',
+        database: '/tmp/console/lan-sync/trip/travel.sqlite',
+        head_revision_id: 'rev-bj-1',
+        expense_count: 1,
+        paid_cents: 8635,
+        pending_outbound_count: 0,
+        confirmed_outbound_count: 0,
+      },
+    },
+  };
+
+  const context = vm.createContext({
+    document: {
+      getElementById: node,
+      querySelectorAll: () => [],
+      createElement: makeEl,
+      createTextNode: (text) => ({ nodeType: 3, textContent: text, children: [] }),
+      documentElement: { dataset: {} },
+      visibilityState: 'visible',
+      addEventListener() {},
+    },
+    window: { confirm: () => true, addEventListener() {} },
+    location: { hash: '#fixture' },
+    history: { replaceState() {} },
+    sessionStorage: { setItem() {} },
+    fetch: (path, options) => Promise.resolve().then(() => {
+      if (options?.method === 'POST') {
+        const body = JSON.parse(options.body);
+        posts.push({ path, body });
+        if (path === '/api/sync-preview-source') {
+          fixture.sync.source_preview = {
+            confirmation: 'conf-src-1',
+            database: sourceDb,
+            db_status: 'unenabled',
+            travel_id: body.travel_id,
+            travel_title: '虚构苏州三日游',
+            branch_id: body.branch_id,
+            branch_title: '虚构园林备选',
+            expense_count: 0,
+            paid_cents: 0,
+            backup_mode: 'explicit',
+            backup_location: body.backup_dir || backupPath,
+            needs_restored_copy_confirm: false,
+            will_switch_source: true,
+            other_source_grant_count: 1,
+          };
+        }
+        if (path === '/api/sync-enable-source') {
+          fixture.sync.source_preview = null;
+          fixture.sync.source_mode = 'runtime_source';
+          fixture.sync.source_database = sourceDb;
+          fixture.sync.source_db_status = 'enabled';
+          fixture.sync.pre_enable_backup = { path: backupPath, sha256: 'a'.repeat(64) };
+          fixture.sync.runtime_source.status = 'enabled';
+          fixture.sync.runtime_source.matches_active_sync_source = true;
+          fixture.sync.exchange_grants[0].other_dataset = true;
+          fixture.sync.trip = {
+            title: '虚构苏州三日游',
+            branch_title: '虚构园林备选',
+            dataset_id: 'ds-source-suzhou',
+            travel_id: 'trip-suzhou',
+            branch_id: 'br-fork',
+            database: sourceDb,
+            head_revision_id: 'v2',
+            expense_count: 0,
+            paid_cents: 0,
+            pending_outbound_count: 0,
+            confirmed_outbound_count: 0,
+          };
+        }
+        if (path === '/api/sync-switch-source') {
+          fixture.sync.source_mode = 'isolated';
+        }
+        return response({ accepted: true });
+      }
+      return response(fixture);
+    }),
+    AbortController,
+    setInterval() {},
+    setTimeout: () => Symbol(),
+    clearTimeout() {},
+  });
+  vm.runInContext(source, context);
+  await tick();
+  await vm.runInContext('refresh()', context);
+
+  // 1. Runtime normal-app DB form is visible and populates trip/branch dropdowns.
+  assert.equal(node('sync-runtime-source-form').hidden, false);
+  assert.equal(node('sync-runtime-db').textContent, sourceDb);
+  node('sync-enable-branch-select').value = 'br-fork';
+  node('sync-enable-backup-dir').value = backupPath;
+  node('sync-preview-source').click();
+  await tick();
+  await tick();
+  await tick();
+
+  assert.deepEqual(posts[0], {
+    path: '/api/sync-preview-source',
+    body: { travel_id: 'trip-suzhou', branch_id: 'br-fork', backup_dir: backupPath },
+  });
+  assert.equal(node('sync-source-preview-box').hidden, false);
+  assert.match(node('sync-prev-backup').textContent, new RegExp(backupPath.replace(/\//g, '\\/')));
+  assert.match(node('sync-prev-switch-warn').textContent, /不会自动转移/);
+  assert.equal(node('sync-enable-submit').disabled, true);
+
+  // 2. Checking confirmation unlocks submit; enabling updates backup path, target, and warns old grant!
+  node('sync-enable-confirm').checked = true;
+  node('sync-enable-confirm').trigger('change');
+  assert.equal(node('sync-enable-submit').disabled, false);
+  node('sync-enable-submit').click();
+  await tick();
+  await tick();
+  await tick();
+
+  assert.deepEqual(posts[1], {
+    path: '/api/sync-enable-source',
+    body: { confirmation: 'conf-src-1', allow_restored_copy: false },
+  });
+  assert.match(node('sync-source-mode').textContent, /旅行助手原库/);
+  assert.match(node('sync-backup-path').textContent, new RegExp(backupPath.replace(/\//g, '\\/')));
+  assert.equal(node('sync-open-trip').hidden, false);
+  assert.equal(node('sync-open-trip').href, 'http://127.0.0.1:3100/chat/trip-suzhou?branch=br-fork');
+  assert.equal(node('sync-use-trip-db').hidden, true);
+
+  // Old isolated grant MUST clearly warn it belongs to another dataset (NOT auto-transferred).
+  const devCards = findAll(node('sync-devices-list'), (n) => Boolean(n.dataset?.deviceId));
+  const oldCard = devCards.find((c) => c.dataset.deviceId === 'dev-old-iso');
+  assert.match(textTree(oldCard), /授权于其他数据源/);
+  assert.match(textTree(oldCard), /切换数据源不会自动转移旧授权/);
+
+  // 3. Switching back to isolated entry posts /api/sync-switch-source cleanly.
+  assert.equal(node('sync-switch-isolated').hidden, false);
+  node('sync-switch-isolated').click();
+  await tick();
+  await tick();
+  await tick();
+  assert.deepEqual(posts[2], {
+    path: '/api/sync-switch-source',
+    body: { source_mode: 'isolated' },
+  });
+});

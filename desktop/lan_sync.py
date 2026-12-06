@@ -14,6 +14,7 @@ import ipaddress
 import json
 import math
 import os
+import secrets
 import socket
 import sqlite3
 import ssl
@@ -28,6 +29,12 @@ from typing import Any
 from desktop.application import python_path as desktop_backend_python
 from desktop.outbound_status import classify_outbound_corrections, empty_outbound_summary
 from desktop.runtime import ROOT, mode, prepare, write_json
+from desktop.sync_database import (
+    enable_source_sync,
+    inspect_sync_database,
+    pre_enable_backups_root,
+    validate_sync_database,
+)
 
 DEFAULT_PAIRING_TTL_SECONDS = 120
 FICTIONAL_TRIP_TITLE = "北京三日游"
@@ -159,6 +166,152 @@ def _translate_pairing_error(code: int, body: dict[str, Any]) -> str:
     if err.startswith("invalid_state:"):
         return f"当前配对请求状态不可执行该操作（{err.split(':', 1)[1]}）。"
     return f"同步控制操作失败（HTTP {code}：{err or 'unknown'}）。"
+
+
+def _translate_sync_db_error(raw_error: str) -> str:
+    text = str(raw_error or "").strip()
+    if text.startswith("sync_pre_enable_backup_failed:"):
+        detail = text.split(":", 1)[1].strip()
+        return f"启用前备份失败，原库仍保持未启用状态：{detail}"
+    if text.startswith("sync_pre_enable_backup_invalid:"):
+        detail = text.split(":", 1)[1].strip()
+        return f"启用前备份校验未通过，原库仍保持未启用状态：{detail}"
+    if text.startswith("sync_owner_mismatch:"):
+        detail = text.split(":", 1)[1].strip()
+        return f"数据库归属与当前运行方式不符，已拒绝启用同步：{detail}"
+    if text == "sync_restored_copy_requires_explicit_confirm":
+        return "该数据库为 D1 恢复副本，请先勾选确认分配全新的同步数据集身份后再启用。"
+    if text == "sync_identity_mismatch":
+        return "该数据库的同步身份文件缺失或与库内记录不符，已拒绝访问，请核对后再试。"
+    if text == "sync_not_enabled":
+        return "该数据库尚未启用同步；请先在管理页预览目标与备份位置并显式确认启用。"
+    if text == "sync_restored_copy_not_enabled":
+        return "该恢复副本尚未显式启用同步；请先预览并确认分配独立数据集身份。"
+    if text == "cannot_enable_handoff_as_source":
+        return "当前打开的是隔离测试旅行库，请直接使用隔离测试旅行同步入口。"
+    if text == "invalid_sync_database":
+        return "该文件不是有效的 TravelFlow 行程数据库，无法启用同步。"
+    return text or "原库同步操作失败，已保留原状态。"
+
+
+def _same_path(left: str | Path | None, right: str | Path | None) -> bool:
+    if not left or not right:
+        return False
+    a, b = str(left), str(right)
+    if mode() == "windows-native":
+        return a.replace("/", "\\").lower() == b.replace("/", "\\").lower()
+    return a == b
+
+
+def _extract_runtime_application_db(
+    runtime: dict[str, Any] | None,
+    *,
+    runtime_unverified: bool = False,
+    state_error: str | None = None,
+) -> tuple[Path | None, str | None]:
+    """Return the actual database path reported by a verified running `application` instance."""
+    if state_error or runtime_unverified:
+        return (
+            None,
+            "当前旅行助手运行状态尚未确认；请先核对并恢复运行状态，再从正在运行的旅行助手读取数据库。",
+        )
+    if not isinstance(runtime, dict):
+        return (
+            None,
+            "尚未检测到正在运行的旅行助手；请先在上方启动真实应用（application），"
+            "或直接使用下方隔离测试旅行入口。",
+        )
+    if not runtime.get("ready"):
+        return None, "旅行助手健康检查尚未通过，请等待运行就绪后再读取实际数据库。"
+    profile = (runtime.get("selection") or {}).get("profile")
+    if profile != "application":
+        return (
+            None,
+            "当前运行的是隔离体验实例（application-qa）；如需为已有旅行启用同步，"
+            "请先以真实应用（application）打开旅行数据库，或直接使用隔离测试旅行入口。",
+        )
+    services = runtime.get("services") or []
+    backend_svc = next(
+        (s for s in services if isinstance(s, dict) and s.get("role") == "backend"), None
+    )
+    raw_db = backend_svc.get("database") if isinstance(backend_svc, dict) else None
+    if not isinstance(raw_db, str) or not raw_db.strip():
+        return None, "正在运行的后端尚未实报实际数据库路径，暂不能从运行实例启用同步。"
+    db_path = Path(raw_db)
+    if db_path.is_symlink() or not db_path.is_file():
+        return None, f"后端实报的数据库路径不可访问或不存在：{raw_db}"
+    try:
+        return db_path.resolve(strict=True), None
+    except OSError:
+        return None, f"无法解析后端实报的数据库路径：{raw_db}"
+
+
+def inspect_runtime_source(
+    runtime: dict[str, Any] | None,
+    *,
+    runtime_unverified: bool = False,
+    state_error: str | None = None,
+    active_source_mode: str = "isolated",
+    active_source_database: str | None = None,
+) -> dict[str, Any]:
+    """Read-only inspection of the running TravelFlow application's reported database."""
+    resolved_db, err = _extract_runtime_application_db(
+        runtime, runtime_unverified=runtime_unverified, state_error=state_error
+    )
+    if resolved_db is None:
+        return {
+            "available": False,
+            "reason": err,
+            "database": None,
+            "status": None,
+            "kind": None,
+            "enabled": False,
+            "can_enable": False,
+            "dataset_id": None,
+            "copied_from_dataset_id": None,
+            "pre_enable_backup": None,
+            "default_backup_root": None,
+            "trips": [],
+            "matches_active_sync_source": False,
+        }
+    info = inspect_sync_database(resolved_db)
+    status = str(info.get("status") or "invalid")
+    trips = _read_available_trips(resolved_db) if status != "invalid" else []
+    can_enable = status in ("unenabled", "enable_incomplete", "enabled", "restored_copy") and bool(
+        trips
+    )
+    reason: str | None = None
+    if status == "handoff":
+        reason = _translate_sync_db_error("cannot_enable_handoff_as_source")
+    elif status == "owner_mismatch":
+        reason = _translate_sync_db_error(f"sync_owner_mismatch: {info.get('reason') or ''}")
+    elif status == "identity_mismatch":
+        reason = _translate_sync_db_error("sync_identity_mismatch")
+    elif status == "invalid":
+        reason = _translate_sync_db_error("invalid_sync_database")
+    elif not trips:
+        reason = (
+            "当前正在使用的数据库中尚无可用的非归档旅行和分支；请先在旅行助手中创建或生成旅行。"
+        )
+    return {
+        "available": True,
+        "reason": reason,
+        "database": str(resolved_db),
+        "status": status,
+        "kind": info.get("kind"),
+        "enabled": bool(info.get("enabled")),
+        "can_enable": can_enable,
+        "dataset_id": info.get("dataset_id"),
+        "copied_from_dataset_id": info.get("copied_from_dataset_id"),
+        "copied_from_database": info.get("copied_from_database"),
+        "pre_enable_backup": info.get("pre_enable_backup"),
+        "default_backup_root": str(pre_enable_backups_root(resolved_db)),
+        "trips": trips,
+        "matches_active_sync_source": (
+            active_source_mode == "runtime_source"
+            and _same_path(active_source_database, resolved_db)
+        ),
+    }
 
 
 def _read_cert_sha256(cert_path: Path) -> str | None:
@@ -660,6 +813,7 @@ class LanSyncManager:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._latest_pairing: dict[str, Any] | None = None
+        self._source_preview: tuple[dict[str, Any], dict[str, Any]] | None = None
 
     def _load_config(self) -> dict[str, Any]:
         candidates = detect_bind_addresses()
@@ -668,6 +822,8 @@ class LanSyncManager:
             "bind_host": default_host,
             "port": 0,
             "san_ips": [],
+            "source_mode": "isolated",
+            "source_database": None,
             "selected_travel_id": None,
             "selected_branch_id": None,
         }
@@ -679,12 +835,26 @@ class LanSyncManager:
                 return default
             sel_tid = saved.get("selected_travel_id")
             sel_bid = saved.get("selected_branch_id")
+            raw_source_mode = saved.get("source_mode", "isolated")
+            raw_source_db = saved.get("source_database")
+            if (
+                raw_source_mode == "runtime_source"
+                and isinstance(raw_source_db, str)
+                and raw_source_db.strip()
+            ):
+                source_mode = "runtime_source"
+                source_db: str | None = raw_source_db.strip()
+            else:
+                source_mode = "isolated"
+                source_db = None
             return {
                 "bind_host": _validate_ipv4(
                     saved.get("bind_host", default_host), field_name="监听地址"
                 ),
                 "port": _validate_port(saved.get("port", 0)),
                 "san_ips": _parse_san_ips(saved.get("san_ips", [])),
+                "source_mode": source_mode,
+                "source_database": source_db,
                 "selected_travel_id": (
                     sel_tid.strip() if isinstance(sel_tid, str) and sel_tid.strip() else None
                 ),
@@ -702,10 +872,299 @@ class LanSyncManager:
                 "bind_host": cfg["bind_host"],
                 "port": cfg["port"],
                 "san_ips": cfg["san_ips"],
+                "source_mode": cfg.get("source_mode") or "isolated",
+                "source_database": cfg.get("source_database"),
                 "selected_travel_id": cfg.get("selected_travel_id"),
                 "selected_branch_id": cfg.get("selected_branch_id"),
             },
         )
+
+    def _resolve_active_source(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        """Resolve the currently configured sync source DB (isolated handoff or runtime source)."""
+        if cfg.get("source_mode") == "runtime_source" and cfg.get("source_database"):
+            db_path = Path(str(cfg["source_database"]))
+            info = inspect_sync_database(db_path)
+            status = str(info.get("status") or "invalid")
+            if status == "enabled":
+                resolved_db = Path(str(info["database"]))
+                dataset_id = str(info["dataset_id"])
+                return {
+                    "mode": "runtime_source",
+                    "db_path": resolved_db,
+                    "ready": True,
+                    "allow_source_sync": True,
+                    "dataset_id": dataset_id,
+                    "kind": str(info.get("kind") or "source"),
+                    "status": "enabled",
+                    "error": None,
+                    "pre_enable_backup": info.get("pre_enable_backup"),
+                    "context": {
+                        "dataset_id": dataset_id,
+                        "authorized_devices": [],
+                    },
+                }
+            if status == "owner_mismatch":
+                err_msg = _translate_sync_db_error(
+                    f"sync_owner_mismatch: {info.get('reason') or ''}"
+                )
+            elif status == "identity_mismatch":
+                err_msg = _translate_sync_db_error("sync_identity_mismatch")
+            elif status == "restored_copy":
+                err_msg = _translate_sync_db_error("sync_restored_copy_not_enabled")
+            elif status in ("unenabled", "enable_incomplete"):
+                err_msg = _translate_sync_db_error("sync_not_enabled")
+            else:
+                err_msg = f"已配置的同步原库不可用或不存在：{db_path}"
+            return {
+                "mode": "runtime_source",
+                "db_path": db_path,
+                "ready": False,
+                "allow_source_sync": True,
+                "dataset_id": None,
+                "kind": str(info.get("kind") or "invalid"),
+                "status": status,
+                "error": err_msg,
+                "pre_enable_backup": info.get("pre_enable_backup"),
+                "context": None,
+            }
+
+        ctx = self._load_context()
+        ready = bool(self.trip_db.is_file() and ctx is not None)
+        return {
+            "mode": "isolated",
+            "db_path": self.trip_db,
+            "ready": ready,
+            "allow_source_sync": False,
+            "dataset_id": str(ctx["dataset_id"]) if (ready and ctx) else None,
+            "kind": "handoff",
+            "status": "handoff" if ready else "uninitialized",
+            "error": None,
+            "pre_enable_backup": None,
+            "context": ctx if ready else None,
+        }
+
+    def preview_source_sync(
+        self,
+        *,
+        runtime: dict[str, Any] | None,
+        runtime_unverified: bool = False,
+        state_error: str | None = None,
+        travel_id: Any,
+        branch_id: Any,
+        backup_dir: Any = "",
+    ) -> dict[str, Any]:
+        """Read-only preview of enabling sync for a trip/branch on the running normal-app DB."""
+        if not isinstance(travel_id, str) or not 1 <= len(travel_id.strip()) <= 256:
+            raise ValueError("请选择有效的目标旅行。")
+        if not isinstance(branch_id, str) or not 1 <= len(branch_id.strip()) <= 256:
+            raise ValueError("请选择有效的目标分支。")
+        if backup_dir is not None and not isinstance(backup_dir, str):
+            raise ValueError("备份目录地址必须是文本。")
+
+        resolved_db, rt_err = _extract_runtime_application_db(
+            runtime, runtime_unverified=runtime_unverified, state_error=state_error
+        )
+        if resolved_db is None:
+            raise ValueError(rt_err or "无法从正在运行的旅行助手读取实际数据库。")
+
+        db_info = inspect_sync_database(resolved_db)
+        status = str(db_info.get("status") or "invalid")
+        if status == "handoff":
+            raise ValueError(_translate_sync_db_error("cannot_enable_handoff_as_source"))
+        if status == "owner_mismatch":
+            raise ValueError(
+                _translate_sync_db_error(f"sync_owner_mismatch: {db_info.get('reason') or ''}")
+            )
+        if status == "identity_mismatch":
+            raise ValueError(_translate_sync_db_error("sync_identity_mismatch"))
+        if status not in ("unenabled", "enable_incomplete", "enabled", "restored_copy"):
+            raise ValueError(_translate_sync_db_error("invalid_sync_database"))
+
+        tid = travel_id.strip()
+        bid = branch_id.strip()
+        available_trips = _read_available_trips(resolved_db)
+        found = _find_trip_branch(available_trips, tid, bid)
+        if found is None:
+            raise ValueError("所选旅行或分支在当前正在使用的数据库中不存在或已归档，请刷新后重选。")
+        sel_trip, sel_branch = found
+
+        raw_backup = (backup_dir or "").strip()
+        explicit_backup_path: Path | None = None
+        if raw_backup:
+            explicit_backup_path = Path(os.path.abspath(os.path.expanduser(raw_backup)))
+            if explicit_backup_path.is_symlink():
+                raise ValueError("备份目录路径不能是符号链接。")
+
+        existing_backup = db_info.get("pre_enable_backup")
+        if (
+            status == "enabled"
+            and isinstance(existing_backup, dict)
+            and existing_backup.get("path")
+        ):
+            backup_mode = "already_enabled"
+            backup_location = str(existing_backup["path"])
+        elif explicit_backup_path is not None:
+            backup_mode = "explicit"
+            backup_location = str(explicit_backup_path)
+        else:
+            backup_mode = "default_root"
+            backup_location = str(pre_enable_backups_root(resolved_db))
+
+        cfg = self._load_config()
+        active_before = self._resolve_active_source(cfg)
+        will_switch_source = not (
+            cfg.get("source_mode") == "runtime_source"
+            and _same_path(cfg.get("source_database"), resolved_db)
+        )
+        _, persisted_grants = _read_persisted_pairing_db(self.pairing_dir / "pairing.sqlite")
+        preview_dataset_id = db_info.get("dataset_id")
+        other_source_grant_count = sum(
+            1
+            for g in persisted_grants
+            if not preview_dataset_id or str(g.get("dataset_id") or "") != str(preview_dataset_id)
+        )
+        needs_restored_copy_confirm = status == "restored_copy" or (
+            status == "enable_incomplete" and db_info.get("kind") == "restored_copy"
+        )
+        confirmation = secrets.token_hex(16)
+        public_preview: dict[str, Any] = {
+            "confirmation": confirmation,
+            "database": str(resolved_db),
+            "db_status": status,
+            "db_kind": db_info.get("kind"),
+            "dataset_id": preview_dataset_id,
+            "copied_from_dataset_id": db_info.get("copied_from_dataset_id"),
+            "travel_id": tid,
+            "travel_title": str(sel_trip["title"]),
+            "branch_id": bid,
+            "branch_title": str(sel_branch["title"]),
+            "head_revision_id": str(sel_branch["head_revision_id"]),
+            "expense_count": int(sel_branch["expense_count"]),
+            "paid_cents": int(sel_branch["paid_cents"]),
+            "day_count": int(sel_branch["day_count"]),
+            "backup_mode": backup_mode,
+            "backup_location": backup_location,
+            "explicit_backup_dir": str(explicit_backup_path) if explicit_backup_path else "",
+            "existing_backup": existing_backup,
+            "needs_restored_copy_confirm": needs_restored_copy_confirm,
+            "will_switch_source": will_switch_source,
+            "previous_source_mode": active_before["mode"],
+            "previous_source_database": str(active_before["db_path"]),
+            "other_source_grant_count": other_source_grant_count,
+        }
+        internal_preview = {
+            "database": resolved_db,
+            "travel_id": tid,
+            "branch_id": bid,
+            "backup_dir": explicit_backup_path,
+            "needs_restored_copy_confirm": needs_restored_copy_confirm,
+        }
+        with self._lock:
+            self._source_preview = (public_preview, internal_preview)
+        return public_preview
+
+    def enable_runtime_source(
+        self,
+        *,
+        runtime: dict[str, Any] | None,
+        runtime_unverified: bool = False,
+        state_error: str | None = None,
+        confirmation: Any,
+        allow_restored_copy: Any = False,
+    ) -> dict[str, Any]:
+        """Explicitly enable sync + verified D1 backup on the previewed running normal-app DB."""
+        if type(allow_restored_copy) is not bool:
+            raise ValueError("恢复副本确认参数必须是布尔值。")
+        live = self._control_call("GET", "/control/health")
+        if live is not None and live[0] == 200 and live[1].get("ok"):
+            raise ValueError("同步服务正在运行；请先停止同步服务，再启用或切换同步数据源。")
+
+        with self._lock:
+            stored = self._source_preview
+        if (
+            stored is None
+            or not isinstance(confirmation, str)
+            or confirmation != stored[0]["confirmation"]
+        ):
+            raise ValueError("请先预览本次要启用的目标数据库、旅行分支与备份位置并确认。")
+
+        public_preview, internal = stored
+        resolved_db: Path = internal["database"]
+        tid: str = internal["travel_id"]
+        bid: str = internal["branch_id"]
+        explicit_backup_dir: Path | None = internal["backup_dir"]
+
+        current_rt_db, rt_err = _extract_runtime_application_db(
+            runtime, runtime_unverified=runtime_unverified, state_error=state_error
+        )
+        if current_rt_db is None or not _same_path(current_rt_db, resolved_db):
+            with self._lock:
+                self._source_preview = None
+            raise ValueError(
+                rt_err or "正在运行的旅行助手数据库已发生变化，请重新预览后再确认启用同步。"
+            )
+
+        if internal["needs_restored_copy_confirm"] and not allow_restored_copy:
+            raise ValueError(
+                _translate_sync_db_error("sync_restored_copy_requires_explicit_confirm")
+            )
+
+        available_trips = _read_available_trips(resolved_db)
+        if _find_trip_branch(available_trips, tid, bid) is None:
+            with self._lock:
+                self._source_preview = None
+            raise ValueError("预览选中的旅行或分支已不可用，请重新预览并选择有效目标。")
+
+        try:
+            enabled = enable_source_sync(
+                resolved_db,
+                allow_restored_copy=allow_restored_copy,
+                backup_dir=explicit_backup_dir,
+            )
+        except (ValueError, OSError) as exc:
+            # Keep self._source_preview so transient failures can be retried cleanly,
+            # while never mutating sync-config.json on failure.
+            raise ValueError(_translate_sync_db_error(str(exc))) from None
+
+        cfg = self._load_config()
+        cfg["source_mode"] = "runtime_source"
+        cfg["source_database"] = str(resolved_db)
+        cfg["selected_travel_id"] = tid
+        cfg["selected_branch_id"] = bid
+        self._save_config(cfg)
+        with self._lock:
+            self._source_preview = None
+            self._latest_pairing = None
+        return {
+            "database": str(resolved_db),
+            "dataset_id": str(enabled["dataset_id"]),
+            "kind": str(enabled["kind"]),
+            "travel_id": tid,
+            "travel_title": public_preview["travel_title"],
+            "branch_id": bid,
+            "branch_title": public_preview["branch_title"],
+            "pre_enable_backup": enabled.get("pre_enable_backup"),
+            "created": bool(enabled.get("created")),
+            "reused": bool(enabled.get("reused")),
+        }
+
+    def switch_source_mode(self, *, source_mode: Any) -> dict[str, Any]:
+        """Switch sync back to the isolated fictional trip entry without transferring grants."""
+        if source_mode != "isolated":
+            raise ValueError("仅支持切回隔离测试旅行入口；启用正常应用库请通过预览并确认流程。")
+        live = self._control_call("GET", "/control/health")
+        if live is not None and live[0] == 200 and live[1].get("ok"):
+            raise ValueError("同步服务正在运行；请先停止同步服务后再切换同步数据源。")
+        cfg = self._load_config()
+        cfg["source_mode"] = "isolated"
+        cfg["source_database"] = None
+        cfg["selected_travel_id"] = None
+        cfg["selected_branch_id"] = None
+        self._save_config(cfg)
+        with self._lock:
+            self._source_preview = None
+            self._latest_pairing = None
+        return {"source_mode": "isolated", "database": str(self.trip_db)}
 
     def _load_context(self) -> dict[str, Any] | None:
         if not self.context_path.is_file():
@@ -858,9 +1317,26 @@ class LanSyncManager:
                 "或通过 TRAVELFLOW_SYNC_PYTHON 指定后端解释器。"
             )
 
-        ctx = self._ensure_isolated_trip(backend_py)
-        available_trips = _read_available_trips(self.trip_db)
-        target_state = _resolve_target_state(self.trip_db, available_trips, saved_cfg, ctx)
+        if saved_cfg["source_mode"] == "runtime_source":
+            active_src = self._resolve_active_source(saved_cfg)
+            if not active_src["ready"] or active_src["context"] is None:
+                raise RuntimeError(
+                    active_src["error"] or "已配置的原库同步数据源不可用，请核对或重新预览启用。"
+                )
+            active_db: Path = active_src["db_path"]
+            try:
+                validate_sync_database(active_db, allow_source=True)
+            except ValueError as exc:
+                raise RuntimeError(_translate_sync_db_error(str(exc))) from None
+            ctx: dict[str, Any] = active_src["context"]
+            allow_source_sync = True
+        else:
+            ctx = self._ensure_isolated_trip(backend_py)
+            active_db = self.trip_db
+            allow_source_sync = False
+
+        available_trips = _read_available_trips(active_db)
+        target_state = _resolve_target_state(active_db, available_trips, saved_cfg, ctx)
         can_open_pairing = target_state["status"] == "valid"
 
         prepare(self.pairing_dir)
@@ -876,8 +1352,10 @@ class LanSyncManager:
             "--port",
             str(port_num),
             "--trip-db",
-            str(self.trip_db),
+            str(active_db),
         ]
+        if allow_source_sync:
+            cmd.append("--allow-source-sync")
         if can_open_pairing:
             cmd.append("--open-pairing")
         for ip in extra_sans:
@@ -955,8 +1433,8 @@ class LanSyncManager:
             "san_ips": extra_sans,
         }
         self._save_config(new_cfg)
-        available_trips = _read_available_trips(self.trip_db)
-        target_state = _resolve_target_state(self.trip_db, available_trips, new_cfg, ctx)
+        available_trips = _read_available_trips(active_db)
+        target_state = _resolve_target_state(active_db, available_trips, new_cfg, ctx)
         resolved_target = target_state["selected_target"]
         sel_trip, sel_branch = resolved_target if resolved_target is not None else (None, None)
         session = info.get("pairing_session")
@@ -1023,14 +1501,17 @@ class LanSyncManager:
         if type(ttl_seconds) is not int or not 30 <= ttl_seconds <= 600:
             raise ValueError("配对有效期需在 30 至 600 秒之间。")
         cfg = self._load_config()
-        ctx = self._load_context()
-        available_trips = _read_available_trips(self.trip_db)
-        target_state = _resolve_target_state(self.trip_db, available_trips, cfg, ctx)
+        active_src = self._resolve_active_source(cfg)
+        active_db: Path = active_src["db_path"]
+        ctx = active_src["context"]
+        available_trips = _read_available_trips(active_db) if active_src["ready"] else []
+        target_state = _resolve_target_state(active_db, available_trips, cfg, ctx)
         if target_state["status"] != "valid" or target_state["selected_target"] is None:
             with self._lock:
                 self._latest_pairing = None
             raise ValueError(
                 target_state["error"]
+                or active_src["error"]
                 or "当前未选中可用旅行与分支，已停止生成配对资料；请先重新选择。"
             )
         sel_trip, sel_branch = target_state["selected_target"]
@@ -1064,12 +1545,17 @@ class LanSyncManager:
             raise ValueError("请选择有效的目标分支。")
         tid = travel_id.strip()
         bid = branch_id.strip()
-        available_trips = _read_available_trips(self.trip_db)
+        cfg = self._load_config()
+        active_src = self._resolve_active_source(cfg)
+        active_db: Path = active_src["db_path"]
+        available_trips = _read_available_trips(active_db) if active_db.is_file() else []
         found = _find_trip_branch(available_trips, tid, bid)
         if found is None:
-            raise ValueError("所选旅行或分支不存在于当前隔离副本中，请刷新后重新选择。")
+            source_label = (
+                "当前同步原库" if active_src["mode"] == "runtime_source" else "当前隔离副本"
+            )
+            raise ValueError(f"所选旅行或分支不存在于{source_label}中，请刷新后重新选择。")
         sel_trip, sel_branch = found
-        cfg = self._load_config()
         cfg["selected_travel_id"] = tid
         cfg["selected_branch_id"] = bid
         self._save_config(cfg)
@@ -1132,10 +1618,15 @@ class LanSyncManager:
             raise ValueError("整分支快照读取授权参数必须是布尔值。")
         if type(can_read_itinerary_snapshot) is not bool:
             raise ValueError("按天行程快照读取授权参数必须是布尔值。")
-        ctx = self._load_context()
-        if ctx is None:
-            raise RuntimeError("尚未初始化隔离测试旅行，请先启动同步服务。")
-        available_trips = _read_available_trips(self.trip_db)
+        cfg = self._load_config()
+        active_src = self._resolve_active_source(cfg)
+        ctx = active_src["context"]
+        active_db: Path = active_src["db_path"]
+        if not active_src["ready"] or ctx is None:
+            raise RuntimeError(
+                active_src["error"] or "尚未初始化同步数据源，请先启用或启动同步服务。"
+            )
+        available_trips = _read_available_trips(active_db)
         if travel_id is not None or branch_id is not None:
             if (
                 not isinstance(travel_id, str)
@@ -1150,9 +1641,7 @@ class LanSyncManager:
             target_travel_id = travel_id.strip()
             target_branch_id = branch_id.strip()
         else:
-            target_state = _resolve_target_state(
-                self.trip_db, available_trips, self._load_config(), ctx
-            )
+            target_state = _resolve_target_state(active_db, available_trips, cfg, ctx)
             if target_state["status"] != "valid" or target_state["selected_target"] is None:
                 raise ValueError(
                     target_state["error"]
@@ -1216,12 +1705,41 @@ class LanSyncManager:
             "POST", "/control/devices/revoke", {"device_id": device_id.strip()}
         )
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(
+        self,
+        runtime: dict[str, Any] | None = None,
+        *,
+        runtime_unverified: bool = False,
+        state_error: str | None = None,
+    ) -> dict[str, Any]:
         # Only invalidate the pairing observed before polling the service and storage.
         with self._lock:
             observed_pairing = self._latest_pairing
+            stored_preview = self._source_preview
         cfg = self._load_config()
-        ctx = self._load_context()
+        active_src = self._resolve_active_source(cfg)
+        active_db: Path = active_src["db_path"]
+        ctx = active_src["context"]
+        active_dataset_id: str | None = active_src["dataset_id"]
+
+        runtime_source = inspect_runtime_source(
+            runtime,
+            runtime_unverified=runtime_unverified,
+            state_error=state_error,
+            active_source_mode=cfg["source_mode"],
+            active_source_database=cfg.get("source_database"),
+        )
+        source_preview: dict[str, Any] | None = None
+        if stored_preview is not None:
+            if runtime_source["available"] and _same_path(
+                runtime_source["database"], stored_preview[0]["database"]
+            ):
+                source_preview = stored_preview[0]
+            else:
+                with self._lock:
+                    if self._source_preview is stored_preview:
+                        self._source_preview = None
+
         candidates = detect_bind_addresses()
         backend_py = sync_backend_python()
         # Liveness uses O(1) /control/health so large outbound/grant history can never cause
@@ -1235,12 +1753,12 @@ class LanSyncManager:
             live_reply is not None and live_reply[0] == 200 and bool(live_reply[1].get("ok"))
         )
 
-        available_trips = _read_available_trips(self.trip_db) if ctx is not None else []
-        target_state = _resolve_target_state(self.trip_db, available_trips, cfg, ctx)
+        available_trips = _read_available_trips(active_db) if active_src["ready"] else []
+        target_state = _resolve_target_state(active_db, available_trips, cfg, ctx)
         target_unavailable = target_state["status"] == "unavailable"
         resolved_target = target_state["selected_target"]
         all_sessions, all_branches = (
-            _read_all_trip_branch_titles(self.trip_db) if ctx is not None else ({}, {})
+            _read_all_trip_branch_titles(active_db) if active_src["ready"] else ({}, {})
         )
 
         def _enrich_grants(raw_grants: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1248,16 +1766,24 @@ class LanSyncManager:
             for g in raw_grants:
                 tid = str(g.get("travel_id") or "")
                 bid = str(g.get("branch_id") or "")
-                sess_meta = all_sessions.get(tid)
-                if sess_meta is not None:
-                    travel_title = f"{sess_meta[0]}（已归档）" if sess_meta[1] else sess_meta[0]
-                else:
+                g_ds = str(g.get("dataset_id") or "")
+                other_dataset = bool(active_dataset_id and g_ds and g_ds != active_dataset_id)
+                if other_dataset:
                     travel_title = tid
+                    branch_title = bid
+                else:
+                    sess_meta = all_sessions.get(tid)
+                    if sess_meta is not None:
+                        travel_title = f"{sess_meta[0]}（已归档）" if sess_meta[1] else sess_meta[0]
+                    else:
+                        travel_title = tid
+                    branch_title = all_branches.get((tid, bid), bid)
                 enriched.append(
                     {
                         **g,
                         "travel_title": travel_title,
-                        "branch_title": all_branches.get((tid, bid), bid),
+                        "branch_title": branch_title,
+                        "other_dataset": other_dataset,
                     }
                 )
             return enriched
@@ -1280,12 +1806,12 @@ class LanSyncManager:
             "items_truncated": False,
         }
         trip_info: dict[str, Any] | None = None
-        if ctx is not None and resolved_target is not None:
+        if active_src["ready"] and ctx is not None and resolved_target is not None:
             sel_trip, sel_branch = resolved_target
             sel_tid = str(sel_trip["travel_id"])
             sel_bid = str(sel_branch["branch_id"])
             outbound_corrections = classify_outbound_corrections(
-                self.trip_db,
+                active_db,
                 devices=devices,
                 exchange_grants=raw_grants,
                 grant_history=raw_grant_history,
@@ -1302,7 +1828,7 @@ class LanSyncManager:
                 "travel_id": sel_tid,
                 "branch_id": sel_bid,
                 "fork_branch_id": str(ctx.get("fork_branch_id") or ""),
-                "database": str(self.trip_db),
+                "database": str(active_db),
                 "head_revision_id": str(sel_branch["head_revision_id"]),
                 "expense_count": sel_branch["expense_count"],
                 "paid_cents": sel_branch["paid_cents"],
@@ -1313,14 +1839,15 @@ class LanSyncManager:
                 "revoked_outbound_count": ob_summary["undeliverable_revoked"],
                 "ungranted_outbound_count": ob_summary["undeliverable_ungranted"],
                 "unknown_origin_outbound_count": ob_summary["unknown_origin"],
+                "pre_enable_backup": active_src["pre_enable_backup"],
                 "default_source_devices": [
                     str(item) for item in (ctx.get("authorized_devices") or []) if item
                 ],
-                "receipt_source_devices": _read_receipt_source_devices(self.trip_db, sel_bid),
+                "receipt_source_devices": _read_receipt_source_devices(active_db, sel_bid),
             }
-        elif ctx is not None and self.trip_db.is_file():
+        elif active_src["ready"] and ctx is not None and active_db.is_file():
             outbound_corrections = classify_outbound_corrections(
-                self.trip_db,
+                active_db,
                 devices=devices,
                 exchange_grants=raw_grants,
                 grant_history=raw_grant_history,
@@ -1341,6 +1868,23 @@ class LanSyncManager:
             dedup_hist[key] = h
         bounded_hist = list(dedup_hist.values())[-50:]
         enriched_grant_history = _enrich_grants(bounded_hist)
+
+        common_source_fields = {
+            "source_mode": active_src["mode"],
+            "source_database": str(active_db),
+            "source_db_status": active_src["status"],
+            "source_db_kind": active_src["kind"],
+            "source_db_error": active_src["error"],
+            "pre_enable_backup": active_src["pre_enable_backup"],
+            "runtime_source": runtime_source,
+            "source_preview": source_preview,
+            "isolated_trip_exists": bool(
+                self.trip_db.is_file() and self._load_context() is not None
+            ),
+            "trip_db": str(active_db),
+            "trip_db_exists": bool(active_src["ready"]),
+            "trip": trip_info,
+        }
 
         if is_live:
             assert health_reply is not None
@@ -1378,7 +1922,8 @@ class LanSyncManager:
                         trip_info is not None
                         and isinstance(bundle.get("trip"), dict)
                         and (
-                            bundle["trip"].get("travel_id") != trip_info["travel_id"]
+                            bundle["trip"].get("dataset_id") != trip_info["dataset_id"]
+                            or bundle["trip"].get("travel_id") != trip_info["travel_id"]
                             or bundle["trip"].get("branch_id") != trip_info["branch_id"]
                         )
                     )
@@ -1431,9 +1976,7 @@ class LanSyncManager:
                 "target_unavailable": target_unavailable,
                 "target_error": target_state["error"],
                 "unavailable_target": target_state["unavailable_target"],
-                "trip_db": str(self.trip_db),
-                "trip_db_exists": bool(self.trip_db.is_file() and ctx is not None),
-                "trip": trip_info,
+                **common_source_fields,
             }
 
         with self._lock:
@@ -1462,7 +2005,5 @@ class LanSyncManager:
             "target_unavailable": target_unavailable,
             "target_error": target_state["error"],
             "unavailable_target": target_state["unavailable_target"],
-            "trip_db": str(self.trip_db),
-            "trip_db_exists": bool(self.trip_db.is_file() and ctx is not None),
-            "trip": trip_info,
+            **common_source_fields,
         }

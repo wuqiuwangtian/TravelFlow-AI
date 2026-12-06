@@ -23,11 +23,15 @@ let lastPendingSig = null;
 let lastDevicesSig = null;
 let lastOutboxSig = null;
 let lastTripsSig = null;
+let lastRuntimeTripsSig = null;
 let syncTargetDraft = null;
+let syncEnableDraft = null;
+let syncSourcePreviewDirty = false;
+let lastSyncSourceConfirmation = null;
 const syncSourceDrafts = new Map();
 const syncSnapshotDrafts = new Map();
 const syncItineraryDrafts = new Map();
-const labels = { backup: "正在备份并校验数据库…", restore: "正在校验并恢复副本…", recover: "正在核对实例归属与运行锁…", pick: "正在等待系统文件选择器…", inspect: "正在核对配置和数据…", prepare: "正在准备环境与构建，请等待完成…", start: "正在启动旅行助手…", stop: "正在安全停止旅行助手…", exit: "正在停止并退出管理器…", "sync-start": "正在初始化隔离测试旅行并启动同步服务…", "sync-stop": "正在停止同步服务…", "sync-open-pairing": "正在生成新的配对资料…", "sync-select-target": "正在切换目标旅行与分支（不转移已有授权）…", "sync-approve": "正在批准配对请求…", "sync-reject": "正在拒绝配对请求…", "sync-authorize": "正在授权该设备访问选中的隔离旅行与分支…", "sync-snapshot-permission": "正在更新整分支只读消费快照权限…", "sync-itinerary-snapshot-permission": "正在更新按天只读行程快照权限…", "sync-revoke": "正在撤销设备并移除旅行授权…" };
+const labels = { backup: "正在备份并校验数据库…", restore: "正在校验并恢复副本…", recover: "正在核对实例归属与运行锁…", pick: "正在等待系统文件选择器…", inspect: "正在核对配置和数据…", prepare: "正在准备环境与构建，请等待完成…", start: "正在启动旅行助手…", stop: "正在安全停止旅行助手…", exit: "正在停止并退出管理器…", "sync-start": "正在启动手机同步服务…", "sync-stop": "正在停止同步服务…", "sync-open-pairing": "正在生成新的配对资料…", "sync-select-target": "正在切换目标旅行与分支（不转移已有授权）…", "sync-preview-source": "正在预览运行中旅行助手数据库、目标与备份位置…", "sync-enable-source": "正在创建并校验启用前 D1 备份并启用原库同步…", "sync-switch-source": "正在切换同步数据源（不转移已有授权）…", "sync-approve": "正在批准配对请求…", "sync-reject": "正在拒绝配对请求…", "sync-authorize": "正在授权该设备访问选中的旅行与分支…", "sync-snapshot-permission": "正在更新整分支只读消费快照权限…", "sync-itinerary-snapshot-permission": "正在更新按天只读行程快照权限…", "sync-revoke": "正在撤销设备并移除旅行授权…" };
 const modes = { "windows-native": "Windows 原生", wsl: "WSL Linux", linux: "Linux" };
 async function api(path, payload) {
   const controller = new AbortController();
@@ -88,15 +92,19 @@ function renderSync(busy) {
       if (list.dataset) list.dataset.candidates = sync.bind_candidates.join(",");
     }
   }
+  const sourceMode = sync.source_mode || "isolated";
+  const isRuntimeSource = sourceMode === "runtime_source";
+  const sourceDbError = sync.source_db_error || "";
+  const sourceDbBroken = isRuntimeSource && sync.source_db_status !== "enabled";
   byId("sync-env-hint").textContent = sync.windows_native
-    ? "当前为 Windows 原生环境，仅开放隔离虚构测试旅行（北京三日游），不读取个人数据库或 .env；配对设备 ID 与业务来源 ID 相互独立，批准配对后仍需核对业务来源 ID 并单独授权旅行。"
-    : "当前处于非 Windows 原生环境，仍可启动隔离虚构测试旅行同步服务；物理手机局域网直连请使用 Windows 原生环境。";
+    ? "当前为 Windows 原生环境，支持从正在运行的旅行助手原库启用同步或使用隔离测试旅行；配对设备 ID 与业务来源 ID 相互独立，切换数据源不会自动转移旧授权。"
+    : "当前处于非 Windows 原生环境，支持从正在运行的旅行助手原库启用同步或使用隔离测试旅行；物理手机局域网直连请使用 Windows 原生环境。";
   const targetUnavailable = Boolean(sync.target_unavailable);
   const targetError = sync.target_error || "";
   byId("sync-fields").disabled = busy || Boolean(sync.running);
-  byId("sync-start").disabled = busy || Boolean(sync.running) || !sync.backend_python_ready;
+  byId("sync-start").disabled = busy || Boolean(sync.running) || !sync.backend_python_ready || sourceDbBroken;
   byId("sync-stop").disabled = busy || !sync.running;
-  byId("sync-open-pairing").disabled = busy || !sync.running || targetUnavailable;
+  byId("sync-open-pairing").disabled = busy || !sync.running || targetUnavailable || sourceDbBroken;
   const savedPort = Number(sync.config?.port || 0);
   byId("sync-state").textContent = !connected
     ? "管理连接未确认，同步服务状态暂不可操作；请等待重新核对。"
@@ -113,18 +121,40 @@ function renderSync(busy) {
       ? `未监听（上次固定：https://${sync.config.bind_host}:${savedPort}）`
       : "未监听";
   byId("sync-cert").textContent = sync.cert_sha256 || "尚未生成（首次启动时创建）";
+  const sourceModeEl = byId("sync-source-mode");
+  if (sourceModeEl) {
+    sourceModeEl.textContent = isRuntimeSource
+      ? (sourceDbBroken ? "旅行助手原库（当前不可用，请核对）" : "旅行助手原库（已显式启用同步）")
+      : "隔离测试旅行（北京三日游）";
+  }
   const trip = sync.trip;
-  const syncDb = trip?.database || (sync.trip_db_exists ? sync.trip_db : "");
+  const syncDb = trip?.database || (sync.trip_db_exists ? sync.trip_db : (isRuntimeSource ? (sync.source_database || "") : ""));
   const syncDbEl = byId("sync-db");
   if (syncDbEl) {
     syncDbEl.textContent = syncDb || "尚未初始化（首次启动同步服务时创建）";
   }
+  const backupPathEl = byId("sync-backup-path");
+  if (backupPathEl) {
+    const preBackup = sync.pre_enable_backup || trip?.pre_enable_backup || null;
+    if (preBackup?.path) {
+      const shaShort = preBackup.sha256 ? `（已校验 SHA-256：${String(preBackup.sha256).slice(0, 12)}…）` : "";
+      backupPathEl.textContent = `${preBackup.path}${shaShort}`;
+    } else if (isRuntimeSource) {
+      backupPathEl.textContent = "未检测到启用前备份记录";
+    } else {
+      backupPathEl.textContent = "隔离测试旅行入口无需原库启用前备份";
+    }
+  }
   const availableTrips = Array.isArray(sync.available_trips) ? sync.available_trips : [];
-  byId("sync-trip").textContent = targetUnavailable
-    ? (targetError || "当前已选中的旅行已归档或分支不可用，请重新选择可用旅行与分支。")
-    : trip
-      ? `${trip.title}（${trip.branch_title || trip.branch_id}） · 旅行 ${trip.travel_id} · 分支 ${trip.branch_id} · 数据集 ${trip.dataset_id}`
-      : "首次启动时自动初始化隔离测试旅行（北京三日游）";
+  byId("sync-trip").textContent = sourceDbBroken
+    ? (sourceDbError || "当前配置的同步原库不可用，请核对或切回隔离入口。")
+    : targetUnavailable
+      ? (targetError || "当前已选中的旅行已归档或分支不可用，请重新选择可用旅行与分支。")
+      : trip
+        ? `${trip.title}（${trip.branch_title || trip.branch_id}） · 旅行 ${trip.travel_id} · 分支 ${trip.branch_id} · 数据集 ${trip.dataset_id}`
+        : isRuntimeSource
+          ? "已配置原库，请选择可用旅行与分支"
+          : "首次启动时自动初始化隔离测试旅行（北京三日游）";
   const outbox = sync.outbound_corrections || null;
   const outboxSummary = outbox?.summary || null;
   const outboxItems = Array.isArray(outbox?.items) ? outbox.items : [];
@@ -186,9 +216,10 @@ function renderSync(busy) {
     }
   }
   if (useTripDbBtn) {
-    useTripDbBtn.hidden = !syncDb || sameDbRunning;
+    useTripDbBtn.hidden = isRuntimeSource || !syncDb || sameDbRunning;
     useTripDbBtn.disabled =
       busy ||
+      isRuntimeSource ||
       !syncDb ||
       sameDbRunning ||
       otherDbRunning ||
@@ -203,28 +234,35 @@ function renderSync(busy) {
     } else if (otherDbRunning) {
       appNoticeEl.hidden = false;
       appNoticeEl.className = "sync-warn";
-      appNoticeEl.textContent =
-        `已有运行中的旅行助手实例正在打开其他数据库（${actualDb || "未知路径"}），与当前隔离同步库（${syncDb}）不同；已保留原实例，请先点击上方「停止旅行助手」，再填入隔离同步库并预览启动。`;
+      appNoticeEl.textContent = isRuntimeSource
+        ? `已有运行中的旅行助手实例正在打开其他数据库（${actualDb || "未知路径"}），与当前已配置的同步原库（${syncDb}）不同；已保留原实例，请核对后再打开或切换数据源。`
+        : `已有运行中的旅行助手实例正在打开其他数据库（${actualDb || "未知路径"}），与当前隔离同步库（${syncDb}）不同；已保留原实例，请先点击上方「停止旅行助手」，再填入隔离同步库并预览启动。`;
     } else if (state?.runtime_unverified || state?.state_error) {
       appNoticeEl.hidden = false;
       appNoticeEl.className = "sync-warn";
       appNoticeEl.textContent =
-        "当前存在未确认的运行实例状态；已保留现场，请先核对并恢复运行状态后再打开隔离同步库。";
+        "当前存在未确认的运行实例状态；已保留现场，请先核对并恢复运行状态后再打开同步库。";
     } else if (sameDbRunning && targetUnavailable) {
       appNoticeEl.hidden = false;
       appNoticeEl.className = "sync-warn";
       appNoticeEl.textContent =
-        "旅行助手已打开隔离同步库，但当前选中的旅行或分支不可用；请先在下方重新选择可用目标。";
+        "旅行助手已打开同步库，但当前选中的旅行或分支不可用；请先在下方重新选择可用目标。";
     } else if (sameDbRunning && !runtime?.ready) {
       appNoticeEl.hidden = false;
       appNoticeEl.className = "sync-warn";
       appNoticeEl.textContent =
-        "旅行助手正在打开此隔离同步库但健康检查尚未通过；请等待就绪或停止后重试。";
+        "旅行助手正在打开此同步库但健康检查尚未通过；请等待就绪或停止后重试。";
     } else if (sameDbRunning && trip) {
       appNoticeEl.hidden = false;
       appNoticeEl.className = "hint";
+      appNoticeEl.textContent = isRuntimeSource
+        ? "旅行助手已打开同一同步原库，点击上方按钮可直接进入所选旅行与分支查看手机新增消费并更正金额。"
+        : "旅行助手已打开同一隔离同步数据库，点击上方按钮可直接进入所选旅行与分支查看手机新增消费并更正金额。";
+    } else if (isRuntimeSource) {
+      appNoticeEl.hidden = false;
+      appNoticeEl.className = "hint";
       appNoticeEl.textContent =
-        "旅行助手已打开同一隔离同步数据库，点击上方按钮可直接进入所选旅行与分支查看手机新增消费并更正金额。";
+        `同步服务当前指向原库（${syncDb}）；如需在网页中查看或编辑，请从上方「真实应用」打开此数据库。`;
     } else {
       appNoticeEl.hidden = false;
       appNoticeEl.className = "hint";
@@ -235,10 +273,184 @@ function renderSync(busy) {
 
   const targetErrEl = byId("sync-target-error");
   if (targetErrEl) {
-    targetErrEl.hidden = !targetUnavailable;
-    targetErrEl.textContent = targetUnavailable
-      ? (targetError || "当前已选中的旅行已归档或分支不可用，请重新选择可用旅行与分支。")
-      : "";
+    const errText = sourceDbBroken
+      ? (sourceDbError || "已配置的同步原库不可用，请核对或切回隔离入口。")
+      : targetUnavailable
+        ? (targetError || "当前已选中的旅行已归档或分支不可用，请重新选择可用旅行与分支。")
+        : "";
+    targetErrEl.hidden = !errText;
+    targetErrEl.textContent = errText;
+  }
+
+  // Running normal-application source selection, preview, and explicit enablement panel.
+  const rtSrc = sync.runtime_source || null;
+  const rtHintEl = byId("sync-runtime-source-hint");
+  const rtFormEl = byId("sync-runtime-source-form");
+  const rtFallbackActions = byId("sync-source-fallback-actions");
+  const switchBtn = byId("sync-switch-isolated");
+  const switchAltBtn = byId("sync-switch-isolated-alt");
+  const rtAvailable = Boolean(rtSrc?.available);
+  const rtTrips = Array.isArray(rtSrc?.trips) ? rtSrc.trips : [];
+  if (rtHintEl) {
+    if (!rtSrc) {
+      rtHintEl.textContent = "启动真实应用（application）并运行就绪后，可从旅行助手实际打开的数据库选择旅行与分支，预览目标与备份位置并确认启用。";
+    } else if (!rtAvailable) {
+      rtHintEl.textContent = rtSrc.reason || "尚未检测到正在运行的真实应用实例。";
+    } else if (rtSrc.reason) {
+      rtHintEl.textContent = rtSrc.reason;
+    } else if (rtSrc.matches_active_sync_source) {
+      rtHintEl.textContent = "当前同步服务已指向正在运行的旅行助手原库；可重新选择旅行/分支或停服后切回隔离测试旅行。";
+    } else {
+      rtHintEl.textContent = "已从正在运行的旅行助手读取到实际数据库；请先选择旅行与分支，预览目标与启用前 D1 备份位置，确认后再启用同步。";
+    }
+  }
+  const showRtForm = Boolean(rtAvailable && rtSrc?.can_enable && rtTrips.length > 0);
+  if (rtFormEl) rtFormEl.hidden = !showRtForm;
+  if (switchBtn) {
+    switchBtn.hidden = !isRuntimeSource;
+    switchBtn.disabled = busy || Boolean(sync.running);
+  }
+  if (rtFallbackActions) rtFallbackActions.hidden = showRtForm || !isRuntimeSource;
+  if (switchAltBtn) switchAltBtn.disabled = busy || Boolean(sync.running);
+
+  const dbStatusLabels = {
+    unenabled: "未启用同步（启用前将自动创建并校验 D1 备份）",
+    enable_incomplete: "上次启用未完成（可安全重试并核对备份）",
+    enabled: "已启用同步（沿用既有数据集身份与启用前备份）",
+    restored_copy: "D1 恢复副本（需明确确认分配全新数据集身份）",
+    handoff: "隔离测试旅行库",
+    owner_mismatch: "归属不符（跨运行方式或非真实应用库）",
+    identity_mismatch: "身份文件缺失或不匹配（已拒绝访问）",
+  };
+  if (showRtForm) {
+    const rtDbEl = byId("sync-runtime-db");
+    const rtStEl = byId("sync-runtime-db-status");
+    if (rtDbEl) rtDbEl.textContent = rtSrc.database || "—";
+    if (rtStEl) rtStEl.textContent = dbStatusLabels[rtSrc.status] || rtSrc.status || "—";
+    const enTripSel = byId("sync-enable-trip-select");
+    const enBranchSel = byId("sync-enable-branch-select");
+    const enBackupInput = byId("sync-enable-backup-dir");
+    const prevBtn = byId("sync-preview-source");
+    if (canDom && enTripSel && enBranchSel) {
+      const rtTripsSig = JSON.stringify({
+        database: rtSrc.database,
+        trips: rtTrips.map((t) => ({
+          id: t.travel_id,
+          title: t.title,
+          branches: (t.branches || []).map((b) => ({
+            id: b.branch_id,
+            title: b.title,
+            primary: b.is_primary,
+            expenses: b.expense_count,
+          })),
+        })),
+      });
+      if (rtTripsSig !== lastRuntimeTripsSig) {
+        lastRuntimeTripsSig = rtTripsSig;
+        const wantTid =
+          (syncEnableDraft?.database === rtSrc.database ? syncEnableDraft.travel_id : null) ||
+          (rtSrc.matches_active_sync_source ? trip?.travel_id : null) ||
+          rtTrips[0].travel_id;
+        enTripSel.textContent = "";
+        for (const item of rtTrips) {
+          const opt = document.createElement("option");
+          opt.value = item.travel_id;
+          opt.textContent = `${item.title}（${item.travel_id}）`;
+          enTripSel.appendChild(opt);
+        }
+        const validTid = rtTrips.some((t) => t.travel_id === wantTid) ? wantTid : rtTrips[0].travel_id;
+        enTripSel.value = validTid;
+        const chosen = rtTrips.find((t) => t.travel_id === validTid) || rtTrips[0];
+        const wantBid =
+          (syncEnableDraft?.database === rtSrc.database ? syncEnableDraft.branch_id : null) ||
+          (rtSrc.matches_active_sync_source ? trip?.branch_id : null) ||
+          chosen?.branches?.[0]?.branch_id ||
+          "";
+        enBranchSel.textContent = "";
+        for (const br of chosen?.branches || []) {
+          const opt = document.createElement("option");
+          opt.value = br.branch_id;
+          const primaryTag = br.is_primary ? "主分支" : "备选分支";
+          opt.textContent = `${br.title}（${primaryTag} · ${br.branch_id} · ${br.expense_count}笔）`;
+          enBranchSel.appendChild(opt);
+        }
+        const validBid = (chosen?.branches || []).some((b) => b.branch_id === wantBid)
+          ? wantBid
+          : (chosen?.branches?.[0]?.branch_id || "");
+        enBranchSel.value = validBid;
+      }
+      enTripSel.disabled = busy;
+      enBranchSel.disabled = busy;
+    }
+    if (enBackupInput) {
+      enBackupInput.disabled = busy || rtSrc.status === "enabled";
+      if (rtSrc.status === "enabled" && rtSrc.pre_enable_backup?.path) {
+        enBackupInput.placeholder = `已存在启用前备份：${rtSrc.pre_enable_backup.path}`;
+      } else if (rtSrc.default_backup_root) {
+        enBackupInput.placeholder = `留空自动创建于 ${rtSrc.default_backup_root}`;
+      }
+    }
+    if (prevBtn) prevBtn.disabled = busy || !connected;
+  }
+
+  const srcPreview = !syncSourcePreviewDirty && connected ? (sync.source_preview || null) : null;
+  const srcPreviewBox = byId("sync-source-preview-box");
+  if (srcPreview?.confirmation !== lastSyncSourceConfirmation) {
+    lastSyncSourceConfirmation = srcPreview?.confirmation || null;
+    if (byId("sync-enable-confirm")) byId("sync-enable-confirm").checked = false;
+    if (byId("sync-enable-restored-copy")) byId("sync-enable-restored-copy").checked = false;
+  }
+  if (srcPreviewBox) {
+    srcPreviewBox.hidden = !srcPreview;
+    if (srcPreview) {
+      if (byId("sync-prev-db")) byId("sync-prev-db").textContent = srcPreview.database;
+      if (byId("sync-prev-target")) {
+        byId("sync-prev-target").textContent =
+          `${srcPreview.travel_title} / ${srcPreview.branch_title}（旅行 ${srcPreview.travel_id} · 分支 ${srcPreview.branch_id} · ${srcPreview.expense_count} 笔消费 · ${formatYuan(srcPreview.paid_cents)}）`;
+      }
+      if (byId("sync-prev-backup")) {
+        const modeNote =
+          srcPreview.backup_mode === "already_enabled"
+            ? "（已校验的启用前备份，沿用原包）"
+            : srcPreview.backup_mode === "explicit"
+              ? "（将在此新目录创建并校验 D1 备份）"
+              : "（将在此同级目录下自动创建并校验 D1 备份包；若存在内容一致的重试备份则复用）";
+        byId("sync-prev-backup").textContent = `${srcPreview.backup_location} ${modeNote}`;
+      }
+      if (byId("sync-prev-status")) {
+        byId("sync-prev-status").textContent =
+          dbStatusLabels[srcPreview.db_status] || srcPreview.db_status;
+      }
+      const warnEl = byId("sync-prev-switch-warn");
+      if (warnEl) {
+        const warnParts = [];
+        if (srcPreview.will_switch_source) {
+          warnParts.push("确认后将把同步数据源切换至此数据库；切换数据源不会自动转移其他数据源的旧授权。");
+        }
+        if (srcPreview.other_source_grant_count > 0) {
+          warnParts.push(`当前已有 ${srcPreview.other_source_grant_count} 台设备授权在其他数据源，不会自动转移。`);
+        }
+        if (sync.running) {
+          warnParts.push("同步服务当前正在运行，请先点击上方「停止同步服务」后再确认启用。");
+        }
+        warnEl.hidden = warnParts.length === 0;
+        warnEl.textContent = warnParts.join(" ");
+      }
+      const restoredRow = byId("sync-enable-restored-row");
+      const restoredChk = byId("sync-enable-restored-copy");
+      const confirmChk = byId("sync-enable-confirm");
+      const submitBtn = byId("sync-enable-submit");
+      if (restoredRow) restoredRow.hidden = !srcPreview.needs_restored_copy_confirm;
+      if (confirmChk) confirmChk.disabled = busy;
+      if (restoredChk) restoredChk.disabled = busy;
+      if (submitBtn) {
+        submitBtn.disabled =
+          busy ||
+          Boolean(sync.running) ||
+          !confirmChk?.checked ||
+          (Boolean(srcPreview.needs_restored_copy_confirm) && !restoredChk?.checked);
+      }
+    }
   }
 
   const targetBox = byId("sync-target-box");
@@ -454,14 +666,21 @@ function renderSync(busy) {
         head.appendChild(el("span", "sync-card-title", dev.device_name));
         const canReadSnapshot = Boolean(grant?.can_read_expense_snapshot);
         const canReadItinerary = Boolean(grant?.can_read_itinerary_snapshot);
+        const datasetDiffers = Boolean(
+          grant &&
+            (grant.other_dataset ||
+              (trip && grant.dataset_id && trip.dataset_id && grant.dataset_id !== trip.dataset_id))
+        );
         const badgeText = dev.status === "revoked"
           ? "已撤销"
-          : grant
-            ? `活跃 · 已授权旅行 · ${canReadSnapshot ? "消费快照可读" : "消费快照关闭"} · ${canReadItinerary ? "行程可读" : "行程关闭"}`
-            : "活跃 · 未授权旅行";
+          : grant && datasetDiffers
+            ? "活跃 · 授权于其他数据源（当前数据源未授权）"
+            : grant
+              ? `活跃 · 已授权旅行 · ${canReadSnapshot ? "消费快照可读" : "消费快照关闭"} · ${canReadItinerary ? "行程可读" : "行程关闭"}`
+              : "活跃 · 未授权旅行";
         const badgeClass = dev.status === "revoked"
           ? "sync-badge sync-badge-danger"
-          : grant
+          : grant && !datasetDiffers
             ? "sync-badge sync-badge-ok"
             : "sync-badge";
         head.appendChild(el("span", badgeClass, badgeText));
@@ -524,9 +743,10 @@ function renderSync(busy) {
           );
         }
         if (dev.status === "active") {
-          const targetKey = trip ? `${dev.device_id}@${trip.travel_id}:${trip.branch_id}` : dev.device_id;
+          const targetKey = trip ? `${dev.device_id}@${trip.dataset_id || ""}:${trip.travel_id}:${trip.branch_id}` : dev.device_id;
           const targetDiffers = Boolean(
-            grant && trip && (grant.travel_id !== trip.travel_id || grant.branch_id !== trip.branch_id)
+            datasetDiffers ||
+              (grant && trip && (grant.travel_id !== trip.travel_id || grant.branch_id !== trip.branch_id))
           );
           if (targetUnavailable) {
             const unavailWarn = el(
@@ -540,12 +760,20 @@ function renderSync(busy) {
             const preview = el(
               "p",
               "sync-target-preview",
-              `授权前核对目标：${trip.title} / ${trip.branch_title || trip.branch_id}（旅行 ${trip.travel_id} · 分支 ${trip.branch_id}）`
+              `授权前核对目标：${trip.title} / ${trip.branch_title || trip.branch_id}（旅行 ${trip.travel_id} · 分支 ${trip.branch_id} · 数据集 ${trip.dataset_id}）`
             );
             preview.dataset.authorizeTarget = `${trip.travel_id}:${trip.branch_id}`;
             card.appendChild(preview);
           }
-          if (targetDiffers && trip) {
+          if (datasetDiffers && trip && grant) {
+            const dsWarn = el(
+              "p",
+              "sync-warn",
+              `提示：该设备原授权属于其他数据源（数据集 ${grant.dataset_id}），切换数据源不会自动转移旧授权；在当前数据源（${trip.dataset_id}）下该设备请求会被拒绝（403）。如需授权当前目标，请核对目标与权限后点击「改绑至当前目标」。`
+            );
+            dsWarn.dataset.datasetMismatchWarn = "true";
+            card.appendChild(dsWarn);
+          } else if (targetDiffers && trip) {
             const diffWarn = el(
               "p",
               "sync-warn",
@@ -603,7 +831,7 @@ function renderSync(busy) {
           const authBtn = el(
             "button",
             "",
-            targetDiffers ? "改绑至当前目标" : (grant ? "更新旅行授权" : "授权隔离旅行")
+            targetDiffers ? "改绑至当前目标" : (grant ? "更新旅行授权" : (isRuntimeSource ? "授权同步旅行" : "授权隔离旅行"))
           );
           authBtn.type = "button";
           authBtn.dataset.action = "sync-authorize";
@@ -1124,6 +1352,56 @@ byId("sync-apply-target")?.addEventListener("click", () => {
   lastTripsSig = null;
   syncAction("sync-select-target", { travel_id: tid, branch_id: bid });
 });
+byId("sync-enable-trip-select")?.addEventListener("change", () => {
+  const rtSrc = state?.sync?.runtime_source;
+  const tid = byId("sync-enable-trip-select").value;
+  const chosen = (rtSrc?.trips || []).find((t) => t.travel_id === tid);
+  const firstBid = chosen?.branches?.[0]?.branch_id || "";
+  syncEnableDraft = { database: rtSrc?.database || "", travel_id: tid, branch_id: firstBid };
+  syncSourcePreviewDirty = true;
+  lastRuntimeTripsSig = null;
+  render();
+});
+byId("sync-enable-branch-select")?.addEventListener("change", () => {
+  const rtSrc = state?.sync?.runtime_source;
+  syncEnableDraft = {
+    database: rtSrc?.database || "",
+    travel_id: byId("sync-enable-trip-select").value,
+    branch_id: byId("sync-enable-branch-select").value,
+  };
+  syncSourcePreviewDirty = true;
+  render();
+});
+byId("sync-enable-backup-dir")?.addEventListener("input", () => {
+  syncSourcePreviewDirty = true;
+  render();
+});
+for (const id of ["sync-enable-confirm", "sync-enable-restored-copy"]) {
+  byId(id)?.addEventListener("change", render);
+}
+byId("sync-preview-source")?.addEventListener("click", () => {
+  const tid = byId("sync-enable-trip-select")?.value;
+  const bid = byId("sync-enable-branch-select")?.value;
+  const backupDir = (byId("sync-enable-backup-dir")?.value || "").trim();
+  if (!tid || !bid) return;
+  syncSourcePreviewDirty = false;
+  syncAction("sync-preview-source", { travel_id: tid, branch_id: bid, backup_dir: backupDir });
+});
+byId("sync-enable-submit")?.addEventListener("click", () => {
+  const prev = state?.sync?.source_preview;
+  if (!prev?.confirmation) return;
+  syncAction("sync-enable-source", {
+    confirmation: prev.confirmation,
+    allow_restored_copy: Boolean(byId("sync-enable-restored-copy")?.checked),
+  });
+});
+for (const id of ["sync-switch-isolated", "sync-switch-isolated-alt"]) {
+  byId(id)?.addEventListener("click", () => {
+    syncTargetDraft = null;
+    lastTripsSig = null;
+    syncAction("sync-switch-source", { source_mode: "isolated" });
+  });
+}
 byId("sync-copy-pairing").addEventListener("click", async () => {
   const text = byId("sync-pairing-json").value;
   if (!text) return;
