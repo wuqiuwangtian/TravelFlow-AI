@@ -1,0 +1,576 @@
+"""Unit tests for persistent sync dataset identity and D1 restored-copy distinction."""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+from backend.scripts.handoff_database import (
+    HANDOFF_APPLICATION_ID,
+    HANDOFF_FORMAT,
+    validate_handoff_database,
+)
+from desktop import backup as d1_backup
+from desktop import runtime as desktop_runtime
+from desktop.sync_database import (
+    enable_source_sync,
+    inspect_sync_database,
+    list_sync_targets,
+    sync_identity_sidecar_path,
+    validate_sync_database,
+    validate_sync_target,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+FIXTURE_DIR = Path(__file__).parent / "fixtures" / "d1"
+
+
+def _unpack_normal_app_fixture(dest_db: Path) -> dict:
+    raw = gzip.decompress((FIXTURE_DIR / "fictional-trip.sqlite.gz").read_bytes())
+    expected = json.loads((FIXTURE_DIR / "expected.json").read_text(encoding="utf-8"))
+    if hashlib.sha256(raw).hexdigest() != expected["database_sha256"]:
+        raise AssertionError("D1 fixture checksum mismatch")
+    dest_db.parent.mkdir(parents=True, exist_ok=True)
+    dest_db.write_bytes(raw)
+    # Ensure exchange tables exist just like current create_connection() creates on normal-app DBs.
+    with closing(sqlite3.connect(dest_db)) as db:
+        db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS exchange_operation_receipts (
+                dataset_id TEXT NOT NULL,
+                source_device_id TEXT NOT NULL,
+                operation_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                canonical_profile TEXT NOT NULL,
+                intent_sha256 TEXT NOT NULL,
+                canonical_intent_json TEXT NOT NULL,
+                effect TEXT NOT NULL,
+                result_version_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                branch_id TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                origin_direction TEXT NOT NULL DEFAULT 'received',
+                committed_at TEXT NOT NULL,
+                PRIMARY KEY (dataset_id, source_device_id, operation_id)
+            );
+            CREATE TABLE IF NOT EXISTS exchange_outbound_operations (
+                dataset_id TEXT NOT NULL,
+                source_device_id TEXT NOT NULL,
+                operation_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                canonical_profile TEXT NOT NULL,
+                intent_sha256 TEXT NOT NULL,
+                canonical_intent_json TEXT NOT NULL,
+                raw_command_json TEXT NOT NULL,
+                expected_revision_id TEXT NOT NULL,
+                source_revision_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                branch_id TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                delivery_state TEXT NOT NULL DEFAULT 'unsent',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (dataset_id, source_device_id, operation_id)
+            );
+            """
+        )
+        db.commit()
+    return expected
+
+
+class SyncDatabaseIdentityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="sync-id-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.source_db = self.root / "source" / "travel.sqlite"
+        self.expected = _unpack_normal_app_fixture(self.source_db)
+
+    def test_unenabled_enable_reopen_and_d1_restored_copy_distinction(self) -> None:
+        # 1. Unenabled normal-app DB fails closed under both default and source modes.
+        before = inspect_sync_database(self.source_db)
+        self.assertEqual(before["status"], "unenabled")
+        self.assertFalse(before["enabled"])
+        self.assertIsNone(before["dataset_id"])
+        with self.assertRaisesRegex(ValueError, "invalid_handoff_database"):
+            validate_sync_database(self.source_db, allow_source=False)
+        with self.assertRaisesRegex(ValueError, "sync_not_enabled"):
+            validate_sync_database(self.source_db, allow_source=True)
+
+        # 2. Explicit enable creates a persistent dataset_id and leaves PRAGMA application_id == 0.
+        enabled = enable_source_sync(self.source_db)
+        self.assertEqual(enabled["status"], "enabled")
+        self.assertEqual(enabled["kind"], "source")
+        self.assertTrue(enabled["created"])
+        self.assertFalse(enabled["reused"])
+        ds_source = enabled["dataset_id"]
+        self.assertTrue(ds_source.startswith("ds-"))
+        self.assertTrue(sync_identity_sidecar_path(self.source_db).is_file())
+
+        # Isolated handoff gate MUST still reject the enabled normal-app source DB!
+        with self.assertRaisesRegex(ValueError, "invalid_handoff_database"):
+            validate_handoff_database(self.source_db)
+        with self.assertRaisesRegex(ValueError, "invalid_handoff_database"):
+            validate_sync_database(self.source_db, allow_source=False)
+
+        # 3. Repeat enablement and reopen preserve the exact same dataset_id.
+        re_enabled = enable_source_sync(self.source_db)
+        self.assertFalse(re_enabled["created"])
+        self.assertTrue(re_enabled["reused"])
+        self.assertEqual(re_enabled["dataset_id"], ds_source)
+
+        validated = validate_sync_database(self.source_db, allow_source=True)
+        self.assertEqual(validated.kind, "source")
+        self.assertEqual(validated.dataset_id, ds_source)
+
+        # 4. D1 backup + restore copy is distinguished from original and rejected before enable.
+        backup_pkg = self.root / "backup-pkg"
+        d1_backup.create_backup(self.source_db, backup_pkg)
+        # Snapshot inside backup package is rejected.
+        with self.assertRaisesRegex(ValueError, "invalid_sync_database"):
+            validate_sync_database(backup_pkg / "snapshot.sqlite", allow_source=True)
+
+        restored_dir = self.root / "restored-copy"
+        restored = d1_backup.restore_backup(backup_pkg, restored_dir)
+        copy_db = Path(restored["path"])
+
+        copy_info = inspect_sync_database(copy_db)
+        self.assertEqual(copy_info["status"], "restored_copy")
+        self.assertFalse(copy_info["enabled"])
+        self.assertIsNone(copy_info["dataset_id"])
+        self.assertEqual(copy_info["copied_from_dataset_id"], ds_source)
+        self.assertEqual(copy_info["copied_from_database"], str(self.source_db.resolve()))
+
+        with self.assertRaisesRegex(ValueError, "sync_restored_copy_not_enabled"):
+            validate_sync_database(copy_db, allow_source=True)
+
+        # Even manually copying the sidecar next to copy_db still detects restored_copy!
+        shutil.copy2(
+            sync_identity_sidecar_path(self.source_db),
+            sync_identity_sidecar_path(copy_db),
+        )
+        self.assertEqual(inspect_sync_database(copy_db)["status"], "restored_copy")
+        with self.assertRaisesRegex(ValueError, "sync_restored_copy_not_enabled"):
+            validate_sync_database(copy_db, allow_source=True)
+        sync_identity_sidecar_path(copy_db).unlink()
+
+        # Default enable on restored copy requires explicit confirmation.
+        with self.assertRaisesRegex(ValueError, "sync_restored_copy_requires_explicit_confirm"):
+            enable_source_sync(copy_db)
+
+        # Explicit enable on restored copy mints a distinct dataset_id and preserves lineage.
+        copy_enabled = enable_source_sync(copy_db, allow_restored_copy=True)
+        self.assertEqual(copy_enabled["status"], "enabled")
+        self.assertEqual(copy_enabled["kind"], "restored_copy")
+        self.assertTrue(copy_enabled["created"])
+        ds_copy = copy_enabled["dataset_id"]
+        self.assertNotEqual(ds_copy, ds_source)
+        self.assertEqual(copy_enabled["copied_from_dataset_id"], ds_source)
+
+        # Repeat enable on already-enabled restored copy preserves ds_copy.
+        copy_repeat = enable_source_sync(copy_db)
+        self.assertTrue(copy_repeat["reused"])
+        self.assertEqual(copy_repeat["dataset_id"], ds_copy)
+
+        # Original source DB identity stays unchanged.
+        self.assertEqual(
+            validate_sync_database(self.source_db, allow_source=True).dataset_id, ds_source
+        )
+
+    def test_sidecar_tampering_and_missing_sidecar_fail_closed(self) -> None:
+        enabled = enable_source_sync(self.source_db)
+        sidecar = sync_identity_sidecar_path(self.source_db)
+
+        # Tampered token fails closed.
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+        data["instance_binding_token"] = "0" * 64
+        sidecar.write_text(json.dumps(data), encoding="utf-8")
+        self.assertEqual(inspect_sync_database(self.source_db)["status"], "identity_mismatch")
+        with self.assertRaisesRegex(ValueError, "sync_identity_mismatch"):
+            validate_sync_database(self.source_db, allow_source=True)
+        with self.assertRaisesRegex(ValueError, "sync_identity_mismatch"):
+            enable_source_sync(self.source_db)
+
+        # Missing sidecar at original path fails closed.
+        sidecar.unlink()
+        self.assertEqual(inspect_sync_database(self.source_db)["status"], "identity_mismatch")
+        with self.assertRaisesRegex(ValueError, "sync_identity_mismatch"):
+            validate_sync_database(self.source_db, allow_source=True)
+        self.assertEqual(
+            inspect_sync_database(self.source_db)["copied_from_database"],
+            str(self.source_db.resolve()),
+        )
+        self.assertIsNotNone(enabled["dataset_id"])
+
+    def test_reuses_runtime_database_owner_check(self) -> None:
+        # Matching `application` owner allows enable + validate.
+        app_selection = {
+            "profile": "application",
+            "mode": desktop_runtime.mode(),
+            "project": str(REPO_ROOT),
+            "backend_cwd": str(REPO_ROOT / "backend"),
+            "database": str(self.source_db.resolve()),
+        }
+        with desktop_runtime.database_lock(app_selection):
+            pass
+        enabled = enable_source_sync(self.source_db)
+        self.assertEqual(enabled["status"], "enabled")
+
+        # Foreign mode or `application-qa` owner blocks both inspect/validate and enable.
+        owner_file = self.source_db.with_name(self.source_db.name + ".travelflow-owner.json")
+        owner_file.write_text(
+            json.dumps({**app_selection, "profile": "application-qa"}),
+            encoding="utf-8",
+        )
+        self.assertEqual(inspect_sync_database(self.source_db)["status"], "owner_mismatch")
+        with self.assertRaisesRegex(ValueError, "sync_owner_mismatch"):
+            validate_sync_database(self.source_db, allow_source=True)
+        with self.assertRaisesRegex(ValueError, "sync_owner_mismatch"):
+            enable_source_sync(self.source_db)
+
+    def test_handoff_database_preserved_and_target_validation(self) -> None:
+        # Stamp a separate isolated handoff DB and verify handoff path stays intact.
+        handoff_db = self.root / "handoff" / "travel.sqlite"
+        _unpack_normal_app_fixture(handoff_db)
+        digest = hashlib.sha256(handoff_db.read_bytes()).hexdigest()
+        with closing(sqlite3.connect(handoff_db, isolation_level=None)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute(f"PRAGMA application_id = {HANDOFF_APPLICATION_ID}")
+            db.execute(
+                "CREATE TABLE handoff_trip_meta ("
+                "id INTEGER PRIMARY KEY CHECK (id = 1), "
+                "handoff_format TEXT NOT NULL, "
+                "fixture_database_sha256 TEXT NOT NULL, "
+                "dataset_id TEXT NOT NULL, "
+                "travel_id TEXT NOT NULL, "
+                "branch_id TEXT NOT NULL, "
+                "created_at TEXT NOT NULL)"
+            )
+            db.execute(
+                "INSERT INTO handoff_trip_meta VALUES "
+                "(1, ?, ?, 'handoff-ds-1', ?, ?, '2026-12-06T00:00:00Z')",
+                (HANDOFF_FORMAT, digest, self.expected["session"], self.expected["main_branch"]),
+            )
+            db.execute("PRAGMA wal_checkpoint(FULL)")
+
+        h_id = validate_sync_database(handoff_db, allow_source=False)
+        self.assertEqual(h_id.kind, "handoff")
+        self.assertEqual(h_id.dataset_id, "handoff-ds-1")
+        with self.assertRaisesRegex(ValueError, "cannot_enable_handoff_as_source"):
+            enable_source_sync(handoff_db)
+
+        # Target listing & branch validation on enabled normal-app source DB.
+        enable_source_sync(self.source_db)
+        targets = list_sync_targets(self.source_db, allow_source=True)
+        self.assertEqual(len(targets["trips"]), 1)
+        branch_ids = {b["branch_id"] for b in targets["trips"][0]["branches"]}
+        self.assertEqual(branch_ids, {self.expected["main_branch"], self.expected["fork_branch"]})
+
+        chosen = validate_sync_target(
+            self.source_db,
+            travel_id=self.expected["session"],
+            branch_id=self.expected["fork_branch"],
+            allow_source=True,
+        )
+        self.assertEqual(chosen["branch_id"], self.expected["fork_branch"])
+
+        with self.assertRaisesRegex(ValueError, "sync_target_unavailable"):
+            validate_sync_target(
+                self.source_db,
+                travel_id=self.expected["session"],
+                branch_id="nonexistent-branch",
+                allow_source=True,
+            )
+
+        # Archiving the trip makes the target unavailable.
+        with closing(sqlite3.connect(self.source_db)) as db:
+            db.execute("UPDATE sessions SET archived = 1 WHERE id = ?", (self.expected["session"],))
+            db.commit()
+        with self.assertRaisesRegex(ValueError, "sync_target_unavailable"):
+            validate_sync_target(
+                self.source_db,
+                travel_id=self.expected["session"],
+                branch_id=self.expected["main_branch"],
+                allow_source=True,
+            )
+
+    def test_internal_cli_inspect_enable_and_targets(self) -> None:
+        env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+        p1 = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "desktop.sync_database",
+                "inspect",
+                "--database",
+                str(self.source_db),
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(json.loads(p1.stdout)["status"], "unenabled")
+
+        p2 = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "desktop.sync_database",
+                "enable",
+                "--database",
+                str(self.source_db),
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        ds_id = json.loads(p2.stdout)["dataset_id"]
+
+        p3 = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "desktop.sync_database",
+                "targets",
+                "--database",
+                str(self.source_db),
+                "--allow-source",
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out = json.loads(p3.stdout)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["dataset_id"], ds_id)
+        self.assertEqual(len(out["trips"]), 1)
+
+    def test_first_enable_write_failures_allow_safe_retry_but_post_active_loss_fails_closed(
+        self,
+    ) -> None:
+        # 1. Simulated os.replace failure after Phase 1 `pending` commit.
+        with (
+            patch("desktop.sync_database.os.replace", side_effect=OSError("disk full")),
+            self.assertRaises(OSError),
+        ):
+            enable_source_sync(self.source_db)
+
+        sidecar = sync_identity_sidecar_path(self.source_db)
+        self.assertFalse(sidecar.exists())
+        incomplete = inspect_sync_database(self.source_db)
+        self.assertEqual(incomplete["status"], "enable_incomplete")
+        self.assertFalse(incomplete["enabled"])
+        pending_ds = incomplete["pending_dataset_id"]
+        self.assertTrue(isinstance(pending_ds, str) and pending_ds.startswith("ds-"))
+        with self.assertRaisesRegex(ValueError, "sync_not_enabled"):
+            validate_sync_database(self.source_db, allow_source=True)
+
+        # 2. Retry after transient failure succeeds and preserves the pending dataset_id.
+        retried = enable_source_sync(self.source_db)
+        self.assertEqual(retried["status"], "enabled")
+        self.assertEqual(retried["dataset_id"], pending_ds)
+        self.assertTrue(sidecar.is_file())
+        self.assertEqual(
+            validate_sync_database(self.source_db, allow_source=True).dataset_id, pending_ds
+        )
+
+        # 3. Once activation succeeded (`active`), losing the sidecar MUST reject access and retry!
+        sidecar.unlink()
+        self.assertEqual(inspect_sync_database(self.source_db)["status"], "identity_mismatch")
+        with self.assertRaisesRegex(ValueError, "sync_identity_mismatch"):
+            validate_sync_database(self.source_db, allow_source=True)
+        with self.assertRaisesRegex(ValueError, "sync_identity_mismatch"):
+            enable_source_sync(self.source_db)
+
+        # 4. Also verify a second DB failing inside _stage_sidecar_file retries cleanly.
+        db2 = self.root / "source-stage-fail" / "travel.sqlite"
+        _unpack_normal_app_fixture(db2)
+        with (
+            patch("desktop.sync_database._stage_sidecar_file", side_effect=OSError("write err")),
+            self.assertRaises(OSError),
+        ):
+            enable_source_sync(db2)
+        self.assertEqual(inspect_sync_database(db2)["status"], "enable_incomplete")
+        with self.assertRaisesRegex(ValueError, "sync_not_enabled"):
+            validate_sync_database(db2, allow_source=True)
+        recovered = enable_source_sync(db2)
+        self.assertEqual(recovered["status"], "enabled")
+        self.assertEqual(
+            validate_sync_database(db2, allow_source=True).dataset_id, recovered["dataset_id"]
+        )
+
+    def test_first_enable_process_exit_before_sidecar_and_before_active_recovers_cleanly(
+        self,
+    ) -> None:
+        env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+
+        # Case A: Subprocess exits abruptly right BEFORE os.replace (after Phase 1 `pending`).
+        db_a = self.root / "crash-before-replace" / "travel.sqlite"
+        _unpack_normal_app_fixture(db_a)
+        crash_a = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "from unittest.mock import patch\n"
+            "import desktop.sync_database as sd\n"
+            "def boom(src, dst):\n"
+            "    os._exit(77)\n"
+            "with patch.object(sd.os, 'replace', side_effect=boom):\n"
+            "    sd.enable_source_sync(Path(sys.argv[1]))\n"
+        )
+        proc_a = subprocess.run(
+            [sys.executable, "-c", crash_a, str(db_a)],
+            cwd=REPO_ROOT,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc_a.returncode, 77)
+        info_a = inspect_sync_database(db_a)
+        self.assertEqual(info_a["status"], "enable_incomplete")
+        with self.assertRaisesRegex(ValueError, "sync_not_enabled"):
+            validate_sync_database(db_a, allow_source=True)
+        done_a = enable_source_sync(db_a)
+        self.assertEqual(done_a["status"], "enabled")
+        self.assertEqual(done_a["dataset_id"], info_a["pending_dataset_id"])
+
+        # Case B: Subprocess exits abruptly AFTER sidecar os.replace, BEFORE Phase 3 `active`.
+        db_b = self.root / "crash-before-active" / "travel.sqlite"
+        _unpack_normal_app_fixture(db_b)
+        crash_b = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "from unittest.mock import patch\n"
+            "import desktop.sync_database as sd\n"
+            "orig_replace = os.replace\n"
+            "def replace_then_exit(src, dst):\n"
+            "    orig_replace(src, dst)\n"
+            "    os._exit(78)\n"
+            "with patch.object(sd.os, 'replace', side_effect=replace_then_exit):\n"
+            "    sd.enable_source_sync(Path(sys.argv[1]))\n"
+        )
+        proc_b = subprocess.run(
+            [sys.executable, "-c", crash_b, str(db_b)],
+            cwd=REPO_ROOT,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc_b.returncode, 78)
+        self.assertTrue(sync_identity_sidecar_path(db_b).is_file())
+        sidecar_ds = json.loads(sync_identity_sidecar_path(db_b).read_text(encoding="utf-8"))[
+            "dataset_id"
+        ]
+        self.assertEqual(inspect_sync_database(db_b)["status"], "enable_incomplete")
+        with self.assertRaisesRegex(ValueError, "sync_not_enabled"):
+            validate_sync_database(db_b, allow_source=True)
+        done_b = enable_source_sync(db_b)
+        self.assertEqual(done_b["status"], "enabled")
+        self.assertEqual(done_b["dataset_id"], sidecar_ds)
+
+        # Once active, deleting the sidecar MUST fail closed!
+        sync_identity_sidecar_path(db_b).unlink()
+        with self.assertRaisesRegex(ValueError, "sync_identity_mismatch"):
+            validate_sync_database(db_b, allow_source=True)
+
+    def test_restored_copy_failed_enable_retries_only_with_explicit_confirm(self) -> None:
+        src = enable_source_sync(self.source_db)
+        pkg = self.root / "backup-copy-retry"
+        d1_backup.create_backup(self.source_db, pkg)
+        copy_db = Path(d1_backup.restore_backup(pkg, self.root / "copy-retry")["path"])
+
+        with (
+            patch("desktop.sync_database.os.replace", side_effect=OSError("disk full")),
+            self.assertRaises(OSError),
+        ):
+            enable_source_sync(copy_db, allow_restored_copy=True)
+
+        self.assertEqual(inspect_sync_database(copy_db)["status"], "enable_incomplete")
+        with self.assertRaisesRegex(ValueError, "sync_restored_copy_not_enabled"):
+            validate_sync_database(copy_db, allow_source=True)
+        with self.assertRaisesRegex(ValueError, "sync_restored_copy_requires_explicit_confirm"):
+            enable_source_sync(copy_db, allow_restored_copy=False)
+
+        recovered = enable_source_sync(copy_db, allow_restored_copy=True)
+        self.assertEqual(recovered["status"], "enabled")
+        self.assertEqual(recovered["kind"], "restored_copy")
+        self.assertNotEqual(recovered["dataset_id"], src["dataset_id"])
+        self.assertEqual(recovered["copied_from_dataset_id"], src["dataset_id"])
+
+    def test_concurrent_enable_and_concurrent_retry_converge_to_single_identity(self) -> None:
+        # 1. Six concurrent threads enabling a fresh DB simultaneously.
+        fresh_db = self.root / "concurrent-threads" / "travel.sqlite"
+        _unpack_normal_app_fixture(fresh_db)
+        barrier = threading.Barrier(6)
+
+        def _worker() -> dict:
+            barrier.wait(timeout=10.0)
+            return enable_source_sync(fresh_db)
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(lambda _: _worker(), range(6)))
+
+        dataset_ids = {r["dataset_id"] for r in results}
+        self.assertEqual(len(dataset_ids), 1)
+        self.assertEqual(sum(1 for r in results if r["created"]), 1)
+        self.assertEqual(sum(1 for r in results if r["reused"]), 5)
+
+        # 2. Four concurrent OS subprocesses retrying simultaneously right after a failed enable!
+        retry_db = self.root / "concurrent-procs" / "travel.sqlite"
+        _unpack_normal_app_fixture(retry_db)
+        with (
+            patch("desktop.sync_database.os.replace", side_effect=OSError("simulated failure")),
+            self.assertRaises(OSError),
+        ):
+            enable_source_sync(retry_db)
+        pending_ds = inspect_sync_database(retry_db)["pending_dataset_id"]
+
+        env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+        procs = [
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "desktop.sync_database",
+                    "enable",
+                    "--database",
+                    str(retry_db),
+                ],
+                cwd=REPO_ROOT,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for _ in range(4)
+        ]
+        outputs = []
+        for proc in procs:
+            out, err = proc.communicate(timeout=20.0)
+            self.assertEqual(proc.returncode, 0, f"stderr={err!r} stdout={out!r}")
+            parsed = json.loads(out)
+            self.assertTrue(parsed["ok"])
+            outputs.append(parsed["dataset_id"])
+
+        self.assertEqual(set(outputs), {pending_ds})
+        self.assertEqual(validate_sync_database(retry_db, allow_source=True).dataset_id, pending_ds)
+
+
+if __name__ == "__main__":
+    unittest.main()

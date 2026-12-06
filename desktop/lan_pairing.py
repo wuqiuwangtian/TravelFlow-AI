@@ -101,6 +101,11 @@ def _chmod_0600(path: Path) -> None:
         os.chmod(path, 0o600)
 
 
+def _safe_str_equal(left: str, right: str) -> bool:
+    """Constant-time equality supporting arbitrary UTF-8 (including non-ASCII) strings."""
+    return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
+
+
 def ensure_tls_identity(state_dir: Path, san_ips: list[str]) -> tuple[Path, Path, str]:
     """Ensure a persistent ECDSA P-256 self-signed cert/key pair and return its DER SHA-256."""
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -717,12 +722,13 @@ class _DeviceExchangeGate:
 
 
 class _TripExchangeBridge:
-    """Async bridge executing real 0.1.0 receive/lookup against an isolated handoff trip DB."""
+    """Async bridge executing real 0.1.0 receive/lookup against a validated sync trip DB."""
 
     def __init__(
         self,
         trip_db: Path,
         *,
+        allow_source_sync: bool = False,
         op_timeout: float = 30.0,
         shutdown_drain_timeout: float = 5.0,
         cancel_wait_timeout: float = 10.0,
@@ -731,17 +737,21 @@ class _TripExchangeBridge:
     ) -> None:
         backend_root = REPO_ROOT / "backend"
         scripts_root = backend_root / "scripts"
-        for p in (str(backend_root), str(scripts_root)):
+        for p in (str(REPO_ROOT), str(backend_root), str(scripts_root)):
             if p not in sys.path:
                 sys.path.insert(0, p)
 
         from exchange_trip_handoff import (  # type: ignore[import-not-found]
             _OfflineNoopLLM,
             _OfflineNoopSearch,
-            validate_handoff_database,
         )
 
-        self.trip_db = validate_handoff_database(trip_db)
+        from desktop.sync_database import validate_sync_database
+
+        self.db_identity = validate_sync_database(trip_db, allow_source=allow_source_sync)
+        self.trip_db = self.db_identity.db_path
+        self.dataset_id = self.db_identity.dataset_id
+        self.database_kind = self.db_identity.kind
         self.op_timeout = float(op_timeout)
         self.shutdown_drain_timeout = max(0.0, float(shutdown_drain_timeout))
         self.cancel_wait_timeout = max(0.05, float(cancel_wait_timeout))
@@ -1831,9 +1841,13 @@ def _make_lan_handler(
             grant = coordinator.store.get_exchange_grant(device_id, token)
             if grant is None:
                 return None, (403, {"ok": False, "error": "exchange_not_authorized"})
+            if exchange_bridge is not None and not _safe_str_equal(
+                str(grant.get("dataset_id") or ""), exchange_bridge.dataset_id
+            ):
+                return None, (403, {"ok": False, "error": "exchange_not_authorized"})
             if expected_grant_version is not None:
                 actual_gv = str(grant.get("grant_version") or "")
-                if not actual_gv or not hmac.compare_digest(actual_gv, expected_grant_version):
+                if not actual_gv or not _safe_str_equal(actual_gv, expected_grant_version):
                     return None, (409, {"ok": False, "error": "grant_version_mismatch"})
             return grant, None
 
@@ -2126,7 +2140,7 @@ def _make_control_handler(
 
         def _check_auth(self) -> bool:
             got = self.headers.get("X-Control-Token", "")
-            if not hmac.compare_digest(got, control_token):
+            if not _safe_str_equal(got, control_token):
                 _send_json(self, 401, {"ok": False, "error": "unauthorized"})
                 return False
             return True
@@ -2147,6 +2161,12 @@ def _make_control_handler(
                         **self._lan_endpoint(),
                         "cert_sha256": coordinator.cert_sha256,
                         "exchange_enabled": exchange_bridge is not None,
+                        "dataset_id": (
+                            exchange_bridge.dataset_id if exchange_bridge is not None else None
+                        ),
+                        "database_kind": (
+                            exchange_bridge.database_kind if exchange_bridge is not None else None
+                        ),
                         "pending_requests": coordinator.list_pending_requests(),
                         "devices": coordinator.store.list_devices(),
                         "exchange_grants": coordinator.store.list_exchange_grants(),
@@ -2224,6 +2244,11 @@ def _make_control_handler(
                     or type(can_lookup) is not bool
                     or type(can_read_snapshot) is not bool
                     or type(can_read_itinerary) is not bool
+                ):
+                    _send_json(self, 400, {"ok": False, "error": "invalid_grant"})
+                    return
+                if exchange_bridge is not None and not _safe_str_equal(
+                    body["dataset_id"], exchange_bridge.dataset_id
                 ):
                     _send_json(self, 400, {"ok": False, "error": "invalid_grant"})
                     return
@@ -2401,6 +2426,7 @@ class ForegroundPairingServer:
         port: int = 0,
         san_ips: list[str] | None = None,
         trip_db: Path | None = None,
+        allow_source_sync: bool = False,
         op_timeout: float = 30.0,
         request_lock_timeout: float = 30.0,
         control_lock_timeout: float = 30.0,
@@ -2456,6 +2482,7 @@ class ForegroundPairingServer:
             self.exchange_bridge = (
                 _TripExchangeBridge(
                     trip_db,
+                    allow_source_sync=allow_source_sync,
                     op_timeout=op_timeout,
                     shutdown_drain_timeout=self.shutdown_drain_timeout,
                     cancel_wait_timeout=self.cancel_wait_timeout,
@@ -2815,6 +2842,12 @@ def main(argv: list[str] | None = None) -> int:
     serve_p.add_argument("--port", type=int, default=0)
     serve_p.add_argument("--san-ip", action="append", default=[])
     serve_p.add_argument("--trip-db", type=Path, default=None)
+    serve_p.add_argument(
+        "--allow-source-sync",
+        action="store_true",
+        default=False,
+        help="Internal: allow explicitly sync-enabled normal-app SQLite databases.",
+    )
     serve_p.add_argument("--open-pairing", action="store_true")
     serve_p.add_argument("--op-timeout", type=float, default=None)
     serve_p.add_argument("--shutdown-drain-timeout", type=float, default=None)
@@ -2888,6 +2921,7 @@ def main(argv: list[str] | None = None) -> int:
                 port=args.port,
                 san_ips=args.san_ip,
                 trip_db=args.trip_db,
+                allow_source_sync=bool(args.allow_source_sync),
                 op_timeout=op_timeout,
                 shutdown_drain_timeout=shutdown_drain_timeout,
                 before_commit_hook=env_pause_hook,
