@@ -20,7 +20,10 @@ from __future__ import annotations
 import asyncio
 import http.client
 import json
+import os
+import shutil
 import sqlite3
+import subprocess
 import sys
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
@@ -51,7 +54,12 @@ from desktop.lan_pairing import (  # noqa: E402
     compute_sas_code,
     pinned_https_request,
 )
-from desktop.sync_database import enable_source_sync, inspect_sync_database  # noqa: E402
+from desktop.sync_database import (  # noqa: E402
+    enable_source_sync,
+    inspect_sync_database,
+    pre_enable_backup_record_path,
+    pre_enable_backups_root,
+)
 
 
 @asynccontextmanager
@@ -737,3 +745,204 @@ def test_pre_enable_backup_restore_matches_original_keeps_source_intact_and_bloc
         assert code == 200 and len(pull["items"]) == 1
     finally:
         srv_orig.stop()
+
+
+def test_retry_first_enable_unchanged_edited_and_swapped_db_restore_verification(tmp_path: Path):
+    """Verify retry backup freshness on unchanged, edited, swapped-DB, and unverifiable cases."""
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+    crash_script = (
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "from unittest.mock import patch\n"
+        "import desktop.sync_database as sd\n"
+        "orig_write = sd._write_pre_enable_backup_record\n"
+        "def write_then_exit(path, value):\n"
+        "    orig_write(path, value)\n"
+        "    os._exit(85)\n"
+        "with patch.object(\n"
+        "    sd, '_write_pre_enable_backup_record', side_effect=write_then_exit\n"
+        "):\n"
+        "    sd.enable_source_sync(Path(sys.argv[1]))\n"
+    )
+
+    def _interrupt_after_backup(db_path: Path) -> Path:
+        proc = subprocess.run(
+            [sys.executable, "-c", crash_script, str(db_path)],
+            cwd=REPO_ROOT,
+            env=env,
+            check=False,
+        )
+        assert proc.returncode == 85
+        assert inspect_sync_database(db_path)["status"] == "unenabled"
+        rec = json.loads(pre_enable_backup_record_path(db_path).read_text(encoding="utf-8"))
+        return Path(rec["backup_path"])
+
+    # --- Case 1: 原库未变 -> retry reuses backup & restore matches travel_id/versions/amount ---
+    db1 = tmp_path / "case1-unchanged" / "travel.sqlite"
+    db1.parent.mkdir(mode=0o700)
+    meta1 = _create_fictional_multi_trip_db(db1)
+    t1_1 = meta1["trip1"]
+    snap1_before = _read_normal_app_snapshot(db1)
+    b1_first = _interrupt_after_backup(db1)
+    b1_snap_bytes = (b1_first / d1_backup.SNAPSHOT).read_bytes()
+
+    en1 = enable_source_sync(db1)
+    assert en1["status"] == "enabled"
+    assert en1["pre_enable_backup"]["reused"] is True
+    assert en1["pre_enable_backup"]["created"] is False
+    assert Path(en1["pre_enable_backup"]["path"]) == b1_first
+    assert len(list(pre_enable_backups_root(db1).iterdir())) == 1
+    assert (b1_first / d1_backup.SNAPSHOT).read_bytes() == b1_snap_bytes
+
+    rest1_db = Path(d1_backup.restore_backup(b1_first, tmp_path / "restore-case1")["path"])
+    rest1_snap = _read_normal_app_snapshot(rest1_db)
+    assert rest1_snap == snap1_before
+    assert (
+        rest1_snap[t1_1["travel_id"]]["branches"][t1_1["main_branch_id"]]["versions"]
+        == (t1_1["main_versions"])
+    )
+    assert rest1_snap[t1_1["travel_id"]]["branches"][t1_1["main_branch_id"]]["total_cents"] == 8635
+
+    # --- Case 2: 期间新增消费 -> preserves old backup & creates verified new backup ---
+    db2 = tmp_path / "case2-edited" / "travel.sqlite"
+    db2.parent.mkdir(mode=0o700)
+    meta2 = _create_fictional_multi_trip_db(db2)
+    t1_2 = meta2["trip1"]
+    b2_old = _interrupt_after_backup(db2)
+    b2_old_bytes = (b2_old / d1_backup.SNAPSHOT).read_bytes()
+
+    # Add a new expense (+35.00 CNY) through real normal-app FastAPI route BEFORE retrying enable!
+    added2 = _normal_app_add_expense(
+        db2,
+        branch_id=t1_2["main_branch_id"],
+        title="留园门票（中断期间新增）",
+        amount="35.00",
+        request_id="case2-added-before-retry",
+    )
+    expected_v_list = [*t1_2["main_versions"], added2["version"]["id"]]
+    snap2_after_edit = _read_normal_app_snapshot(db2)
+
+    # Explicitly forcing the stale backup_dir fails closed & keeps db2 unenabled.
+    with pytest.raises(ValueError, match="sync_pre_enable_backup_failed"):
+        enable_source_sync(db2, backup_dir=b2_old)
+    assert inspect_sync_database(db2)["status"] == "unenabled"
+
+    # Retrying with auto backup dir preserves b2_old untouched and creates verified b2_new!
+    en2 = enable_source_sync(db2)
+    b2_new = Path(en2["pre_enable_backup"]["path"])
+    assert en2["status"] == "enabled"
+    assert en2["pre_enable_backup"]["created"] is True
+    assert en2["pre_enable_backup"]["reused"] is False
+    assert b2_new != b2_old
+    assert (b2_old / d1_backup.SNAPSHOT).read_bytes() == b2_old_bytes
+    assert d1_backup.verify_backup(b2_old)["sha256"] != d1_backup.verify_backup(b2_new)["sha256"]
+
+    # Restore BOTH backups and verify travel IDs, version chains, and amounts!
+    rest2_new_db = Path(d1_backup.restore_backup(b2_new, tmp_path / "restore-case2-new")["path"])
+    rest2_new = _read_normal_app_snapshot(rest2_new_db)
+    assert rest2_new == snap2_after_edit
+    assert rest2_new[t1_2["travel_id"]]["branches"][t1_2["main_branch_id"]]["versions"] == (
+        expected_v_list
+    )
+    assert (
+        rest2_new[t1_2["travel_id"]]["branches"][t1_2["main_branch_id"]]["total_cents"]
+        == 8635 + 3500
+    )
+
+    rest2_old_db = Path(d1_backup.restore_backup(b2_old, tmp_path / "restore-case2-old")["path"])
+    rest2_old = _read_normal_app_snapshot(rest2_old_db)
+    assert (
+        rest2_old[t1_2["travel_id"]]["branches"][t1_2["main_branch_id"]]["versions"]
+        == (t1_2["main_versions"])
+    )
+    assert rest2_old[t1_2["travel_id"]]["branches"][t1_2["main_branch_id"]]["total_cents"] == 8635
+
+    # --- Case 3: 同路径换库 -> preserves Trip A backup & creates verified Trip B backup ---
+    db3 = tmp_path / "case3-swap" / "travel.sqlite"
+    db3.parent.mkdir(mode=0o700)
+    meta3_a = _create_fictional_multi_trip_db(db3)
+    t3_a = meta3_a["trip1"]
+    b3_old = _interrupt_after_backup(db3)
+    b3_old_bytes = (b3_old / d1_backup.SNAPSHOT).read_bytes()
+
+    # Build a distinct normal-app DB (Trip B: 虚构成都两日游, 142.50 CNY) and swap in-place.
+    db3_b_stage = tmp_path / "case3-swap-b-stage" / "travel.sqlite"
+    db3_b_stage.parent.mkdir(mode=0o700)
+
+    async def _create_trip_b() -> dict[str, Any]:
+        async with _open_normal_app_client(db3_b_stage) as client:
+            sb = (await client.post("/api/sessions", json={"title": "虚构成都两日游"})).json()
+            tb_id = sb["session"]["id"]
+            tb_bid = sb["branches"][0]["id"]
+            vb1 = (
+                await client.post(
+                    "/api/chat",
+                    json={"message": "虚构成都两日游", "session_id": tb_id, "branch_id": tb_bid},
+                )
+            ).json()["version_id"]
+            exp_b = await client.post(
+                f"/api/versions/{vb1}/expenses",
+                json={
+                    "title": "虚构宽窄巷子火锅",
+                    "amount": "142.50",
+                    "category": "meal",
+                    "request_id": "case3-trip-b-exp",
+                },
+            )
+            assert exp_b.status_code == 200, exp_b.text
+            return {
+                "travel_id": tb_id,
+                "branch_id": tb_bid,
+                "versions": [vb1, exp_b.json()["version"]["id"]],
+            }
+
+    t3_b = asyncio.run(_create_trip_b())
+    assert t3_b["travel_id"] != t3_a["travel_id"]
+    for suffix in ("-wal", "-shm"):
+        Path(str(db3) + suffix).unlink(missing_ok=True)
+    shutil.copy2(db3_b_stage, db3)
+    snap3_b = _read_normal_app_snapshot(db3)
+
+    en3 = enable_source_sync(db3)
+    b3_new = Path(en3["pre_enable_backup"]["path"])
+    assert en3["status"] == "enabled"
+    assert en3["pre_enable_backup"]["created"] is True
+    assert en3["pre_enable_backup"]["reused"] is False
+    assert b3_new != b3_old
+    assert (b3_old / d1_backup.SNAPSHOT).read_bytes() == b3_old_bytes
+
+    # Restore new backup -> exact Trip B ID, versions, and 142.50 CNY (no Trip A!).
+    rest3_new_db = Path(d1_backup.restore_backup(b3_new, tmp_path / "restore-case3-new")["path"])
+    rest3_new = _read_normal_app_snapshot(rest3_new_db)
+    assert rest3_new == snap3_b
+    assert set(rest3_new.keys()) == {t3_b["travel_id"]}
+    assert t3_a["travel_id"] not in rest3_new
+    assert (
+        rest3_new[t3_b["travel_id"]]["branches"][t3_b["branch_id"]]["versions"]
+        == (t3_b["versions"])
+    )
+    assert rest3_new[t3_b["travel_id"]]["branches"][t3_b["branch_id"]]["total_cents"] == 14250
+
+    # Restore old preserved backup -> still exact Trip A ID, versions, and 86.35 CNY!
+    rest3_old_db = Path(d1_backup.restore_backup(b3_old, tmp_path / "restore-case3-old")["path"])
+    rest3_old = _read_normal_app_snapshot(rest3_old_db)
+    assert t3_a["travel_id"] in rest3_old and t3_b["travel_id"] not in rest3_old
+    assert (
+        rest3_old[t3_a["travel_id"]]["branches"][t3_a["main_branch_id"]]["versions"]
+        == (t3_a["main_versions"])
+    )
+    assert rest3_old[t3_a["travel_id"]]["branches"][t3_a["main_branch_id"]]["total_cents"] == 8635
+
+    # --- Case 4: 无法确认时保持未启用 (content verification error leaves DB unenabled) ---
+    db4 = tmp_path / "case4-unverifiable" / "travel.sqlite"
+    db4.parent.mkdir(mode=0o700)
+    _create_fictional_multi_trip_db(db4)
+    with (
+        patch(
+            "desktop.sync_database._committed_content_sha256",
+            side_effect=sqlite3.DatabaseError("simulated content verification failure"),
+        ),
+        pytest.raises(ValueError, match="sync_pre_enable_backup_failed"),
+    ):
+        enable_source_sync(db4)
+    assert inspect_sync_database(db4)["status"] == "unenabled"
