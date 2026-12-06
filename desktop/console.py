@@ -40,7 +40,7 @@ from desktop.runtime import (
     recover as recover_runtime,
 )
 
-CONSOLE_VERSION = 13
+CONSOLE_VERSION = 15
 ASSETS = Path(__file__).with_name("ui")
 _LAUNCHED = []
 
@@ -243,7 +243,11 @@ class Console:
         data["runtime_unverified"] = bool(
             self.state_error or (active and not data["runtime"] and unconfirmed(active))
         )
-        data["sync"] = self.sync.snapshot()
+        data["sync"] = self.sync.snapshot(
+            data["runtime"],
+            runtime_unverified=data["runtime_unverified"],
+            state_error=data["state_error"],
+        )
         return data
 
     def inspect(self, payload):
@@ -389,6 +393,9 @@ class Console:
             "sync-stop",
             "sync-open-pairing",
             "sync-select-target",
+            "sync-preview-source",
+            "sync-enable-source",
+            "sync-switch-source",
             "sync-approve",
             "sync-reject",
             "sync-authorize",
@@ -457,6 +464,33 @@ class Console:
                         travel_id=payload.get("travel_id"),
                         branch_id=payload.get("branch_id"),
                     )
+                elif action in ("sync-preview-source", "sync-enable-source"):
+                    with self.lock:
+                        cur_active = self.active
+                        cur_state_error = self.state_error
+                    rt = current(cur_active) if cur_active else None
+                    rt_unverified = bool(
+                        cur_state_error or (cur_active and not rt and unconfirmed(cur_active))
+                    )
+                    if action == "sync-preview-source":
+                        self.sync.preview_source_sync(
+                            runtime=rt,
+                            runtime_unverified=rt_unverified,
+                            state_error=cur_state_error,
+                            travel_id=payload.get("travel_id"),
+                            branch_id=payload.get("branch_id"),
+                            backup_dir=payload.get("backup_dir", ""),
+                        )
+                    else:
+                        self.sync.enable_runtime_source(
+                            runtime=rt,
+                            runtime_unverified=rt_unverified,
+                            state_error=cur_state_error,
+                            confirmation=payload.get("confirmation"),
+                            allow_restored_copy=payload.get("allow_restored_copy", False),
+                        )
+                elif action == "sync-switch-source":
+                    self.sync.switch_source_mode(source_mode=payload.get("source_mode"))
                 elif action == "sync-approve":
                     self.sync.approve(
                         request_id=payload.get("request_id"),
