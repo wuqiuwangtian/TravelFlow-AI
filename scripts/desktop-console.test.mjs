@@ -836,3 +836,276 @@ test('management UI opens isolated sync trip/branch via application-qa and prese
   assert.equal(node('sync-open-trip').hidden, true);
   assert.equal(node('sync-app-notice').className, 'sync-warn');
 });
+
+test('management UI distinguishes offline-deliverable vs revoked-undeliverable vs unknown-origin corrections and blocks source reuse', async () => {
+  const makeEl = (tag) => {
+    const listeners = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      className: '',
+      _text: '',
+      get textContent() { return this._text; },
+      set textContent(v) { this._text = String(v); if (this._text === '') this.children = []; },
+      value: '',
+      checked: false,
+      disabled: false,
+      hidden: false,
+      type: '',
+      dataset: {},
+      children: [],
+      appendChild(child) { this.children.push(child); return child; },
+      addEventListener(name, cb) { listeners.set(name, cb); },
+      focus() {},
+      click() { listeners.get('click')?.(); },
+    };
+  };
+  const nodes = new Map();
+  const node = (id) => {
+    if (!nodes.has(id)) nodes.set(id, makeEl('div'));
+    return nodes.get(id);
+  };
+  const findAll = (root, pred, acc = []) => {
+    if (pred(root)) acc.push(root);
+    for (const c of root.children || []) findAll(c, pred, acc);
+    return acc;
+  };
+  const textTree = (root) => [root.textContent, ...(root.children || []).map(textTree)].join(' ');
+
+  const fixture = {
+    mode: 'wsl',
+    preferences: {},
+    runtime: null,
+    sync: {
+      running: true,
+      windows_native: false,
+      backend_python_ready: true,
+      bind_candidates: ['127.0.0.1'],
+      config: { bind_host: '127.0.0.1', port: 18443, san_ips: [] },
+      lan_host: '127.0.0.1',
+      lan_port: 18443,
+      cert_sha256: 'd'.repeat(64),
+      exchange_enabled: true,
+      pairing: null,
+      pairing_json: null,
+      pending_requests: [],
+      devices: [
+        { device_id: 'dev-revoked-a', device_name: '旧手机 A', status: 'revoked', paired_at: '2026-12-06T01:00:00+00:00', revoked_at: '2026-12-06T02:00:00+00:00' },
+        { device_id: 'dev-offline-b', device_name: '离线手机 B', status: 'active', paired_at: '2026-12-06T01:10:00+00:00', revoked_at: null },
+        { device_id: 'dev-new-c', device_name: '新配对手机 C', status: 'active', paired_at: '2026-12-06T03:00:00+00:00', revoked_at: null },
+      ],
+      exchange_grants: [
+        {
+          paired_device_id: 'dev-offline-b',
+          dataset_id: 'ds-item12',
+          source_device_id: 'biz-b',
+          travel_id: 'trip-1',
+          branch_id: 'br-1',
+          travel_title: '虚构苏州两日游',
+          branch_title: '主方案',
+          can_write: 1,
+          can_lookup_receipt: 1,
+          can_read_expense_snapshot: 0,
+          can_read_itinerary_snapshot: 0,
+          granted_at: '2026-12-06T01:11:00+00:00',
+        },
+      ],
+      exchange_grant_history: [
+        {
+          id: 1,
+          paired_device_id: 'dev-revoked-a',
+          device_name: '旧手机 A',
+          dataset_id: 'ds-item12',
+          source_device_id: 'biz-a',
+          travel_id: 'trip-1',
+          branch_id: 'br-1',
+          travel_title: '虚构苏州两日游',
+          branch_title: '主方案',
+          granted_at: '2026-12-06T01:01:00+00:00',
+          ended_at: '2026-12-06T02:00:00+00:00',
+          end_reason: 'revoked',
+        },
+      ],
+      observed_source_devices: {},
+      outbound_corrections: {
+        summary: {
+          total: 5,
+          pending_total: 4,
+          deliverable: 1,
+          deliverable_unsent: 1,
+          deliverable_verification_pending: 0,
+          undeliverable_revoked: 2,
+          undeliverable_revoked_before: 1,
+          undeliverable_revoked_after: 1,
+          undeliverable_ungranted: 0,
+          unknown_origin: 1,
+          confirmed: 1,
+        },
+        items: [
+          {
+            operation_id: 'op-confirmed-a',
+            entity_id: 'exp-a',
+            expense_title: '茶馆',
+            amount_cents: 1900,
+            expected_revision_id: 'v1',
+            source_revision_id: 'v2',
+            delivery_state: 'confirmed',
+            classification: 'confirmed',
+            deliverable: false,
+            reason: 'confirmed',
+            queued_timing: null,
+            owner_source_device_id: 'biz-a',
+            target_device_id: 'dev-revoked-a',
+            target_device_name: '旧手机 A',
+            target_device_status: 'revoked',
+            confirmed_mobile_revision_id: 'm-rev-1',
+            confirmed_at: '2026-12-06T01:20:00+00:00',
+          },
+          {
+            operation_id: 'op-rev-before',
+            entity_id: 'exp-a',
+            expense_title: '茶馆',
+            amount_cents: 2150,
+            expected_revision_id: 'v2',
+            source_revision_id: 'v3',
+            delivery_state: 'unsent',
+            classification: 'undeliverable_revoked',
+            deliverable: false,
+            reason: 'device_revoked',
+            queued_timing: 'before_revoke',
+            owner_source_device_id: 'biz-a',
+            target_device_id: 'dev-revoked-a',
+            target_device_name: '旧手机 A',
+            target_device_status: 'revoked',
+            revoked_at: '2026-12-06T02:00:00+00:00',
+          },
+          {
+            operation_id: 'op-offline-b',
+            entity_id: 'exp-b',
+            expense_title: '园林门票',
+            amount_cents: 3350,
+            expected_revision_id: 'v4',
+            source_revision_id: 'v5',
+            delivery_state: 'unsent',
+            classification: 'deliverable',
+            deliverable: true,
+            reason: 'device_authorized_offline_or_pending',
+            queued_timing: null,
+            owner_source_device_id: 'biz-b',
+            target_device_id: 'dev-offline-b',
+            target_device_name: '离线手机 B',
+            target_device_status: 'active',
+          },
+          {
+            operation_id: 'op-rev-after',
+            entity_id: 'exp-a',
+            expense_title: '茶馆',
+            amount_cents: 2580,
+            expected_revision_id: 'v5',
+            source_revision_id: 'v6',
+            delivery_state: 'unsent',
+            classification: 'undeliverable_revoked',
+            deliverable: false,
+            reason: 'device_revoked',
+            queued_timing: 'after_revoke',
+            owner_source_device_id: 'biz-a',
+            target_device_id: 'dev-revoked-a',
+            target_device_name: '旧手机 A',
+            target_device_status: 'revoked',
+            revoked_at: '2026-12-06T02:00:00+00:00',
+          },
+          {
+            operation_id: 'op-legacy-unknown',
+            entity_id: 'exp-legacy',
+            expense_title: '旧消费',
+            amount_cents: 999,
+            expected_revision_id: 'v0',
+            source_revision_id: 'v1',
+            delivery_state: 'unsent',
+            classification: 'unknown_origin',
+            deliverable: false,
+            reason: 'origin_unverifiable',
+            queued_timing: null,
+            owner_source_device_id: null,
+          },
+        ],
+      },
+      trip: {
+        title: '虚构苏州两日游',
+        branch_title: '主方案',
+        dataset_id: 'ds-item12',
+        travel_id: 'trip-1',
+        branch_id: 'br-1',
+        head_revision_id: 'v6',
+        expense_count: 3,
+        paid_cents: 10930,
+        pending_outbound_count: 4,
+        confirmed_outbound_count: 1,
+        deliverable_outbound_count: 1,
+        revoked_outbound_count: 2,
+        ungranted_outbound_count: 0,
+        unknown_origin_outbound_count: 1,
+        default_source_devices: [],
+        receipt_source_devices: ['biz-a', 'biz-b', 'biz-c-fresh'],
+      },
+    },
+  };
+
+  const context = vm.createContext({
+    document: {
+      getElementById: node,
+      querySelectorAll: () => [],
+      createElement: makeEl,
+      createTextNode: (text) => ({ nodeType: 3, textContent: text, children: [] }),
+      documentElement: { dataset: {} },
+      visibilityState: 'visible',
+      addEventListener() {},
+    },
+    window: { confirm: () => true, addEventListener() {} },
+    location: { hash: '#fixture' },
+    history: { replaceState() {} },
+    sessionStorage: { setItem() {} },
+    fetch: () => Promise.resolve(response(fixture)),
+    AbortController,
+    setInterval() {},
+    setTimeout: () => Symbol(),
+    clearTimeout() {},
+  });
+  vm.runInContext(source, context);
+  await tick();
+  await vm.runInContext('refresh()', context);
+
+  // 1. sync-ledger & sync-outbox-summary explicitly separate offline-deliverable vs revoked vs unknown.
+  assert.match(node('sync-ledger').textContent, /离线可发 1 \/ 已撤权无法投递 2 \/ 归属不明 1 \/ 已确认 1/);
+  assert.match(node('sync-outbox-summary').textContent, /手机离线可发（恢复连接后可发送） 1 条/);
+  assert.match(node('sync-outbox-summary').textContent, /设备已撤权无法投递 2 条/);
+  assert.match(node('sync-outbox-summary').textContent, /旧记录归属不明（已保留） 1 条/);
+  assert.match(node('sync-outbox-summary').textContent, /已确认历史 1 条/);
+
+  // 2. Outbox cards distinguish each classification cleanly.
+  const outboxCards = findAll(node('sync-outbox-list'), (n) => Boolean(n.dataset?.operationId));
+  assert.equal(outboxCards.length, 5);
+  const byOp = new Map(outboxCards.map((c) => [c.dataset.operationId, c]));
+  assert.equal(byOp.get('op-offline-b').dataset.classification, 'deliverable');
+  assert.match(textTree(byOp.get('op-offline-b')), /手机暂时离线 · 恢复连接后可发送/);
+  assert.equal(byOp.get('op-rev-before').dataset.classification, 'undeliverable_revoked');
+  assert.match(textTree(byOp.get('op-rev-before')), /设备已撤权 · 无法投递（撤权前已排队更正）/);
+  assert.equal(byOp.get('op-rev-after').dataset.classification, 'undeliverable_revoked');
+  assert.match(textTree(byOp.get('op-rev-after')), /设备已撤权 · 无法投递（撤权后桌面新增更正）/);
+  assert.equal(byOp.get('op-legacy-unknown').dataset.classification, 'unknown_origin');
+  assert.match(textTree(byOp.get('op-legacy-unknown')), /旧记录归属不明 · 暂无法投递/);
+  assert.equal(byOp.get('op-confirmed-a').dataset.classification, 'confirmed');
+  assert.match(textTree(byOp.get('op-confirmed-a')), /已确认送达（历史保留）/);
+
+  // 3. Revoked device card shows prior mapping and undeliverable count.
+  const devCards = findAll(node('sync-devices-list'), (n) => Boolean(n.dataset?.deviceId));
+  const revCard = devCards.find((c) => c.dataset.deviceId === 'dev-revoked-a');
+  assert.match(textTree(revCard), /撤销前授权映射.*biz-a/);
+  assert.match(textTree(revCard), /2 条关联桌面更正无法投递/);
+
+  // 4. Newly paired Device C NEVER gets clickable fill buttons for revoked biz-a or active biz-b,
+  //    while still allowing unowned biz-c-fresh.
+  const newCard = devCards.find((c) => c.dataset.deviceId === 'dev-new-c');
+  const fillBtns = findAll(newCard, (n) => Boolean(n.dataset?.fillSource));
+  assert.deepEqual(fillBtns.map((b) => b.dataset.fillSource), ['biz-c-fresh']);
+  assert.match(textTree(newCard), /不可复用于新设备/);
+});

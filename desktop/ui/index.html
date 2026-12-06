@@ -32,5 +32,6 @@
 <div id="sync-pairing-box" class="sync-panel" hidden><h3>手机可直接使用的配对资料</h3><p class="hint">仅通过可信带外方式（本机屏幕或复制）交给手机，不含任何本机控制令牌。</p><dl><dt>配对目标</dt><dd id="sync-pair-target"></dd><dt>地址与端口</dt><dd id="sync-pair-endpoint" class="mono"></dd><dt>6 位配对码</dt><dd id="sync-pair-code" class="sas-code"></dd><dt>配对会话</dt><dd id="sync-pair-session" class="mono"></dd><dt>证书指纹</dt><dd id="sync-pair-cert" class="mono"></dd><dt>有效期至</dt><dd id="sync-pair-expires"></dd></dl><label class="sync-json-label">完整配对资料 JSON（手机直接读取）<textarea id="sync-pairing-json" class="mono" rows="7" readonly></textarea></label><div class="actions"><button id="sync-copy-pairing" class="secondary" type="button">复制配对资料</button><span id="sync-copy-status" class="hint" role="status"></span></div></div>
 <div class="sync-panel"><h3>待核对的配对请求</h3><p id="sync-pending-empty" class="hint">暂无待核对配对请求。</p><div id="sync-pending-list" class="sync-list"></div></div>
 <div class="sync-panel"><h3>已配对设备与旅行授权</h3><p id="sync-devices-empty" class="hint">暂无已配对设备。</p><div id="sync-devices-list" class="sync-list"></div></div>
+<div class="sync-panel" id="sync-outbox-panel"><h3>桌面更正队列与投递状态</h3><p id="sync-outbox-summary" class="hint">当前目标分支暂无桌面更正记录。</p><div id="sync-outbox-list" class="sync-list"></div></div>
 </section>
 </main></body></html>

@@ -41,6 +41,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from desktop.outbound_status import classify_outbound_corrections
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FICTIONAL_EXPECTED_JSON = REPO_ROOT / "desktop" / "tests" / "fixtures" / "d1" / "expected.json"
 PROTOCOL_VERSION = "travelflow-lan-pairing/0-draft"
@@ -78,6 +80,20 @@ CREATE TABLE IF NOT EXISTS device_exchange_grants (
     can_read_itinerary_snapshot INTEGER NOT NULL DEFAULT 0,
     grant_version TEXT NOT NULL DEFAULT '',
     granted_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS device_exchange_grant_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    paired_device_id TEXT NOT NULL,
+    device_name TEXT NOT NULL DEFAULT '',
+    dataset_id TEXT NOT NULL,
+    source_device_id TEXT NOT NULL,
+    travel_id TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
+    grant_version TEXT NOT NULL DEFAULT '',
+    granted_at TEXT NOT NULL,
+    ended_at TEXT NOT NULL,
+    end_reason TEXT NOT NULL CHECK (end_reason IN ('revoked', 'repaired', 'rebound'))
 );
 """
 
@@ -266,10 +282,50 @@ class PairingStore:
             )
         return f"gv-{epoch_token}-{next_seq}"
 
+    @staticmethod
+    def _archive_device_grant(
+        db: sqlite3.Connection,
+        paired_device_id: str,
+        *,
+        ended_at: str,
+        end_reason: str,
+    ) -> None:
+        """Archive the active grant row (if any) into device_exchange_grant_history."""
+        row = db.execute(
+            "SELECT g.paired_device_id, COALESCE(d.device_name, '') AS device_name, "
+            "       g.dataset_id, g.source_device_id, g.travel_id, g.branch_id, "
+            "       g.grant_version, g.granted_at "
+            "FROM device_exchange_grants g "
+            "LEFT JOIN paired_devices d ON d.device_id = g.paired_device_id "
+            "WHERE g.paired_device_id = ?",
+            (paired_device_id,),
+        ).fetchone()
+        if row is None:
+            return
+        db.execute(
+            "INSERT INTO device_exchange_grant_history("
+            "paired_device_id, device_name, dataset_id, source_device_id, "
+            "travel_id, branch_id, grant_version, granted_at, ended_at, end_reason"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                str(row[0]),
+                str(row[1]),
+                str(row[2]),
+                str(row[3]),
+                str(row[4]),
+                str(row[5]),
+                str(row[6]),
+                str(row[7]),
+                ended_at,
+                end_reason,
+            ),
+        )
+
     def save_paired_device(self, device_id: str, device_name: str, token_sha256: str) -> None:
         now = datetime.now(UTC).isoformat()
         with closing(sqlite3.connect(self.db_path, isolation_level=None)) as db:
             db.execute("BEGIN IMMEDIATE")
+            self._archive_device_grant(db, device_id, ended_at=now, end_reason="repaired")
             db.execute(
                 "INSERT INTO paired_devices(device_id, device_name, token_sha256, status, "
                 "paired_at, revoked_at) VALUES (?, ?, ?, 'active', ?, NULL) "
@@ -292,6 +348,8 @@ class PairingStore:
                 "WHERE device_id = ? AND status = 'active'",
                 (now, device_id),
             )
+            if cur.rowcount > 0:
+                self._archive_device_grant(db, device_id, ended_at=now, end_reason="revoked")
             db.execute(
                 "DELETE FROM device_exchange_grants WHERE paired_device_id = ?", (device_id,)
             )
@@ -349,6 +407,34 @@ class PairingStore:
             if dev is None or dev["status"] != "active":
                 db.execute("ROLLBACK")
                 return None
+            # Reject binding a business source_device_id that belongs to a different active or
+            # previously revoked paired device so newly paired devices never inherit old patches.
+            conflict_active = db.execute(
+                "SELECT paired_device_id FROM device_exchange_grants "
+                "WHERE dataset_id = ? AND source_device_id = ? AND paired_device_id != ? LIMIT 1",
+                (dataset_id, source_device_id, paired_device_id),
+            ).fetchone()
+            conflict_hist = db.execute(
+                "SELECT paired_device_id FROM device_exchange_grant_history "
+                "WHERE dataset_id = ? AND source_device_id = ? AND paired_device_id != ? LIMIT 1",
+                (dataset_id, source_device_id, paired_device_id),
+            ).fetchone()
+            if conflict_active is not None or conflict_hist is not None:
+                db.execute("ROLLBACK")
+                raise SourceDeviceAlreadyBoundError("source_device_already_bound")
+
+            prior = db.execute(
+                "SELECT dataset_id, source_device_id, travel_id, branch_id "
+                "FROM device_exchange_grants WHERE paired_device_id = ?",
+                (paired_device_id,),
+            ).fetchone()
+            if prior is not None and (
+                str(prior["dataset_id"]) != dataset_id
+                or str(prior["source_device_id"]) != source_device_id
+                or str(prior["travel_id"]) != travel_id
+                or str(prior["branch_id"]) != branch_id
+            ):
+                self._archive_device_grant(db, paired_device_id, ended_at=now, end_reason="rebound")
             grant_version = self._allocate_next_grant_version(db, paired_device_id)
             db.execute(
                 "INSERT INTO device_exchange_grants("
@@ -475,6 +561,20 @@ class PairingStore:
                 "SELECT * FROM device_exchange_grants ORDER BY granted_at, paired_device_id"
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def list_exchange_grant_history(self) -> list[dict[str, Any]]:
+        with closing(sqlite3.connect(self.db_path)) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute(
+                "SELECT id, paired_device_id, device_name, dataset_id, source_device_id, "
+                "       travel_id, branch_id, grant_version, granted_at, ended_at, end_reason "
+                "FROM device_exchange_grant_history ORDER BY ended_at, id"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
+class SourceDeviceAlreadyBoundError(ValueError):
+    """Raised when a different paired device tries to claim an existing/revoked source ID."""
 
 
 class _DropReplyAfterCommit(Exception):
@@ -2155,6 +2255,20 @@ def _make_control_handler(
             if not self._check_auth():
                 return
             if self.path == "/control/status":
+                devices = coordinator.store.list_devices()
+                grants = coordinator.store.list_exchange_grants()
+                grant_history = coordinator.store.list_exchange_grant_history()
+                outbound_corrections = (
+                    classify_outbound_corrections(
+                        exchange_bridge.trip_db,
+                        devices=devices,
+                        exchange_grants=grants,
+                        grant_history=grant_history,
+                        dataset_id=exchange_bridge.dataset_id,
+                    )
+                    if exchange_bridge is not None
+                    else None
+                )
                 _send_json(
                     self,
                     200,
@@ -2170,9 +2284,11 @@ def _make_control_handler(
                             exchange_bridge.database_kind if exchange_bridge is not None else None
                         ),
                         "pending_requests": coordinator.list_pending_requests(),
-                        "devices": coordinator.store.list_devices(),
-                        "exchange_grants": coordinator.store.list_exchange_grants(),
+                        "devices": devices,
+                        "exchange_grants": grants,
+                        "exchange_grant_history": grant_history,
                         "observed_source_devices": coordinator.list_observed_source_devices(),
+                        "outbound_corrections": outbound_corrections,
                     },
                 )
                 return
@@ -2216,6 +2332,13 @@ def _make_control_handler(
                     revoked = coordinator.revoke_device(device_id)
                 except DeviceExchangeBusy:
                     _send_json(self, 503, {"ok": False, "error": "device_exchange_busy"})
+                    return
+                except SourceDeviceAlreadyBoundError:
+                    _send_json(
+                        self,
+                        409,
+                        {"ok": False, "error": "source_device_already_bound"},
+                    )
                     return
                 _send_json(
                     self,
@@ -2269,6 +2392,13 @@ def _make_control_handler(
                 except DeviceExchangeBusy:
                     _send_json(self, 503, {"ok": False, "error": "device_exchange_busy"})
                     return
+                except SourceDeviceAlreadyBoundError:
+                    _send_json(
+                        self,
+                        409,
+                        {"ok": False, "error": "source_device_already_bound"},
+                    )
+                    return
                 if grant is None:
                     _send_json(self, 404, {"ok": False, "error": "active_device_not_found"})
                     return
@@ -2289,6 +2419,13 @@ def _make_control_handler(
                 except DeviceExchangeBusy:
                     _send_json(self, 503, {"ok": False, "error": "device_exchange_busy"})
                     return
+                except SourceDeviceAlreadyBoundError:
+                    _send_json(
+                        self,
+                        409,
+                        {"ok": False, "error": "source_device_already_bound"},
+                    )
+                    return
                 if grant is None:
                     _send_json(self, 404, {"ok": False, "error": "exchange_grant_not_found"})
                     return
@@ -2308,6 +2445,13 @@ def _make_control_handler(
                     grant = coordinator.set_itinerary_snapshot_permission(device_id, allow=allow)
                 except DeviceExchangeBusy:
                     _send_json(self, 503, {"ok": False, "error": "device_exchange_busy"})
+                    return
+                except SourceDeviceAlreadyBoundError:
+                    _send_json(
+                        self,
+                        409,
+                        {"ok": False, "error": "source_device_already_bound"},
+                    )
                     return
                 if grant is None:
                     _send_json(self, 404, {"ok": False, "error": "exchange_grant_not_found"})
