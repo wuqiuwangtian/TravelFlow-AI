@@ -11,9 +11,12 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 from backend.scripts.handoff_database import (
     HANDOFF_APPLICATION_ID,
@@ -360,6 +363,213 @@ class SyncDatabaseIdentityTests(unittest.TestCase):
         self.assertTrue(out["ok"])
         self.assertEqual(out["dataset_id"], ds_id)
         self.assertEqual(len(out["trips"]), 1)
+
+    def test_first_enable_write_failures_allow_safe_retry_but_post_active_loss_fails_closed(
+        self,
+    ) -> None:
+        # 1. Simulated os.replace failure after Phase 1 `pending` commit.
+        with (
+            patch("desktop.sync_database.os.replace", side_effect=OSError("disk full")),
+            self.assertRaises(OSError),
+        ):
+            enable_source_sync(self.source_db)
+
+        sidecar = sync_identity_sidecar_path(self.source_db)
+        self.assertFalse(sidecar.exists())
+        incomplete = inspect_sync_database(self.source_db)
+        self.assertEqual(incomplete["status"], "enable_incomplete")
+        self.assertFalse(incomplete["enabled"])
+        pending_ds = incomplete["pending_dataset_id"]
+        self.assertTrue(isinstance(pending_ds, str) and pending_ds.startswith("ds-"))
+        with self.assertRaisesRegex(ValueError, "sync_not_enabled"):
+            validate_sync_database(self.source_db, allow_source=True)
+
+        # 2. Retry after transient failure succeeds and preserves the pending dataset_id.
+        retried = enable_source_sync(self.source_db)
+        self.assertEqual(retried["status"], "enabled")
+        self.assertEqual(retried["dataset_id"], pending_ds)
+        self.assertTrue(sidecar.is_file())
+        self.assertEqual(
+            validate_sync_database(self.source_db, allow_source=True).dataset_id, pending_ds
+        )
+
+        # 3. Once activation succeeded (`active`), losing the sidecar MUST reject access and retry!
+        sidecar.unlink()
+        self.assertEqual(inspect_sync_database(self.source_db)["status"], "identity_mismatch")
+        with self.assertRaisesRegex(ValueError, "sync_identity_mismatch"):
+            validate_sync_database(self.source_db, allow_source=True)
+        with self.assertRaisesRegex(ValueError, "sync_identity_mismatch"):
+            enable_source_sync(self.source_db)
+
+        # 4. Also verify a second DB failing inside _stage_sidecar_file retries cleanly.
+        db2 = self.root / "source-stage-fail" / "travel.sqlite"
+        _unpack_normal_app_fixture(db2)
+        with (
+            patch("desktop.sync_database._stage_sidecar_file", side_effect=OSError("write err")),
+            self.assertRaises(OSError),
+        ):
+            enable_source_sync(db2)
+        self.assertEqual(inspect_sync_database(db2)["status"], "enable_incomplete")
+        with self.assertRaisesRegex(ValueError, "sync_not_enabled"):
+            validate_sync_database(db2, allow_source=True)
+        recovered = enable_source_sync(db2)
+        self.assertEqual(recovered["status"], "enabled")
+        self.assertEqual(
+            validate_sync_database(db2, allow_source=True).dataset_id, recovered["dataset_id"]
+        )
+
+    def test_first_enable_process_exit_before_sidecar_and_before_active_recovers_cleanly(
+        self,
+    ) -> None:
+        env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+
+        # Case A: Subprocess exits abruptly right BEFORE os.replace (after Phase 1 `pending`).
+        db_a = self.root / "crash-before-replace" / "travel.sqlite"
+        _unpack_normal_app_fixture(db_a)
+        crash_a = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "from unittest.mock import patch\n"
+            "import desktop.sync_database as sd\n"
+            "def boom(src, dst):\n"
+            "    os._exit(77)\n"
+            "with patch.object(sd.os, 'replace', side_effect=boom):\n"
+            "    sd.enable_source_sync(Path(sys.argv[1]))\n"
+        )
+        proc_a = subprocess.run(
+            [sys.executable, "-c", crash_a, str(db_a)],
+            cwd=REPO_ROOT,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc_a.returncode, 77)
+        info_a = inspect_sync_database(db_a)
+        self.assertEqual(info_a["status"], "enable_incomplete")
+        with self.assertRaisesRegex(ValueError, "sync_not_enabled"):
+            validate_sync_database(db_a, allow_source=True)
+        done_a = enable_source_sync(db_a)
+        self.assertEqual(done_a["status"], "enabled")
+        self.assertEqual(done_a["dataset_id"], info_a["pending_dataset_id"])
+
+        # Case B: Subprocess exits abruptly AFTER sidecar os.replace, BEFORE Phase 3 `active`.
+        db_b = self.root / "crash-before-active" / "travel.sqlite"
+        _unpack_normal_app_fixture(db_b)
+        crash_b = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "from unittest.mock import patch\n"
+            "import desktop.sync_database as sd\n"
+            "orig_replace = os.replace\n"
+            "def replace_then_exit(src, dst):\n"
+            "    orig_replace(src, dst)\n"
+            "    os._exit(78)\n"
+            "with patch.object(sd.os, 'replace', side_effect=replace_then_exit):\n"
+            "    sd.enable_source_sync(Path(sys.argv[1]))\n"
+        )
+        proc_b = subprocess.run(
+            [sys.executable, "-c", crash_b, str(db_b)],
+            cwd=REPO_ROOT,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc_b.returncode, 78)
+        self.assertTrue(sync_identity_sidecar_path(db_b).is_file())
+        sidecar_ds = json.loads(sync_identity_sidecar_path(db_b).read_text(encoding="utf-8"))[
+            "dataset_id"
+        ]
+        self.assertEqual(inspect_sync_database(db_b)["status"], "enable_incomplete")
+        with self.assertRaisesRegex(ValueError, "sync_not_enabled"):
+            validate_sync_database(db_b, allow_source=True)
+        done_b = enable_source_sync(db_b)
+        self.assertEqual(done_b["status"], "enabled")
+        self.assertEqual(done_b["dataset_id"], sidecar_ds)
+
+        # Once active, deleting the sidecar MUST fail closed!
+        sync_identity_sidecar_path(db_b).unlink()
+        with self.assertRaisesRegex(ValueError, "sync_identity_mismatch"):
+            validate_sync_database(db_b, allow_source=True)
+
+    def test_restored_copy_failed_enable_retries_only_with_explicit_confirm(self) -> None:
+        src = enable_source_sync(self.source_db)
+        pkg = self.root / "backup-copy-retry"
+        d1_backup.create_backup(self.source_db, pkg)
+        copy_db = Path(d1_backup.restore_backup(pkg, self.root / "copy-retry")["path"])
+
+        with (
+            patch("desktop.sync_database.os.replace", side_effect=OSError("disk full")),
+            self.assertRaises(OSError),
+        ):
+            enable_source_sync(copy_db, allow_restored_copy=True)
+
+        self.assertEqual(inspect_sync_database(copy_db)["status"], "enable_incomplete")
+        with self.assertRaisesRegex(ValueError, "sync_restored_copy_not_enabled"):
+            validate_sync_database(copy_db, allow_source=True)
+        with self.assertRaisesRegex(ValueError, "sync_restored_copy_requires_explicit_confirm"):
+            enable_source_sync(copy_db, allow_restored_copy=False)
+
+        recovered = enable_source_sync(copy_db, allow_restored_copy=True)
+        self.assertEqual(recovered["status"], "enabled")
+        self.assertEqual(recovered["kind"], "restored_copy")
+        self.assertNotEqual(recovered["dataset_id"], src["dataset_id"])
+        self.assertEqual(recovered["copied_from_dataset_id"], src["dataset_id"])
+
+    def test_concurrent_enable_and_concurrent_retry_converge_to_single_identity(self) -> None:
+        # 1. Six concurrent threads enabling a fresh DB simultaneously.
+        fresh_db = self.root / "concurrent-threads" / "travel.sqlite"
+        _unpack_normal_app_fixture(fresh_db)
+        barrier = threading.Barrier(6)
+
+        def _worker() -> dict:
+            barrier.wait(timeout=10.0)
+            return enable_source_sync(fresh_db)
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(lambda _: _worker(), range(6)))
+
+        dataset_ids = {r["dataset_id"] for r in results}
+        self.assertEqual(len(dataset_ids), 1)
+        self.assertEqual(sum(1 for r in results if r["created"]), 1)
+        self.assertEqual(sum(1 for r in results if r["reused"]), 5)
+
+        # 2. Four concurrent OS subprocesses retrying simultaneously right after a failed enable!
+        retry_db = self.root / "concurrent-procs" / "travel.sqlite"
+        _unpack_normal_app_fixture(retry_db)
+        with (
+            patch("desktop.sync_database.os.replace", side_effect=OSError("simulated failure")),
+            self.assertRaises(OSError),
+        ):
+            enable_source_sync(retry_db)
+        pending_ds = inspect_sync_database(retry_db)["pending_dataset_id"]
+
+        env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
+        procs = [
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "desktop.sync_database",
+                    "enable",
+                    "--database",
+                    str(retry_db),
+                ],
+                cwd=REPO_ROOT,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for _ in range(4)
+        ]
+        outputs = []
+        for proc in procs:
+            out, err = proc.communicate(timeout=20.0)
+            self.assertEqual(proc.returncode, 0, f"stderr={err!r} stdout={out!r}")
+            parsed = json.loads(out)
+            self.assertTrue(parsed["ok"])
+            outputs.append(parsed["dataset_id"])
+
+        self.assertEqual(set(outputs), {pending_ds})
+        self.assertEqual(validate_sync_database(retry_db, allow_source=True).dataset_id, pending_ds)
 
 
 if __name__ == "__main__":

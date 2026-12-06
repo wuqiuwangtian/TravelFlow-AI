@@ -30,6 +30,7 @@ import sys
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -61,6 +62,7 @@ from desktop.sync_database import (  # noqa: E402
     enable_source_sync,
     inspect_sync_database,
     list_sync_targets,
+    sync_identity_sidecar_path,
     validate_sync_target,
 )
 
@@ -957,3 +959,244 @@ def test_owner_metadata_enforced_for_source_sync_server(tmp_path: Path):
             trip_db=source_db,
             allow_source_sync=True,
         )
+
+
+# ---------------------------------------------------------------------------
+# 4. Crash-recovery retry vs post-active sidecar loss on ForegroundPairingServer
+# ---------------------------------------------------------------------------
+
+
+def test_source_sync_retry_after_first_enable_failure_and_post_active_sidecar_loss(tmp_path: Path):
+    """Failed first enable blocks server until retried; post-active sidecar loss rejects access."""
+    source_db = tmp_path / "retry-e2e" / "travel.sqlite"
+    source_db.parent.mkdir(mode=0o700)
+    _create_multi_trip_normal_app_db(source_db)
+
+    with (
+        patch("desktop.sync_database.os.replace", side_effect=OSError("simulated io error")),
+        pytest.raises(OSError),
+    ):
+        enable_source_sync(source_db)
+
+    with pytest.raises(ValueError, match="sync_not_enabled"):
+        ForegroundPairingServer(
+            state_dir=tmp_path / "state-incomplete",
+            bind_host="127.0.0.1",
+            port=0,
+            trip_db=source_db,
+            allow_source_sync=True,
+        )
+
+    enabled = enable_source_sync(source_db)
+    srv = ForegroundPairingServer(
+        state_dir=tmp_path / "state-active",
+        bind_host="127.0.0.1",
+        port=0,
+        trip_db=source_db,
+        allow_source_sync=True,
+    )
+    srv.start()
+    try:
+        assert srv.exchange_bridge is not None
+        assert srv.exchange_bridge.dataset_id == enabled["dataset_id"]
+    finally:
+        srv.stop()
+
+    # After successful activation, losing the sidecar MUST reject both server startup and retry.
+    sync_identity_sidecar_path(source_db).unlink()
+    with pytest.raises(ValueError, match="sync_identity_mismatch"):
+        ForegroundPairingServer(
+            state_dir=tmp_path / "state-lost-sidecar",
+            bind_host="127.0.0.1",
+            port=0,
+            trip_db=source_db,
+            allow_source_sync=True,
+        )
+    with pytest.raises(ValueError, match="sync_identity_mismatch"):
+        enable_source_sync(source_db)
+
+
+# ---------------------------------------------------------------------------
+# 5. Non-ASCII dataset_id handling on control plane & business endpoints
+# ---------------------------------------------------------------------------
+
+
+def test_non_ascii_dataset_id_control_and_business_responses(tmp_path: Path):
+    """Non-ASCII dataset_ids return clean 400/403/200 JSON responses without TypeError crashes."""
+    # Part A: ASCII source DB receiving non-ASCII dataset_id on control & business planes.
+    source_db = tmp_path / "non-ascii-src" / "travel.sqlite"
+    source_db.parent.mkdir(mode=0o700)
+    state_dir = tmp_path / "non-ascii-state"
+    trips = _create_multi_trip_normal_app_db(source_db)
+    t1 = trips["trip1"]
+    enabled = enable_source_sync(source_db)
+    ds_ascii = enabled["dataset_id"]
+
+    srv = ForegroundPairingServer(
+        state_dir=state_dir,
+        bind_host="127.0.0.1",
+        port=0,
+        trip_db=source_db,
+        allow_source_sync=True,
+    )
+    srv.start()
+    try:
+        mobile = _pair_and_authorize(
+            srv,
+            state_dir=state_dir,
+            device_id="phone-non-ascii",
+            source_device_id="mobile-non-ascii",
+            dataset_id=ds_ascii,
+            travel_id=t1["travel_id"],
+            branch_id=t1["main_branch_id"],
+        )
+        gv1 = mobile["grant_version"]
+
+        # Control plane: mismatched non-ASCII dataset_id returns clean 400 invalid_grant.
+        code, ctrl_resp = _control_call(
+            state_dir,
+            "POST",
+            "/control/devices/bind-exchange",
+            {
+                "device_id": mobile["device_id"],
+                "dataset_id": "数据集-中文-不匹配",
+                "source_device_id": mobile["source_device_id"],
+                "travel_id": t1["travel_id"],
+                "branch_id": t1["main_branch_id"],
+            },
+        )
+        assert code == 400 and ctrl_resp == {"ok": False, "error": "invalid_grant"}
+
+        # Business plane: simulate an existing grant holding a non-ASCII dataset_id in pairing DB
+        # and verify ALL 7 LAN endpoints return clean 403 exchange_not_authorized (no TypeError!).
+        with closing(sqlite3.connect(state_dir / "pairing.sqlite")) as pdb:
+            pdb.execute(
+                "UPDATE device_exchange_grants SET dataset_id = ? WHERE paired_device_id = ?",
+                ("数据集-旧授权-中文", mobile["device_id"]),
+            )
+            pdb.commit()
+
+        probes: list[tuple[str, str, dict[str, Any] | None]] = [
+            ("GET", "/exchange/scope", None),
+            ("GET", "/exchange/expense-snapshot", None),
+            ("GET", "/exchange/itinerary-snapshot", None),
+            (
+                "POST",
+                "/exchange/expense-create",
+                _expense_create_cmd(
+                    dataset_id="数据集-旧授权-中文",
+                    source_device_id=mobile["source_device_id"],
+                    operation_id="op-non-ascii-1",
+                    travel_id=t1["travel_id"],
+                    branch_id=t1["main_branch_id"],
+                    entity_id="exp-non-ascii-1",
+                    expected_revision_id=t1["main_head_id"],
+                    title="非ASCII数据集测试",
+                    amount_cents=1200,
+                ),
+            ),
+            (
+                "POST",
+                "/exchange/receipt-lookup",
+                _receipt_lookup_cmd(
+                    dataset_id="数据集-旧授权-中文",
+                    source_device_id=mobile["source_device_id"],
+                    operation_id="op-non-ascii-1",
+                ),
+            ),
+            ("POST", "/exchange/expense-patch/pull", {}),
+            (
+                "POST",
+                "/exchange/expense-patch/confirm",
+                {
+                    "ok": True,
+                    "state": "committed",
+                    "receipt": {
+                        "operation": {
+                            "dataset_id": "数据集-旧授权-中文",
+                            "source_device_id": "desktop-device-1",
+                            "operation_id": "op-patch-non-ascii",
+                        }
+                    },
+                },
+            ),
+        ]
+        for method, path, body in probes:
+            gv_hdr = gv1 if path != "/exchange/scope" else None
+            code, resp = _mobile_call(
+                srv, mobile, method, path, body=body, grant_version=gv_hdr, include_scope_v2=True
+            )
+            assert code == 403 and resp == {"ok": False, "error": "exchange_not_authorized"}, (
+                path,
+                code,
+                resp,
+            )
+    finally:
+        srv.stop()
+
+    # Part B: Non-ASCII active database dataset_id (matching & mismatching on control + business).
+    non_ascii_ds = "数据集-杭州-中文-1"
+    handoff_dir = tmp_path / "handoff-non-ascii"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(HANDOFF_SCRIPT),
+            "init-trip",
+            "--work-dir",
+            str(handoff_dir),
+            "--dataset-id",
+            non_ascii_ds,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    ctx = json.loads(proc.stdout)
+    h_state = tmp_path / "handoff-non-ascii-state"
+    srv_h = ForegroundPairingServer(
+        state_dir=h_state,
+        bind_host="127.0.0.1",
+        port=0,
+        trip_db=Path(ctx["database"]),
+    )
+    srv_h.start()
+    try:
+        mobile_h = _pair_and_authorize(
+            srv_h,
+            state_dir=h_state,
+            device_id="phone-non-ascii-h",
+            source_device_id="mobile-non-ascii-h",
+            dataset_id=non_ascii_ds,
+            travel_id=ctx["travel_id"],
+            branch_id=ctx["branch_id"],
+        )
+
+        # Control mismatch with both ASCII and another non-ASCII dataset_id returns clean 400.
+        for wrong_ds in ("ascii-wrong-ds", "数据集-北京-错误"):
+            code, bad = _control_call(
+                h_state,
+                "POST",
+                "/control/devices/bind-exchange",
+                {
+                    "device_id": mobile_h["device_id"],
+                    "dataset_id": wrong_ds,
+                    "source_device_id": mobile_h["source_device_id"],
+                    "travel_id": ctx["travel_id"],
+                    "branch_id": ctx["branch_id"],
+                },
+            )
+            assert code == 400 and bad == {"ok": False, "error": "invalid_grant"}
+
+        # Matching non-ASCII dataset_id works cleanly on business endpoints!
+        code, sc = _mobile_call(srv_h, mobile_h, "GET", "/exchange/scope")
+        assert code == 200 and sc["scope"]["dataset_id"] == non_ascii_ds
+        code, snap = _mobile_call(
+            srv_h,
+            mobile_h,
+            "GET",
+            "/exchange/expense-snapshot",
+            grant_version=mobile_h["grant_version"],
+        )
+        assert code == 200 and snap["snapshot"]["dataset_id"] == non_ascii_ds
+    finally:
+        srv_h.stop()

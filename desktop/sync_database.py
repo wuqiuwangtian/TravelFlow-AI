@@ -23,7 +23,10 @@ import os
 import secrets
 import sqlite3
 import tempfile
-from contextlib import closing
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,6 +42,10 @@ from desktop.runtime import ROOT, check_database_owner, mode
 SYNC_IDENTITY_FORMAT = "travelflow-source-sync-identity/1"
 SYNC_IDENTITY_TABLE = "sync_dataset_identity"
 SIDECAR_SUFFIX = ".travelflow-sync-identity.json"
+ENABLE_LOCK_SUFFIX = ".travelflow-sync-enable.lock"
+
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[Path, threading.Lock] = {}
 
 REQUIRED_NORMAL_APP_TABLES = frozenset(
     {
@@ -61,6 +68,8 @@ CREATE TABLE IF NOT EXISTS {SYNC_IDENTITY_TABLE} (
     instance_binding_sha256 TEXT NOT NULL,
     origin_kind TEXT NOT NULL CHECK (origin_kind IN ('source', 'restored_copy')),
     copied_from_dataset_id TEXT,
+    activation_state TEXT NOT NULL DEFAULT 'active'
+        CHECK (activation_state IN ('pending', 'active')),
     enabled_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -81,6 +90,96 @@ class SyncDatabaseIdentity:
 def sync_identity_sidecar_path(db_path: Path) -> Path:
     """Return the adjacent non-SQLite identity sidecar path for ``db_path``."""
     return db_path.with_name(db_path.name + SIDECAR_SUFFIX)
+
+
+def sync_enable_lock_path(db_path: Path) -> Path:
+    """Return the adjacent lock path serializing concurrent sync enablement."""
+    return db_path.with_name(db_path.name + ENABLE_LOCK_SUFFIX)
+
+
+def _safe_str_equal(left: str, right: str) -> bool:
+    return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
+
+
+def _thread_lock_for(lock_path: Path) -> threading.Lock:
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(lock_path)
+        if lock is None:
+            lock = threading.Lock()
+            _THREAD_LOCKS[lock_path] = lock
+        return lock
+
+
+@contextmanager
+def _sync_enable_lock(db_path: Path, *, timeout: float = 15.0) -> Iterator[None]:
+    """Serialize concurrent in-process and cross-process enablement on ``db_path``."""
+    lock_path = sync_enable_lock_path(db_path)
+    if lock_path.is_symlink():
+        raise ValueError("sync_identity_mismatch")
+    tlock = _thread_lock_for(lock_path)
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    if not tlock.acquire(timeout=max(0.1, deadline - time.monotonic())):
+        raise TimeoutError("Timed out waiting for sync enablement thread lock")
+    handle: Any = None
+    try:
+        if lock_path.is_symlink():
+            raise ValueError("sync_identity_mismatch")
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(lock_path, flags, 0o600)
+        try:
+            handle = os.fdopen(fd, "r+b")
+        except BaseException:
+            os.close(fd)
+            raise
+        if os.name == "nt":
+            import msvcrt
+
+            if os.fstat(handle.fileno()).st_size == 0:
+                handle.write(b"0")
+                handle.flush()
+            while True:
+                handle.seek(0)
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            "Timed out waiting for sync enablement file lock"
+                        ) from None
+                    time.sleep(0.01)
+        else:
+            import fcntl
+
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            "Timed out waiting for sync enablement file lock"
+                        ) from None
+                    time.sleep(0.01)
+        _chmod_0600(lock_path)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                with suppress(OSError):
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                with suppress(OSError):
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+    finally:
+        if handle is not None:
+            handle.close()
+        tlock.release()
 
 
 def _chmod_0600(path: Path) -> None:
@@ -226,9 +325,28 @@ def _validate_sidecar_against_row(
     if not isinstance(token, str) or len(token) != 64:
         return "identity_mismatch", "sidecar_token_invalid"
     actual_sha = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    if not hmac.compare_digest(actual_sha, token_sha):
+    if not _safe_str_equal(actual_sha, token_sha):
         return "identity_mismatch", "sidecar_token_mismatch"
     return "enabled", None
+
+
+def _row_activation_state(row: sqlite3.Row) -> str:
+    keys = row.keys()
+    if "activation_state" not in keys:
+        return "active"
+    raw = row["activation_state"]
+    if raw in ("pending", "active"):
+        return str(raw)
+    return "invalid"
+
+
+def _ensure_activation_state_column(db: sqlite3.Connection) -> None:
+    cols = {row[1] for row in db.execute(f"PRAGMA table_info({SYNC_IDENTITY_TABLE})").fetchall()}
+    if cols and "activation_state" not in cols:
+        db.execute(
+            f"ALTER TABLE {SYNC_IDENTITY_TABLE} "
+            "ADD COLUMN activation_state TEXT NOT NULL DEFAULT 'active'"
+        )
 
 
 def inspect_sync_database(db_path: Path) -> dict[str, Any]:
@@ -373,6 +491,41 @@ def inspect_sync_database(db_path: Path) -> dict[str, Any]:
         }
 
     status, reason = _validate_sidecar_against_row(resolved, row, sidecar_data, sidecar_err)
+    activation_state = _row_activation_state(row)
+    if activation_state == "invalid":
+        return {
+            "status": "identity_mismatch",
+            "kind": "identity_mismatch",
+            "enabled": False,
+            "reason": "invalid_activation_state",
+            "database": str(resolved),
+            "dataset_id": None,
+            "copied_from_dataset_id": row["copied_from_dataset_id"],
+            "copied_from_database": str(row["database_path"]),
+        }
+    if status == "restored_copy":
+        return {
+            "status": "restored_copy",
+            "kind": "restored_copy",
+            "enabled": False,
+            "reason": reason,
+            "database": str(resolved),
+            "dataset_id": None,
+            "copied_from_dataset_id": str(row["dataset_id"]),
+            "copied_from_database": str(row["database_path"]),
+        }
+    if activation_state == "pending":
+        return {
+            "status": "enable_incomplete",
+            "kind": str(row["origin_kind"]),
+            "enabled": False,
+            "reason": "sync_enable_incomplete",
+            "database": str(resolved),
+            "dataset_id": None,
+            "pending_dataset_id": str(row["dataset_id"]),
+            "copied_from_dataset_id": row["copied_from_dataset_id"],
+            "copied_from_database": None,
+        }
     if status == "enabled":
         return {
             "status": "enabled",
@@ -385,17 +538,6 @@ def inspect_sync_database(db_path: Path) -> dict[str, Any]:
             "copied_from_database": None,
             "enabled_at": str(row["enabled_at"]),
             "updated_at": str(row["updated_at"]),
-        }
-    if status == "restored_copy":
-        return {
-            "status": "restored_copy",
-            "kind": "restored_copy",
-            "enabled": False,
-            "reason": reason,
-            "database": str(resolved),
-            "dataset_id": None,
-            "copied_from_dataset_id": str(row["dataset_id"]),
-            "copied_from_database": str(row["database_path"]),
         }
     return {
         "status": "identity_mismatch",
@@ -416,7 +558,8 @@ def validate_sync_database(db_path: Path, *, allow_source: bool = False) -> Sync
     enforces `validate_handoff_database(db_path)` so behavior is 100% preserved.
     When ``allow_source=True`` (explicit internal source-sync entry), accepts either an isolated
     handoff DB or an explicitly enabled normal-app source / restored-copy DB, and fails closed
-    on unenabled DBs, unenabled D1 restored copies, owner mismatches, and identity tampering.
+    on unenabled DBs, incomplete enablements, unenabled D1 restored copies, owner mismatches,
+    and identity tampering.
     """
     if not allow_source:
         resolved = validate_handoff_database(Path(db_path))
@@ -437,6 +580,10 @@ def validate_sync_database(db_path: Path, *, allow_source: bool = False) -> Sync
         )
     if info["status"] == "unenabled":
         raise ValueError("sync_not_enabled")
+    if info["status"] == "enable_incomplete":
+        if info["kind"] == "restored_copy":
+            raise ValueError("sync_restored_copy_not_enabled")
+        raise ValueError("sync_not_enabled")
     if info["status"] == "restored_copy":
         raise ValueError("sync_restored_copy_not_enabled")
     if info["status"] == "owner_mismatch":
@@ -449,145 +596,260 @@ def validate_sync_database(db_path: Path, *, allow_source: bool = False) -> Sync
 def enable_source_sync(db_path: Path, *, allow_restored_copy: bool = False) -> dict[str, Any]:
     """Explicitly enable persistent sync dataset identity on a normal-application SQLite DB.
 
-    - Idempotent on an already-enabled source DB (or already-enabled restored copy): returns
+    Uses a cross-process/thread lock and two-phase activation (`pending` -> sidecar -> `active`):
+    - Idempotent on an already-active source DB (or already-active restored copy): returns
       the exact existing ``dataset_id`` with ``reused=True``.
-    - Rejects isolated handoff DBs, backup snapshots, symlinks, foreign-owner DBs, and corrupt
-      or incomplete databases.
+    - Crash-safe on initial enablement: if a write failure or process exit interrupts a first
+      enablement before activation completes (`activation_state == 'pending'`), validation stays
+      fail-closed (`sync_not_enabled` / `sync_restored_copy_not_enabled`) and retrying (including
+      concurrent retries) safely converges to a single active ``dataset_id``.
+    - Strict post-activation tamper check: once `activation_state == 'active'`, deleting or
+      tampering with the sidecar fails closed with ``sync_identity_mismatch`` on both validation
+      and `enable_source_sync`.
     - Detects D1 restored copies (``status == "restored_copy"``): requires explicit
       ``allow_restored_copy=True`` and ALWAYS allocates a brand-new ``dataset_id`` distinct from
       the original database's dataset identity.
     """
-    info = inspect_sync_database(Path(db_path))
-    status = info["status"]
-
-    if info["kind"] == "handoff":
+    pre = inspect_sync_database(Path(db_path))
+    if pre["kind"] == "handoff":
         raise ValueError("cannot_enable_handoff_as_source")
-    if status == "owner_mismatch":
+    if pre["status"] == "owner_mismatch":
         raise ValueError("sync_owner_mismatch")
-    if status == "identity_mismatch":
-        raise ValueError("sync_identity_mismatch")
-    if status == "invalid":
+    if pre["status"] == "invalid":
         raise ValueError("invalid_sync_database")
-    if status == "enabled":
-        return {
-            **info,
-            "created": False,
-            "reused": True,
-        }
-    if status == "restored_copy" and not allow_restored_copy:
-        raise ValueError("sync_restored_copy_requires_explicit_confirm")
 
-    resolved = Path(info["database"])
+    resolved = Path(pre["database"])
     sidecar = sync_identity_sidecar_path(resolved)
-    copied_from_dataset_id = (
-        info.get("copied_from_dataset_id") if status == "restored_copy" else None
-    )
-    origin_kind = "restored_copy" if status == "restored_copy" else "source"
 
-    dataset_id = f"ds-{secrets.token_hex(16)}"
-    while copied_from_dataset_id is not None and dataset_id == copied_from_dataset_id:
-        dataset_id = f"ds-{secrets.token_hex(16)}"
-    binding_token = secrets.token_hex(32)
-    binding_sha256 = hashlib.sha256(binding_token.encode("utf-8")).hexdigest()
-    now_iso = datetime.now(UTC).isoformat()
+    with _sync_enable_lock(resolved):
+        info = inspect_sync_database(resolved)
+        status = info["status"]
 
-    sidecar_payload = {
-        "identity_format": SYNC_IDENTITY_FORMAT,
-        "dataset_id": dataset_id,
-        "database": str(resolved),
-        "mode": mode(),
-        "instance_binding_token": binding_token,
-        "origin_kind": origin_kind,
-        "copied_from_dataset_id": copied_from_dataset_id,
-        "enabled_at": now_iso,
-    }
-
-    with closing(sqlite3.connect(resolved, isolation_level=None, timeout=5.0)) as db:
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA busy_timeout=5000")
-        db.execute("PRAGMA foreign_keys=ON")
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            # Re-check inside exclusive lock to guarantee idempotency under concurrent callers.
-            tables = {
-                row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")
+        if info["kind"] == "handoff":
+            raise ValueError("cannot_enable_handoff_as_source")
+        if status == "owner_mismatch":
+            raise ValueError("sync_owner_mismatch")
+        if status == "identity_mismatch":
+            raise ValueError("sync_identity_mismatch")
+        if status == "invalid":
+            raise ValueError("invalid_sync_database")
+        if status == "enabled":
+            return {
+                **info,
+                "created": False,
+                "reused": True,
             }
-            if not (tables >= REQUIRED_NORMAL_APP_TABLES) or "handoff_trip_meta" in tables:
-                db.execute("ROLLBACK")
-                raise ValueError("invalid_sync_database")
+        if status == "restored_copy" and not allow_restored_copy:
+            raise ValueError("sync_restored_copy_requires_explicit_confirm")
+        if (
+            status == "enable_incomplete"
+            and info["kind"] == "restored_copy"
+            and not allow_restored_copy
+        ):
+            raise ValueError("sync_restored_copy_requires_explicit_confirm")
 
-            existing_row = (
-                db.execute(f"SELECT * FROM {SYNC_IDENTITY_TABLE} WHERE id = 1").fetchone()
-                if SYNC_IDENTITY_TABLE in tables
-                else None
-            )
-            if existing_row is not None:
-                cur_sidecar, cur_err = _read_sidecar(sidecar)
-                cur_status, _ = _validate_sidecar_against_row(
-                    resolved, existing_row, cur_sidecar, cur_err
-                )
-                if cur_status == "enabled":
+        copied_from_dataset_id = info.get("copied_from_dataset_id")
+        origin_kind = (
+            "restored_copy"
+            if (status == "restored_copy" or info["kind"] == "restored_copy")
+            else "source"
+        )
+        now_iso = datetime.now(UTC).isoformat()
+
+        # Phase 1: Establish or inspect the durable `pending` record inside SQLite.
+        need_sidecar_write = True
+        sidecar_payload: dict[str, Any] | None = None
+        dataset_id: str
+
+        with closing(sqlite3.connect(resolved, isolation_level=None, timeout=5.0)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA busy_timeout=5000")
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                tables = {
+                    row[0]
+                    for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")
+                }
+                if not (tables >= REQUIRED_NORMAL_APP_TABLES) or "handoff_trip_meta" in tables:
                     db.execute("ROLLBACK")
-                    return {
-                        "status": "enabled",
-                        "kind": str(existing_row["origin_kind"]),
-                        "enabled": True,
-                        "reason": None,
+                    raise ValueError("invalid_sync_database")
+
+                if SYNC_IDENTITY_TABLE in tables:
+                    _ensure_activation_state_column(db)
+                    existing_row = db.execute(
+                        f"SELECT * FROM {SYNC_IDENTITY_TABLE} WHERE id = 1"
+                    ).fetchone()
+                else:
+                    existing_row = None
+
+                if existing_row is not None:
+                    cur_sidecar, cur_err = _read_sidecar(sidecar)
+                    cur_status, _ = _validate_sidecar_against_row(
+                        resolved, existing_row, cur_sidecar, cur_err
+                    )
+                    cur_act = _row_activation_state(existing_row)
+                    if cur_act == "active":
+                        if cur_status == "enabled":
+                            db.execute("ROLLBACK")
+                            return {
+                                "status": "enabled",
+                                "kind": str(existing_row["origin_kind"]),
+                                "enabled": True,
+                                "reason": None,
+                                "database": str(resolved),
+                                "dataset_id": str(existing_row["dataset_id"]),
+                                "copied_from_dataset_id": existing_row["copied_from_dataset_id"],
+                                "copied_from_database": None,
+                                "enabled_at": str(existing_row["enabled_at"]),
+                                "updated_at": str(existing_row["updated_at"]),
+                                "created": False,
+                                "reused": True,
+                            }
+                        if cur_status == "restored_copy":
+                            if not allow_restored_copy:
+                                db.execute("ROLLBACK")
+                                raise ValueError("sync_restored_copy_requires_explicit_confirm")
+                            copied_from_dataset_id = str(existing_row["dataset_id"])
+                            origin_kind = "restored_copy"
+                        else:
+                            db.execute("ROLLBACK")
+                            raise ValueError("sync_identity_mismatch")
+                    elif cur_act == "pending":
+                        if cur_err == "sidecar_symlink":
+                            db.execute("ROLLBACK")
+                            raise ValueError("sync_identity_mismatch")
+                        if cur_status == "restored_copy":
+                            if not allow_restored_copy:
+                                db.execute("ROLLBACK")
+                                raise ValueError("sync_restored_copy_requires_explicit_confirm")
+                            copied_from_dataset_id = str(existing_row["dataset_id"])
+                            origin_kind = "restored_copy"
+                        elif cur_status == "enabled":
+                            # Previous attempt finished Phase 2 (sidecar written) before failing
+                            # Phase 3: keep the exact pending dataset_id + sidecar and finalize!
+                            dataset_id = str(existing_row["dataset_id"])
+                            origin_kind = str(existing_row["origin_kind"])
+                            copied_from_dataset_id = existing_row["copied_from_dataset_id"]
+                            need_sidecar_write = False
+                            db.execute("ROLLBACK")
+                        else:
+                            # Previous attempt failed before Phase 2 finished: preserve the pending
+                            # dataset_id and rotate binding token to rewrite the sidecar cleanly.
+                            dataset_id = str(existing_row["dataset_id"])
+                            origin_kind = str(existing_row["origin_kind"])
+                            copied_from_dataset_id = existing_row["copied_from_dataset_id"]
+                            if origin_kind == "restored_copy" and not allow_restored_copy:
+                                db.execute("ROLLBACK")
+                                raise ValueError("sync_restored_copy_requires_explicit_confirm")
+                            binding_token = secrets.token_hex(32)
+                            binding_sha256 = hashlib.sha256(
+                                binding_token.encode("utf-8")
+                            ).hexdigest()
+                            enabled_at = str(existing_row["enabled_at"])
+                            db.execute(
+                                f"UPDATE {SYNC_IDENTITY_TABLE} "
+                                "SET runtime_mode = ?, instance_binding_sha256 = ?, "
+                                "    updated_at = ? "
+                                "WHERE id = 1 AND activation_state = 'pending'",
+                                (mode(), binding_sha256, now_iso),
+                            )
+                            db.execute("COMMIT")
+                            sidecar_payload = {
+                                "identity_format": SYNC_IDENTITY_FORMAT,
+                                "dataset_id": dataset_id,
+                                "database": str(resolved),
+                                "mode": mode(),
+                                "instance_binding_token": binding_token,
+                                "origin_kind": origin_kind,
+                                "copied_from_dataset_id": copied_from_dataset_id,
+                                "enabled_at": enabled_at,
+                            }
+                    else:
+                        db.execute("ROLLBACK")
+                        raise ValueError("sync_identity_mismatch")
+
+                if need_sidecar_write and sidecar_payload is None:
+                    # Brand-new enablement (fresh normal-app DB or explicitly confirmed D1 copy).
+                    dataset_id = f"ds-{secrets.token_hex(16)}"
+                    while copied_from_dataset_id is not None and _safe_str_equal(
+                        dataset_id, copied_from_dataset_id
+                    ):
+                        dataset_id = f"ds-{secrets.token_hex(16)}"
+                    binding_token = secrets.token_hex(32)
+                    binding_sha256 = hashlib.sha256(binding_token.encode("utf-8")).hexdigest()
+                    db.execute(SYNC_IDENTITY_SCHEMA)
+                    db.execute(
+                        f"INSERT OR REPLACE INTO {SYNC_IDENTITY_TABLE}("
+                        "id, identity_format, dataset_id, database_path, runtime_mode, "
+                        "instance_binding_sha256, origin_kind, copied_from_dataset_id, "
+                        "activation_state, enabled_at, updated_at"
+                        ") VALUES (1, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+                        (
+                            SYNC_IDENTITY_FORMAT,
+                            dataset_id,
+                            str(resolved),
+                            mode(),
+                            binding_sha256,
+                            origin_kind,
+                            copied_from_dataset_id,
+                            now_iso,
+                            now_iso,
+                        ),
+                    )
+                    db.execute("COMMIT")
+                    sidecar_payload = {
+                        "identity_format": SYNC_IDENTITY_FORMAT,
+                        "dataset_id": dataset_id,
                         "database": str(resolved),
-                        "dataset_id": str(existing_row["dataset_id"]),
-                        "copied_from_dataset_id": existing_row["copied_from_dataset_id"],
-                        "copied_from_database": None,
-                        "enabled_at": str(existing_row["enabled_at"]),
-                        "updated_at": str(existing_row["updated_at"]),
-                        "created": False,
-                        "reused": True,
+                        "mode": mode(),
+                        "instance_binding_token": binding_token,
+                        "origin_kind": origin_kind,
+                        "copied_from_dataset_id": copied_from_dataset_id,
+                        "enabled_at": now_iso,
                     }
-                if cur_status == "restored_copy" and not allow_restored_copy:
+            except BaseException:
+                if db.in_transaction:
                     db.execute("ROLLBACK")
-                    raise ValueError("sync_restored_copy_requires_explicit_confirm")
-                if cur_status == "identity_mismatch":
-                    db.execute("ROLLBACK")
-                    raise ValueError("sync_identity_mismatch")
+                raise
 
-            db.execute(SYNC_IDENTITY_SCHEMA)
-            db.execute(
-                f"INSERT OR REPLACE INTO {SYNC_IDENTITY_TABLE}("
-                "id, identity_format, dataset_id, database_path, runtime_mode, "
-                "instance_binding_sha256, origin_kind, copied_from_dataset_id, "
-                "enabled_at, updated_at"
-                ") VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    SYNC_IDENTITY_FORMAT,
-                    dataset_id,
-                    str(resolved),
-                    mode(),
-                    binding_sha256,
-                    origin_kind,
-                    copied_from_dataset_id,
-                    now_iso,
-                    now_iso,
-                ),
-            )
+        # Phase 2: Atomically publish the sidecar file while SQLite is still `pending`.
+        if need_sidecar_write:
+            assert sidecar_payload is not None
             staged = _stage_sidecar_file(sidecar, sidecar_payload)
             try:
-                db.execute("COMMIT")
                 os.replace(staged, sidecar)
             except BaseException:
                 staged.unlink(missing_ok=True)
                 raise
-        except BaseException:
-            if db.in_transaction:
-                db.execute("ROLLBACK")
-            raise
 
-    verified = inspect_sync_database(resolved)
-    if verified["status"] != "enabled" or verified["dataset_id"] != dataset_id:
-        raise RuntimeError("Failed to verify persisted sync dataset identity")
-    return {
-        **verified,
-        "created": True,
-        "reused": False,
-    }
+        # Phase 3: Finalize `activation_state = 'active'` ONLY AFTER the sidecar is durable.
+        with closing(sqlite3.connect(resolved, isolation_level=None, timeout=5.0)) as db:
+            db.execute("PRAGMA busy_timeout=5000")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                db.execute(
+                    f"UPDATE {SYNC_IDENTITY_TABLE} "
+                    "SET activation_state = 'active', updated_at = ? "
+                    "WHERE id = 1 AND dataset_id = ? AND activation_state = 'pending'",
+                    (datetime.now(UTC).isoformat(), dataset_id),
+                )
+                db.execute("COMMIT")
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+
+        verified = inspect_sync_database(resolved)
+        if verified["status"] != "enabled" or not _safe_str_equal(
+            str(verified["dataset_id"]), dataset_id
+        ):
+            raise RuntimeError("Failed to verify persisted sync dataset identity")
+        return {
+            **verified,
+            "created": True,
+            "reused": False,
+        }
 
 
 def list_sync_targets(db_path: Path, *, allow_source: bool = False) -> dict[str, Any]:

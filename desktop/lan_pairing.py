@@ -101,6 +101,11 @@ def _chmod_0600(path: Path) -> None:
         os.chmod(path, 0o600)
 
 
+def _safe_str_equal(left: str, right: str) -> bool:
+    """Constant-time equality supporting arbitrary UTF-8 (including non-ASCII) strings."""
+    return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
+
+
 def ensure_tls_identity(state_dir: Path, san_ips: list[str]) -> tuple[Path, Path, str]:
     """Ensure a persistent ECDSA P-256 self-signed cert/key pair and return its DER SHA-256."""
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -1836,13 +1841,13 @@ def _make_lan_handler(
             grant = coordinator.store.get_exchange_grant(device_id, token)
             if grant is None:
                 return None, (403, {"ok": False, "error": "exchange_not_authorized"})
-            if exchange_bridge is not None and not hmac.compare_digest(
+            if exchange_bridge is not None and not _safe_str_equal(
                 str(grant.get("dataset_id") or ""), exchange_bridge.dataset_id
             ):
                 return None, (403, {"ok": False, "error": "exchange_not_authorized"})
             if expected_grant_version is not None:
                 actual_gv = str(grant.get("grant_version") or "")
-                if not actual_gv or not hmac.compare_digest(actual_gv, expected_grant_version):
+                if not actual_gv or not _safe_str_equal(actual_gv, expected_grant_version):
                     return None, (409, {"ok": False, "error": "grant_version_mismatch"})
             return grant, None
 
@@ -2135,7 +2140,7 @@ def _make_control_handler(
 
         def _check_auth(self) -> bool:
             got = self.headers.get("X-Control-Token", "")
-            if not hmac.compare_digest(got, control_token):
+            if not _safe_str_equal(got, control_token):
                 _send_json(self, 401, {"ok": False, "error": "unauthorized"})
                 return False
             return True
@@ -2242,7 +2247,7 @@ def _make_control_handler(
                 ):
                     _send_json(self, 400, {"ok": False, "error": "invalid_grant"})
                     return
-                if exchange_bridge is not None and not hmac.compare_digest(
+                if exchange_bridge is not None and not _safe_str_equal(
                     body["dataset_id"], exchange_bridge.dataset_id
                 ):
                     _send_json(self, 400, {"ok": False, "error": "invalid_grant"})
