@@ -37,7 +37,7 @@ from backend.scripts.handoff_database import (
     validate_handoff_database,
 )
 
-from desktop.runtime import ROOT, check_database_owner, mode
+from desktop.runtime import ROOT, check_database_owner, claim_database_owner, mode
 
 SYNC_IDENTITY_FORMAT = "travelflow-source-sync-identity/1"
 SYNC_IDENTITY_TABLE = "sync_dataset_identity"
@@ -208,6 +208,21 @@ def _check_application_owner(resolved_db: Path) -> str | None:
     except RuntimeError as exc:
         return str(exc)
     return None
+
+
+def claim_source_sync_owner(db_path: Path) -> None:
+    """Atomically claim or verify ``<db>.travelflow-owner.json`` for source-DB sync.
+
+    Reuses ``desktop.runtime.claim_database_owner`` with the ``application`` profile so that:
+    - Same-mode normal application (`application`) and source sync share the same ownership record.
+    - Windows native and WSL competing on the same NTFS file only ever observe either an
+      unclaimed path or a complete owner record published via atomic ``os.link``.
+    """
+    resolved = Path(db_path).resolve(strict=True)
+    try:
+        claim_database_owner(_application_selection(resolved))
+    except RuntimeError as exc:
+        raise ValueError(f"sync_owner_mismatch: {exc}") from None
 
 
 def _read_sqlite_header_app_id(resolved_db: Path) -> int | None:
@@ -587,7 +602,8 @@ def validate_sync_database(db_path: Path, *, allow_source: bool = False) -> Sync
     if info["status"] == "restored_copy":
         raise ValueError("sync_restored_copy_not_enabled")
     if info["status"] == "owner_mismatch":
-        raise ValueError("sync_owner_mismatch")
+        reason = info.get("reason") or "database owner mismatch"
+        raise ValueError(f"sync_owner_mismatch: {reason}")
     if info["status"] == "identity_mismatch":
         raise ValueError("sync_identity_mismatch")
     raise ValueError("invalid_sync_database")
@@ -614,7 +630,8 @@ def enable_source_sync(db_path: Path, *, allow_restored_copy: bool = False) -> d
     if pre["kind"] == "handoff":
         raise ValueError("cannot_enable_handoff_as_source")
     if pre["status"] == "owner_mismatch":
-        raise ValueError("sync_owner_mismatch")
+        reason = pre.get("reason") or "database owner mismatch"
+        raise ValueError(f"sync_owner_mismatch: {reason}")
     if pre["status"] == "invalid":
         raise ValueError("invalid_sync_database")
 
@@ -628,17 +645,12 @@ def enable_source_sync(db_path: Path, *, allow_restored_copy: bool = False) -> d
         if info["kind"] == "handoff":
             raise ValueError("cannot_enable_handoff_as_source")
         if status == "owner_mismatch":
-            raise ValueError("sync_owner_mismatch")
+            reason = info.get("reason") or "database owner mismatch"
+            raise ValueError(f"sync_owner_mismatch: {reason}")
         if status == "identity_mismatch":
             raise ValueError("sync_identity_mismatch")
         if status == "invalid":
             raise ValueError("invalid_sync_database")
-        if status == "enabled":
-            return {
-                **info,
-                "created": False,
-                "reused": True,
-            }
         if status == "restored_copy" and not allow_restored_copy:
             raise ValueError("sync_restored_copy_requires_explicit_confirm")
         if (
@@ -647,6 +659,17 @@ def enable_source_sync(db_path: Path, *, allow_restored_copy: bool = False) -> d
             and not allow_restored_copy
         ):
             raise ValueError("sync_restored_copy_requires_explicit_confirm")
+
+        # Atomically claim or verify `<db>.travelflow-owner.json` BEFORE opening SQLite for write
+        # so simultaneous Windows native vs WSL starters fail closed before mutating the database.
+        claim_source_sync_owner(resolved)
+
+        if status == "enabled":
+            return {
+                **info,
+                "created": False,
+                "reused": True,
+            }
 
         copied_from_dataset_id = info.get("copied_from_dataset_id")
         origin_kind = (

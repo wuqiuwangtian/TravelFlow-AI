@@ -663,22 +663,45 @@ def check_database_owner(chosen, *, missing_ok=True):
     return record, owner
 
 
+def claim_database_owner(chosen):
+    """Atomically publish or verify ``<db>.travelflow-owner.json`` across Windows and WSL.
+
+    Stages the complete JSON record into a sibling temporary file, fsyncs and closes it,
+    then publishes via ``os.link(staged, record)`` (atomic create-if-not-exists on both
+    POSIX and NTFS). Other processes therefore only ever observe either "not yet claimed"
+    or a complete owner record, while any existing owner record is preserved untouched.
+    """
+    path = Path(chosen["database"])
+    if not path.parent.is_dir():
+        raise RuntimeError("Database parent directory is missing")
+    record, owner = check_database_owner(chosen)
+    if record.exists():
+        # Another mode may have published after our initial lookup found no record.
+        return check_database_owner(chosen, missing_ok=False)
+    descriptor, name = tempfile.mkstemp(prefix=record.name + ".", dir=record.parent)
+    staged = Path(name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(owner, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(staged, record)
+        except FileExistsError:
+            check_database_owner(chosen, missing_ok=False)
+    finally:
+        staged.unlink(missing_ok=True)
+    return record, owner
+
+
 @contextmanager
 def database_lock(chosen):
     path = Path(chosen["database"])
     if not path.parent.is_dir():
         raise RuntimeError("Database parent directory is missing")
     # Report foreign ownership before touching a lock on the other filesystem.
-    record, owner = check_database_owner(chosen)
+    check_database_owner(chosen)
     with file_lock(path.with_name(path.name + ".travelflow.lock")):
         # Windows byte locks and WSL flock can both succeed on the same NTFS file.
-        try:
-            stream = record.open("x", encoding="utf-8")
-        except FileExistsError:
-            check_database_owner(chosen, missing_ok=False)
-        else:
-            with stream:
-                json.dump(owner, stream)
-                stream.flush()
-                os.fsync(stream.fileno())
+        claim_database_owner(chosen)
         yield

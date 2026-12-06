@@ -15,6 +15,8 @@ from unittest.mock import patch
 from desktop.console import Console
 from desktop.runtime import (
     ROOT,
+    check_database_owner,
+    claim_database_owner,
     database_lock,
     identity,
     instance_lock,
@@ -32,13 +34,35 @@ class RecoveryTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix="travelflow recovery 中文 ")
         self.folder = prepare(Path(self.temporary.name))
 
-    def test_simultaneous_first_claim_with_independent_native_locks(self):
+    def test_foreign_owner_published_after_initial_lookup_is_rejected(self):
         chosen = selection(self.folder / "fiction.sqlite")
         other = {**chosen, "mode": "other-mode"}
+
+        def publish_after_lookup(target, **kwargs):
+            record, owner = check_database_owner(target, **kwargs)
+            if not record.exists():
+                with record.open("x", encoding="utf-8") as stream:
+                    json.dump({**owner, "mode": other["mode"]}, stream)
+            return record, owner
+
+        with (
+            patch("desktop.runtime.check_database_owner", side_effect=publish_after_lookup),
+            self.assertRaisesRegex(RuntimeError, "归属其他"),
+        ):
+            claim_database_owner(chosen)
+        check_database_owner(other, missing_ok=False)
+
+    def test_simultaneous_first_claim_with_independent_native_locks(self):
+        # 1. Pre-publish pause: while first claim is staging its temp file before os.link,
+        #    owner record does not exist yet (never half-written). Competitor wins cleanly
+        #    with a complete owner record, and first claim fails closed upon os.link.
+        chosen = selection(self.folder / "fiction.sqlite")
+        other = {**chosen, "mode": "other-mode"}
+        owner_path = self.folder / "fiction.sqlite.travelflow-owner.json"
         writing, release = threading.Event(), threading.Event()
         dump = json.dump
 
-        def pause_first_claim(value, stream):
+        def pause_first_stage(value, stream):
             if value["mode"] == chosen["mode"]:
                 writing.set()
                 if not release.wait(5):
@@ -51,21 +75,60 @@ class RecoveryTests(unittest.TestCase):
 
         with (
             patch("desktop.runtime.file_lock", return_value=nullcontext()),
-            patch("desktop.runtime.json.dump", side_effect=pause_first_claim),
+            patch("desktop.runtime.json.dump", side_effect=pause_first_stage),
             ThreadPoolExecutor(max_workers=1) as pool,
         ):
             first = pool.submit(claim, chosen)
             try:
                 self.assertTrue(writing.wait(5))
-                with self.assertRaises(RuntimeError):
-                    claim(other)
+                # Other processes only see unclaimed while staging has not published.
+                self.assertFalse(owner_path.exists())
+                self.assertTrue(claim(other))
+                published = owner_path.read_bytes()
+                self.assertEqual(json.loads(published)["mode"], "other-mode")
             finally:
                 release.set()
-            self.assertTrue(first.result(timeout=5))
-        with self.assertRaises(RuntimeError):
-            claim(other)
-        self.assertTrue(claim(chosen))
+            with self.assertRaisesRegex(RuntimeError, "归属其他"):
+                first.result(timeout=5)
+        self.assertEqual(owner_path.read_bytes(), published)
+        with self.assertRaisesRegex(RuntimeError, "归属其他"):
+            claim(chosen)
+        self.assertTrue(claim(other))
         self.assertFalse(Path(chosen["database"]).exists())
+
+        # 2. Post-publish pause: right after os.link publishes the complete owner record
+        #    (even before temp cleanup), competitor immediately sees complete foreign owner.
+        chosen2 = selection(self.folder / "fiction-post.sqlite")
+        other2 = {**chosen2, "mode": "other-mode"}
+        owner_path2 = self.folder / "fiction-post.sqlite.travelflow-owner.json"
+        linked, release2 = threading.Event(), threading.Event()
+        real_link = __import__("os").link
+
+        def pause_after_link(src, dst):
+            real_link(src, dst)
+            if Path(dst) == owner_path2 and not linked.is_set():
+                linked.set()
+                if not release2.wait(5):
+                    raise TimeoutError("Test did not release post-link pause")
+
+        with (
+            patch("desktop.runtime.file_lock", return_value=nullcontext()),
+            patch("desktop.runtime.os.link", side_effect=pause_after_link),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            first2 = pool.submit(claim, chosen2)
+            try:
+                self.assertTrue(linked.wait(5))
+                self.assertEqual(
+                    json.loads(owner_path2.read_text(encoding="utf-8"))["mode"], chosen2["mode"]
+                )
+                with self.assertRaisesRegex(RuntimeError, "归属其他"):
+                    claim(other2)
+            finally:
+                release2.set()
+            self.assertTrue(first2.result(timeout=5))
+        self.assertTrue(claim(chosen2))
+        self.assertFalse(Path(chosen2["database"]).exists())
 
     def test_existing_and_incomplete_database_owner_records_are_preserved(self):
         chosen = selection(self.folder / "fixture.sqlite")

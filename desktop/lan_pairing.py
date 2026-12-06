@@ -746,9 +746,11 @@ class _TripExchangeBridge:
             _OfflineNoopSearch,
         )
 
-        from desktop.sync_database import validate_sync_database
+        from desktop.sync_database import claim_source_sync_owner, validate_sync_database
 
         self.db_identity = validate_sync_database(trip_db, allow_source=allow_source_sync)
+        if allow_source_sync and self.db_identity.kind in ("source", "restored_copy"):
+            claim_source_sync_owner(self.db_identity.db_path)
         self.trip_db = self.db_identity.db_path
         self.dataset_id = self.db_identity.dataset_id
         self.database_kind = self.db_identity.kind
@@ -2930,6 +2932,13 @@ def main(argv: list[str] | None = None) -> int:
         except StateDirAlreadyLocked as exc:
             print(
                 json.dumps({"ok": False, "error": "state_dir_already_locked", "detail": str(exc)}),
+                file=sys.stderr,
+                flush=True,
+            )
+            return 1
+        except ValueError as exc:
+            print(
+                json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False),
                 file=sys.stderr,
                 flush=True,
             )
