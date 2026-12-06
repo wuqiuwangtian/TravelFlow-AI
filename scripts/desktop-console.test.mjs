@@ -928,18 +928,20 @@ test('management UI distinguishes offline-deliverable vs revoked-undeliverable v
       observed_source_devices: {},
       outbound_corrections: {
         summary: {
-          total: 5,
-          pending_total: 4,
+          total: 6,
+          pending_total: 5,
           deliverable: 1,
           deliverable_unsent: 1,
           deliverable_verification_pending: 0,
           undeliverable_revoked: 2,
           undeliverable_revoked_before: 1,
           undeliverable_revoked_after: 1,
-          undeliverable_ungranted: 0,
+          undeliverable_ungranted: 1,
           unknown_origin: 1,
           confirmed: 1,
         },
+        items_total: 250,
+        items_truncated: true,
         items: [
           {
             operation_id: 'op-confirmed-a',
@@ -1027,6 +1029,23 @@ test('management UI distinguishes offline-deliverable vs revoked-undeliverable v
             queued_timing: null,
             owner_source_device_id: null,
           },
+          {
+            operation_id: 'op-readonly-ungranted',
+            entity_id: 'exp-ro',
+            expense_title: '只读设备消费',
+            amount_cents: 1200,
+            expected_revision_id: 'v1',
+            source_revision_id: 'v2',
+            delivery_state: 'unsent',
+            classification: 'undeliverable_ungranted',
+            deliverable: false,
+            reason: 'write_permission_disabled',
+            queued_timing: null,
+            owner_source_device_id: 'biz-ro',
+            target_device_id: 'dev-ro',
+            target_device_name: '只读手机',
+            target_device_status: 'active',
+          },
         ],
       },
       trip: {
@@ -1038,14 +1057,14 @@ test('management UI distinguishes offline-deliverable vs revoked-undeliverable v
         head_revision_id: 'v6',
         expense_count: 3,
         paid_cents: 10930,
-        pending_outbound_count: 4,
+        pending_outbound_count: 5,
         confirmed_outbound_count: 1,
         deliverable_outbound_count: 1,
         revoked_outbound_count: 2,
-        ungranted_outbound_count: 0,
+        ungranted_outbound_count: 1,
         unknown_origin_outbound_count: 1,
-        default_source_devices: [],
-        receipt_source_devices: ['biz-a', 'biz-b', 'biz-c-fresh'],
+        default_source_devices: ['biz-c-fresh'],
+        receipt_source_devices: ['biz-a', 'biz-b', 'biz-legacy-unmapped'],
       },
     },
   };
@@ -1075,15 +1094,17 @@ test('management UI distinguishes offline-deliverable vs revoked-undeliverable v
   await vm.runInContext('refresh()', context);
 
   // 1. sync-ledger & sync-outbox-summary explicitly separate offline-deliverable vs revoked vs unknown.
-  assert.match(node('sync-ledger').textContent, /离线可发 1 \/ 已撤权无法投递 2 \/ 归属不明 1 \/ 已确认 1/);
+  assert.match(node('sync-ledger').textContent, /离线可发 1 \/ 已撤权无法投递 2 \/ 未授权暂不可发 1 \/ 归属不明 1 \/ 已确认 1/);
   assert.match(node('sync-outbox-summary').textContent, /手机离线可发（恢复连接后可发送） 1 条/);
   assert.match(node('sync-outbox-summary').textContent, /设备已撤权无法投递 2 条/);
+  assert.match(node('sync-outbox-summary').textContent, /设备未授权当前分支 1 条/);
   assert.match(node('sync-outbox-summary').textContent, /旧记录归属不明（已保留） 1 条/);
   assert.match(node('sync-outbox-summary').textContent, /已确认历史 1 条/);
+  assert.match(node('sync-outbox-summary').textContent, /已优先展示 6\/250 条明细/);
 
   // 2. Outbox cards distinguish each classification cleanly.
   const outboxCards = findAll(node('sync-outbox-list'), (n) => Boolean(n.dataset?.operationId));
-  assert.equal(outboxCards.length, 5);
+  assert.equal(outboxCards.length, 6);
   const byOp = new Map(outboxCards.map((c) => [c.dataset.operationId, c]));
   assert.equal(byOp.get('op-offline-b').dataset.classification, 'deliverable');
   assert.match(textTree(byOp.get('op-offline-b')), /手机暂时离线 · 恢复连接后可发送/);
@@ -1093,6 +1114,8 @@ test('management UI distinguishes offline-deliverable vs revoked-undeliverable v
   assert.match(textTree(byOp.get('op-rev-after')), /设备已撤权 · 无法投递（撤权后桌面新增更正）/);
   assert.equal(byOp.get('op-legacy-unknown').dataset.classification, 'unknown_origin');
   assert.match(textTree(byOp.get('op-legacy-unknown')), /旧记录归属不明 · 暂无法投递/);
+  assert.equal(byOp.get('op-readonly-ungranted').dataset.classification, 'undeliverable_ungranted');
+  assert.match(textTree(byOp.get('op-readonly-ungranted')), /写入权限已关闭 · 暂无法投递/);
   assert.equal(byOp.get('op-confirmed-a').dataset.classification, 'confirmed');
   assert.match(textTree(byOp.get('op-confirmed-a')), /已确认送达（历史保留）/);
 
@@ -1102,10 +1125,11 @@ test('management UI distinguishes offline-deliverable vs revoked-undeliverable v
   assert.match(textTree(revCard), /撤销前授权映射.*biz-a/);
   assert.match(textTree(revCard), /2 条关联桌面更正无法投递/);
 
-  // 4. Newly paired Device C NEVER gets clickable fill buttons for revoked biz-a or active biz-b,
-  //    while still allowing unowned biz-c-fresh.
+  // 4. Newly paired Device C NEVER gets clickable fill buttons for revoked biz-a, active biz-b,
+  //    or unmapped legacy receipt biz-legacy-unmapped, while still allowing fresh default biz-c-fresh.
   const newCard = devCards.find((c) => c.dataset.deviceId === 'dev-new-c');
   const fillBtns = findAll(newCard, (n) => Boolean(n.dataset?.fillSource));
   assert.deepEqual(fillBtns.map((b) => b.dataset.fillSource), ['biz-c-fresh']);
   assert.match(textTree(newCard), /不可复用于新设备/);
+  assert.match(textTree(newCard), /未匹配当前配对映射/);
 });

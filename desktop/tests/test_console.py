@@ -3514,7 +3514,7 @@ class ConsoleTests(unittest.TestCase):
             },
         )
         snap_hijack = wait_sync_idle(record2)
-        self.assertIn("已归属其他已配对或已撤销设备", snap_hijack.get("error") or "")
+        self.assertIn("已归属其他已配对、已撤销或历史未映射设备", snap_hijack.get("error") or "")
 
         # Authorize Phone C with its own source_device_id -> pulls ZERO old corrections!
         console_request(
@@ -3565,6 +3565,85 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(st_pb, 200)
         self.assertEqual(len(pull_b["items"]), 1)
         self.assertEqual(pull_b["items"][0]["entity_id"], "exp-con-b")
+
+        # Inject >1.5 MB of historical outbound rows & grant history: liveness MUST remain True!
+        big_raw = json.dumps({"patch": {"amount_cents": 500}, "pad": "y" * 1200})
+        with closing(sqlite3.connect(trip_db)) as db:
+            db.executemany(
+                "INSERT INTO exchange_outbound_operations("
+                "dataset_id, source_device_id, operation_id, kind, canonical_profile, "
+                "intent_sha256, canonical_intent_json, raw_command_json, expected_revision_id, "
+                "source_revision_id, session_id, branch_id, entity_id, "
+                "origin_dataset_id, origin_source_device_id, origin_operation_id, "
+                "delivery_state, confirmed_mobile_revision_id, confirmed_at, created_at, "
+                "updated_at) VALUES (?, 'desktop-device-1', ?, 'expense.patch', "
+                "'p1-host-intent-c14n-1', 'deadbeef', '{}', ?, ?, ?, ?, ?, 'exp-con-a', "
+                "?, 'console-biz-a', 'op-con-a', 'confirmed', 'm-bulk', "
+                "'2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00', "
+                "'2026-12-01T00:00:00+00:00')",
+                [
+                    (
+                        dataset_id,
+                        f"op-con-bulk-{i:04d}",
+                        big_raw,
+                        v2,
+                        v3,
+                        travel_id,
+                        branch_id,
+                        dataset_id,
+                    )
+                    for i in range(1200)
+                ],
+            )
+            db.commit()
+
+        with closing(
+            sqlite3.connect(self.folder / "lan-sync" / "pairing-state" / "pairing.sqlite")
+        ) as pdb:
+            pdb.executemany(
+                "INSERT INTO device_exchange_grant_history("
+                "paired_device_id, device_name, dataset_id, source_device_id, "
+                "travel_id, branch_id, grant_version, granted_at, ended_at, end_reason"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'rebound')",
+                [
+                    (
+                        f"con-hist-dev-{i}",
+                        f"历史设备 {i} " + ("z" * 400),
+                        dataset_id,
+                        f"con-hist-biz-{i}",
+                        travel_id,
+                        branch_id,
+                        f"gv-000000000000-{i + 1}",
+                        "2026-12-01T00:00:00+00:00",
+                        "2026-12-01T00:01:00+00:00",
+                    )
+                    for i in range(200)
+                ],
+            )
+            pdb.commit()
+
+        snap_huge = console_request(record2, "/api/state")
+        self.assertTrue(snap_huge["sync"]["running"])
+        ob_huge = snap_huge["sync"]["outbound_corrections"]
+        self.assertEqual(ob_huge["summary"]["total"], 1203)
+        self.assertEqual(ob_huge["summary"]["deliverable"], 1)
+        self.assertEqual(ob_huge["summary"]["undeliverable_revoked"], 2)
+        self.assertEqual(ob_huge["summary"]["confirmed"], 1200)
+        self.assertTrue(ob_huge["items_truncated"])
+        self.assertEqual(len(ob_huge["items"]), 40)
+        self.assertLessEqual(len(snap_huge["sync"]["exchange_grant_history"]), 50)
+        self.assertEqual(
+            {it["classification"] for it in ob_huge["items"][:3]},
+            {"deliverable", "undeliverable_revoked"},
+        )
+
+        # Duplicate start still sees live service via /control/health; stop still works cleanly.
+        console_request(record2, "/api/sync-start", {})
+        snap_dup = wait_sync_idle(record2)
+        self.assertIn("已在运行", snap_dup.get("error") or "")
+        console_request(record2, "/api/sync-stop", {})
+        snap_final_stop = wait_sync_idle(record2)
+        self.assertFalse(snap_final_stop["sync"]["running"])
 
 
 if __name__ == "__main__":

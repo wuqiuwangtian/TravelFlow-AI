@@ -39,7 +39,7 @@ _PAIRING_ERROR_MESSAGES = {
     "exchange_grant_not_found": "该设备尚未授权隔离旅行，请先授权旅行后再调整快照读取权限。",
     "invalid_grant": "旅行授权参数无效，请核对业务设备标识。",
     "source_device_already_bound": (
-        "该业务来源设备 ID 已归属其他已配对或已撤销设备；"
+        "该业务来源设备 ID 已归属其他已配对、已撤销或历史未映射设备；"
         "新配对设备须使用独立的业务来源 ID，避免误投旧设备的更正。"
     ),
     "device_exchange_busy": "该设备当前有正在提交的同步事务，请稍后重试。",
@@ -171,19 +171,14 @@ def _read_cert_sha256(cert_path: Path) -> str | None:
         return None
 
 
-def _read_persisted_pairing_db(
-    db_path: Path,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+def _read_persisted_pairing_db(db_path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if not db_path.is_file():
-        return [], [], []
+        return [], []
     try:
         with closing(
             sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
         ) as db:
             db.row_factory = sqlite3.Row
-            tables = {
-                str(r[0]) for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")
-            }
             devices = [
                 dict(row)
                 for row in db.execute(
@@ -214,20 +209,35 @@ def _read_persisted_pairing_db(
                     f"FROM device_exchange_grants ORDER BY granted_at, paired_device_id"
                 ).fetchall()
             ]
-            grant_history: list[dict[str, Any]] = []
-            if "device_exchange_grant_history" in tables:
-                grant_history = [
-                    dict(row)
-                    for row in db.execute(
-                        "SELECT id, paired_device_id, device_name, dataset_id, source_device_id, "
-                        "       travel_id, branch_id, grant_version, granted_at, ended_at, "
-                        "       end_reason "
-                        "FROM device_exchange_grant_history ORDER BY ended_at, id"
-                    ).fetchall()
-                ]
-            return devices, grants, grant_history
+            return devices, grants
     except sqlite3.Error:
-        return [], [], []
+        return [], []
+
+
+def _read_persisted_grant_history(db_path: Path) -> list[dict[str, Any]]:
+    if not db_path.is_file():
+        return []
+    try:
+        with closing(
+            sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+        ) as db:
+            db.row_factory = sqlite3.Row
+            tables = {
+                str(r[0]) for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")
+            }
+            if "device_exchange_grant_history" not in tables:
+                return []
+            return [
+                dict(row)
+                for row in db.execute(
+                    "SELECT id, paired_device_id, device_name, dataset_id, source_device_id, "
+                    "       travel_id, branch_id, grant_version, granted_at, ended_at, "
+                    "       end_reason "
+                    "FROM device_exchange_grant_history ORDER BY ended_at, id"
+                ).fetchall()
+            ]
+    except sqlite3.Error:
+        return []
 
 
 def _check_bind_available(host: str, port: int) -> None:
@@ -834,7 +844,7 @@ class LanSyncManager:
         port_num = _validate_port(raw_port)
         extra_sans = _parse_san_ips(raw_sans)
 
-        live = self._control_call("GET", "/control/status")
+        live = self._control_call("GET", "/control/health")
         if live is not None and live[0] == 200 and live[1].get("ok"):
             raise ValueError("同步服务已在运行；如需更改监听地址或端口，请先停止服务。")
 
@@ -997,7 +1007,7 @@ class LanSyncManager:
         elif reply is not None or _is_state_dir_locked(self.pairing_dir):
             while time.monotonic() < deadline:
                 if self._control_call(
-                    "GET", "/control/status", timeout=1.0
+                    "GET", "/control/health", timeout=1.0
                 ) is None and not _is_state_dir_locked(self.pairing_dir):
                     break
                 time.sleep(0.05)
@@ -1214,7 +1224,16 @@ class LanSyncManager:
         ctx = self._load_context()
         candidates = detect_bind_addresses()
         backend_py = sync_backend_python()
-        live_reply = self._control_call("GET", "/control/status", timeout=2.0)
+        # Liveness uses O(1) /control/health so large outbound/grant history can never cause
+        # truncation or false "stopped" detection.
+        health_reply = self._control_call("GET", "/control/health", timeout=2.0)
+        is_live = (
+            health_reply is not None and health_reply[0] == 200 and bool(health_reply[1].get("ok"))
+        )
+        live_reply = self._control_call("GET", "/control/status", timeout=2.0) if is_live else None
+        status_ok = (
+            live_reply is not None and live_reply[0] == 200 and bool(live_reply[1].get("ok"))
+        )
 
         available_trips = _read_available_trips(self.trip_db) if ctx is not None else []
         target_state = _resolve_target_state(self.trip_db, available_trips, cfg, ctx)
@@ -1243,22 +1262,22 @@ class LanSyncManager:
                 )
             return enriched
 
-        is_live = live_reply is not None and live_reply[0] == 200 and live_reply[1].get("ok")
-        if is_live:
+        pairing_db = self.pairing_dir / "pairing.sqlite"
+        if status_ok:
             assert live_reply is not None
-            live_status = live_reply[1]
+            live_status: dict[str, Any] | None = live_reply[1]
             devices = list(live_status.get("devices") or [])
             raw_grants = list(live_status.get("exchange_grants") or [])
-            raw_grant_history = list(live_status.get("exchange_grant_history") or [])
         else:
             live_status = None
-            devices, raw_grants, raw_grant_history = _read_persisted_pairing_db(
-                self.pairing_dir / "pairing.sqlite"
-            )
+            devices, raw_grants = _read_persisted_pairing_db(pairing_db)
+        raw_grant_history = _read_persisted_grant_history(pairing_db)
 
         outbound_corrections: dict[str, Any] = {
             "summary": empty_outbound_summary(),
             "items": [],
+            "items_total": 0,
+            "items_truncated": False,
         }
         trip_info: dict[str, Any] | None = None
         if ctx is not None and resolved_target is not None:
@@ -1273,6 +1292,7 @@ class LanSyncManager:
                 branch_id=sel_bid,
                 travel_id=sel_tid,
                 dataset_id=str(ctx["dataset_id"]),
+                max_items=40,
             )
             ob_summary = outbound_corrections["summary"]
             trip_info = {
@@ -1305,16 +1325,46 @@ class LanSyncManager:
                 exchange_grants=raw_grants,
                 grant_history=raw_grant_history,
                 dataset_id=str(ctx["dataset_id"]),
+                max_items=40,
             )
 
         enriched_grants = _enrich_grants(raw_grants)
-        enriched_grant_history = _enrich_grants(raw_grant_history)
+        # Keep snapshot grant history bounded (latest entry per paired_device+dataset+source,
+        # capped at 50) while full raw_grant_history above drives exact classification.
+        dedup_hist: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for h in raw_grant_history:
+            key = (
+                str(h.get("paired_device_id") or ""),
+                str(h.get("dataset_id") or ""),
+                str(h.get("source_device_id") or ""),
+            )
+            dedup_hist[key] = h
+        bounded_hist = list(dedup_hist.values())[-50:]
+        enriched_grant_history = _enrich_grants(bounded_hist)
 
-        if is_live and live_status is not None:
-            status = live_status
-            lan_host = str(status.get("lan_host") or cfg["bind_host"])
-            lan_port = int(status.get("lan_port") or 0)
-            cert_sha = str(status.get("cert_sha256") or "")
+        if is_live:
+            assert health_reply is not None
+            health = health_reply[1]
+            lan_host = str(
+                (live_status.get("lan_host") if live_status else None)
+                or health.get("lan_host")
+                or cfg["bind_host"]
+            )
+            lan_port = int(
+                (live_status.get("lan_port") if live_status else None)
+                or health.get("lan_port")
+                or 0
+            )
+            cert_sha = str(
+                (live_status.get("cert_sha256") if live_status else None)
+                or health.get("cert_sha256")
+                or ""
+            )
+            exchange_enabled = bool(
+                live_status.get("exchange_enabled")
+                if live_status is not None
+                else health.get("exchange_enabled")
+            )
             with self._lock:
                 bundle = observed_pairing if self._latest_pairing is observed_pairing else None
                 if bundle is not None:
@@ -1364,16 +1414,18 @@ class LanSyncManager:
                 "lan_host": lan_host,
                 "lan_port": lan_port,
                 "cert_sha256": cert_sha,
-                "exchange_enabled": bool(status.get("exchange_enabled")),
+                "exchange_enabled": exchange_enabled,
                 "pairing": bundle,
                 "pairing_json": json.dumps(bundle, ensure_ascii=False, indent=2)
                 if bundle
                 else None,
-                "pending_requests": list(status.get("pending_requests") or []),
+                "pending_requests": list((live_status or {}).get("pending_requests") or []),
                 "devices": devices,
                 "exchange_grants": enriched_grants,
                 "exchange_grant_history": enriched_grant_history,
-                "observed_source_devices": dict(status.get("observed_source_devices") or {}),
+                "observed_source_devices": dict(
+                    (live_status or {}).get("observed_source_devices") or {}
+                ),
                 "outbound_corrections": outbound_corrections,
                 "available_trips": available_trips,
                 "target_unavailable": target_unavailable,

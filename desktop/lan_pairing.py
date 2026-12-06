@@ -40,8 +40,12 @@ from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
-from desktop.outbound_status import classify_outbound_corrections
+from desktop.outbound_status import (
+    classify_outbound_corrections,
+    has_existing_source_device_history,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FICTIONAL_EXPECTED_JSON = REPO_ROOT / "desktop" / "tests" / "fixtures" / "d1" / "expected.json"
@@ -394,6 +398,7 @@ class PairingStore:
         can_lookup_receipt: bool = True,
         can_read_expense_snapshot: bool = False,
         can_read_itinerary_snapshot: bool = False,
+        trip_db: Path | None = None,
     ) -> dict[str, Any] | None:
         """Bind an active paired device to its authorized business identity and trip branch."""
         now = datetime.now(UTC).isoformat()
@@ -422,6 +427,35 @@ class PairingStore:
             if conflict_active is not None or conflict_hist is not None:
                 db.execute("ROLLBACK")
                 raise SourceDeviceAlreadyBoundError("source_device_already_bound")
+
+            # Upgraded legacy-revoked guard: if trip_db ALREADY has received receipts or outbound
+            # corrections for (dataset_id, source_device_id) and THIS paired_device_id has no
+            # active or historical ownership record for it, fail closed so a newly paired device
+            # can never hijack unmapped/legacy-revoked outbound corrections.
+            if trip_db is not None:
+                own_active = db.execute(
+                    "SELECT 1 FROM device_exchange_grants "
+                    "WHERE paired_device_id = ? AND dataset_id = ? AND source_device_id = ? "
+                    "LIMIT 1",
+                    (paired_device_id, dataset_id, source_device_id),
+                ).fetchone()
+                own_hist = db.execute(
+                    "SELECT 1 FROM device_exchange_grant_history "
+                    "WHERE paired_device_id = ? AND dataset_id = ? AND source_device_id = ? "
+                    "LIMIT 1",
+                    (paired_device_id, dataset_id, source_device_id),
+                ).fetchone()
+                if (
+                    own_active is None
+                    and own_hist is None
+                    and has_existing_source_device_history(
+                        trip_db,
+                        dataset_id=dataset_id,
+                        source_device_id=source_device_id,
+                    )
+                ):
+                    db.execute("ROLLBACK")
+                    raise SourceDeviceAlreadyBoundError("source_device_already_bound")
 
             prior = db.execute(
                 "SELECT dataset_id, source_device_id, travel_id, branch_id "
@@ -1543,6 +1577,7 @@ class PairingCoordinator:
         can_lookup_receipt: bool = True,
         can_read_expense_snapshot: bool = False,
         can_read_itinerary_snapshot: bool = False,
+        trip_db: Path | None = None,
     ) -> dict[str, Any] | None:
         """Atomically rebind a device grant serialized against in-flight exchange tx."""
         if not self._device_gate.acquire(paired_device_id, timeout=self.control_lock_timeout):
@@ -1558,6 +1593,7 @@ class PairingCoordinator:
                 can_lookup_receipt=can_lookup_receipt,
                 can_read_expense_snapshot=can_read_expense_snapshot,
                 can_read_itinerary_snapshot=can_read_itinerary_snapshot,
+                trip_db=trip_db,
             )
             if self.mutation_hook is not None:
                 self.mutation_hook("bind_exchange", paired_device_id)
@@ -2254,18 +2290,41 @@ def _make_control_handler(
         def do_GET(self) -> None:
             if not self._check_auth():
                 return
-            if self.path == "/control/status":
+            parsed_url = urlsplit(self.path)
+            route = parsed_url.path
+            if route == "/control/health":
+                # O(1) constant-size liveness response completely decoupled from history size.
+                _send_json(
+                    self,
+                    200,
+                    {
+                        "ok": True,
+                        "status": "ok",
+                        **self._lan_endpoint(),
+                        "cert_sha256": coordinator.cert_sha256,
+                        "exchange_enabled": exchange_bridge is not None,
+                        "dataset_id": (
+                            exchange_bridge.dataset_id if exchange_bridge is not None else None
+                        ),
+                        "database_kind": (
+                            exchange_bridge.database_kind if exchange_bridge is not None else None
+                        ),
+                    },
+                )
+                return
+            if route == "/control/status":
                 devices = coordinator.store.list_devices()
                 grants = coordinator.store.list_exchange_grants()
                 grant_history = coordinator.store.list_exchange_grant_history()
-                outbound_corrections = (
+                outbound_summary = (
                     classify_outbound_corrections(
                         exchange_bridge.trip_db,
                         devices=devices,
                         exchange_grants=grants,
                         grant_history=grant_history,
                         dataset_id=exchange_bridge.dataset_id,
-                    )
+                        include_items=False,
+                    )["summary"]
                     if exchange_bridge is not None
                     else None
                 )
@@ -2286,9 +2345,65 @@ def _make_control_handler(
                         "pending_requests": coordinator.list_pending_requests(),
                         "devices": devices,
                         "exchange_grants": grants,
-                        "exchange_grant_history": grant_history,
                         "observed_source_devices": coordinator.list_observed_source_devices(),
+                        "outbound_corrections_summary": outbound_summary,
+                    },
+                )
+                return
+            if route == "/control/outbound-corrections":
+                qs = parse_qs(parsed_url.query, keep_blank_values=False)
+                branch_filter = qs.get("branch_id", [None])[0]
+                travel_filter = qs.get("travel_id", [None])[0]
+                raw_limit = qs.get("limit", [None])[0]
+                raw_offset = qs.get("offset", [None])[0]
+                max_items: int | None = None
+                offset = 0
+                if raw_limit is not None:
+                    try:
+                        max_items = int(raw_limit)
+                        if max_items < 0:
+                            raise ValueError("negative limit")
+                    except ValueError:
+                        _send_json(self, 400, {"ok": False, "error": "invalid_query"})
+                        return
+                if raw_offset is not None:
+                    try:
+                        offset = int(raw_offset)
+                        if offset < 0:
+                            raise ValueError("negative offset")
+                    except ValueError:
+                        _send_json(self, 400, {"ok": False, "error": "invalid_query"})
+                        return
+                devices = coordinator.store.list_devices()
+                grants = coordinator.store.list_exchange_grants()
+                grant_history = coordinator.store.list_exchange_grant_history()
+                outbound_corrections = (
+                    classify_outbound_corrections(
+                        exchange_bridge.trip_db,
+                        devices=devices,
+                        exchange_grants=grants,
+                        grant_history=grant_history,
+                        branch_id=branch_filter,
+                        travel_id=travel_filter,
+                        dataset_id=exchange_bridge.dataset_id,
+                        include_items=True,
+                        max_items=max_items,
+                        offset=offset,
+                    )
+                    if exchange_bridge is not None
+                    else None
+                )
+                _send_json(
+                    self,
+                    200,
+                    {
+                        "ok": True,
+                        "exchange_enabled": exchange_bridge is not None,
+                        "dataset_id": (
+                            exchange_bridge.dataset_id if exchange_bridge is not None else None
+                        ),
                         "outbound_corrections": outbound_corrections,
+                        "exchange_grant_history": grant_history,
                     },
                 )
                 return
@@ -2332,13 +2447,6 @@ def _make_control_handler(
                     revoked = coordinator.revoke_device(device_id)
                 except DeviceExchangeBusy:
                     _send_json(self, 503, {"ok": False, "error": "device_exchange_busy"})
-                    return
-                except SourceDeviceAlreadyBoundError:
-                    _send_json(
-                        self,
-                        409,
-                        {"ok": False, "error": "source_device_already_bound"},
-                    )
                     return
                 _send_json(
                     self,
@@ -2388,6 +2496,7 @@ def _make_control_handler(
                         can_lookup_receipt=can_lookup,
                         can_read_expense_snapshot=can_read_snapshot,
                         can_read_itinerary_snapshot=can_read_itinerary,
+                        trip_db=exchange_bridge.trip_db if exchange_bridge is not None else None,
                     )
                 except DeviceExchangeBusy:
                     _send_json(self, 503, {"ok": False, "error": "device_exchange_busy"})

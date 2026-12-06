@@ -292,6 +292,83 @@ def empty_outbound_summary() -> dict[str, int]:
     }
 
 
+def has_existing_source_device_history(
+    trip_db: Path,
+    *,
+    dataset_id: str,
+    source_device_id: str,
+) -> bool:
+    """Return True if ``trip_db`` already has persisted receipts or outbound rows for this source.
+
+    Used to block newly paired devices from claiming an unmapped historical ``source_device_id``
+    (for example from a device revoked in an older version before ``device_exchange_grant_history``
+    existed). Fails closed (returns True) if an existing ``trip_db`` cannot be read cleanly.
+    """
+    if not trip_db.is_file():
+        return False
+    try:
+        with closing(
+            sqlite3.connect(f"{trip_db.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+        ) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA busy_timeout=2000")
+            tables = {
+                str(r[0]) for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")
+            }
+            if "exchange_operation_receipts" in tables:
+                rec = db.execute(
+                    "SELECT 1 FROM exchange_operation_receipts "
+                    "WHERE dataset_id = ? AND source_device_id = ? "
+                    "  AND origin_direction = 'received' LIMIT 1",
+                    (dataset_id, source_device_id),
+                ).fetchone()
+                if rec is not None:
+                    return True
+            if "exchange_outbound_operations" in tables:
+                ob_cols = {
+                    str(r[1])
+                    for r in db.execute(
+                        "PRAGMA table_info(exchange_outbound_operations)"
+                    ).fetchall()
+                }
+                if "origin_source_device_id" in ob_cols:
+                    ob = db.execute(
+                        "SELECT 1 FROM exchange_outbound_operations "
+                        "WHERE dataset_id = ? AND origin_source_device_id = ? LIMIT 1",
+                        (dataset_id, source_device_id),
+                    ).fetchone()
+                    if ob is not None:
+                        return True
+                    legacy_rows = db.execute(
+                        "SELECT dataset_id, source_device_id, operation_id, kind, "
+                        "       expected_revision_id, source_revision_id, session_id, branch_id, "
+                        "       entity_id, origin_dataset_id, origin_source_device_id, "
+                        "       origin_operation_id "
+                        "FROM exchange_outbound_operations "
+                        "WHERE dataset_id = ? AND kind = 'expense.patch' "
+                        "  AND origin_source_device_id IS NULL",
+                        (dataset_id,),
+                    ).fetchall()
+                else:
+                    legacy_rows = db.execute(
+                        "SELECT dataset_id, source_device_id, operation_id, kind, "
+                        "       expected_revision_id, source_revision_id, session_id, branch_id, "
+                        "       entity_id "
+                        "FROM exchange_outbound_operations "
+                        "WHERE dataset_id = ? AND kind = 'expense.patch'",
+                        (dataset_id,),
+                    ).fetchall()
+                for row in legacy_rows:
+                    owner = resolve_outbound_patch_owner_sync(db, row)
+                    if owner is not None and owner["source_device_id"] == source_device_id:
+                        return True
+        return False
+    except (sqlite3.Error, OSError, ValueError):
+        return True
+
+
 def classify_outbound_corrections(
     trip_db: Path,
     *,
@@ -301,19 +378,29 @@ def classify_outbound_corrections(
     branch_id: str | None = None,
     travel_id: str | None = None,
     dataset_id: str | None = None,
+    include_items: bool = True,
+    max_items: int | None = None,
+    offset: int = 0,
 ) -> dict[str, Any]:
     """Read and classify outbound expense.patch rows against pairing & grant state (read-only)."""
     summary = empty_outbound_summary()
     items: list[dict[str, Any]] = []
     if not trip_db.is_file():
-        return {"summary": summary, "items": items}
+        return {
+            "summary": summary,
+            "items": items,
+            "items_total": 0,
+            "items_truncated": False,
+        }
 
     devices_by_id: dict[str, dict[str, Any]] = {
         str(d["device_id"]): dict(d) for d in devices if d.get("device_id")
     }
 
     # Index active grants by exact delivery tuple (dataset, travel, branch, source_device_id).
-    active_by_scope: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+    # Actual pull/confirm endpoints require BOTH active device AND can_write=True.
+    active_writable_by_scope: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
+    active_readonly_by_scope: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
     # Index active grants by (dataset_id, source_device_id) for rebound diagnostics.
     active_by_source: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for g in exchange_grants:
@@ -327,13 +414,18 @@ def classify_outbound_corrections(
         src = str(g.get("source_device_id") or "")
         if not (ds and tid and bid and src):
             continue
+        can_write = bool(g.get("can_write"))
         enriched_grant = {
             **g,
             "paired_device_id": pid,
             "device_name": str(dev.get("device_name") or pid),
             "device_status": "active",
+            "can_write": can_write,
         }
-        active_by_scope.setdefault((ds, tid, bid, src), []).append(enriched_grant)
+        if can_write:
+            active_writable_by_scope.setdefault((ds, tid, bid, src), []).append(enriched_grant)
+        else:
+            active_readonly_by_scope.setdefault((ds, tid, bid, src), []).append(enriched_grant)
         active_by_source.setdefault((ds, src), []).append(enriched_grant)
 
     # Index historical grants by exact scope and by (dataset_id, source_device_id).
@@ -365,7 +457,12 @@ def classify_outbound_corrections(
                 str(r[0]) for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")
             }
             if "exchange_outbound_operations" not in tables:
-                return {"summary": summary, "items": items}
+                return {
+                    "summary": summary,
+                    "items": items,
+                    "items_total": 0,
+                    "items_truncated": False,
+                }
 
             sessions_map: dict[str, tuple[str, bool]] = {}
             if "sessions" in tables:
@@ -424,25 +521,36 @@ def classify_outbound_corrections(
                 created_at = str(row["created_at"])
                 updated_at = str(row["updated_at"])
 
-                sess_meta = sessions_map.get(row_tid)
+                sess_meta = sessions_map.get(row_tid) if include_items else None
                 travel_title = (
                     f"{sess_meta[0]}（已归档）"
                     if (sess_meta is not None and sess_meta[1])
                     else (sess_meta[0] if sess_meta is not None else row_tid)
                 )
-                branch_title = branches_map.get((row_tid, row_bid), row_bid)
-                expense_title = _lookup_expense_title(
-                    db,
-                    revision_ids=(str(row["source_revision_id"]), str(row["expected_revision_id"])),
-                    entity_id=row_eid,
+                branch_title = (
+                    branches_map.get((row_tid, row_bid), row_bid) if include_items else row_bid
                 )
-                amount_cents = _extract_patch_amount_cents(row["raw_command_json"])
+                expense_title = (
+                    _lookup_expense_title(
+                        db,
+                        revision_ids=(
+                            str(row["source_revision_id"]),
+                            str(row["expected_revision_id"]),
+                        ),
+                        entity_id=row_eid,
+                    )
+                    if include_items
+                    else None
+                )
+                amount_cents = (
+                    _extract_patch_amount_cents(row["raw_command_json"]) if include_items else None
+                )
 
                 owner = resolve_outbound_patch_owner_sync(db, row)
                 owner_src = owner["source_device_id"] if owner is not None else None
                 origin_op_id = owner["origin_operation_id"] if owner is not None else None
 
-                # Resolve target device metadata (active first, then history).
+                # Resolve target device metadata (active writable, active readonly, then history).
                 target_device_id: str | None = None
                 target_device_name: str | None = None
                 target_device_status: str | None = None
@@ -459,14 +567,17 @@ def classify_outbound_corrections(
                     if owner is not None and owner_src is not None
                     else None
                 )
-                matched_active = active_by_scope.get(scope_key, []) if scope_key else []
+                matched_writable = active_writable_by_scope.get(scope_key, []) if scope_key else []
+                matched_readonly = active_readonly_by_scope.get(scope_key, []) if scope_key else []
                 matched_hist = sorted(
                     (history_by_scope.get(scope_key, []) if scope_key else [])
                     or (history_by_source.get(src_key, []) if src_key else []),
                     key=_history_sort_key,
                 )
                 matched_active_other_branch = (
-                    active_by_source.get(src_key, []) if (src_key and not matched_active) else []
+                    active_by_source.get(src_key, [])
+                    if (src_key and not matched_writable and not matched_readonly)
+                    else []
                 )
 
                 def _resolve_revoked_match(
@@ -486,8 +597,9 @@ def classify_outbound_corrections(
                     classification = "confirmed"
                     deliverable = False
                     reason = "confirmed"
-                    if matched_active:
-                        g0 = matched_active[0]
+                    matched_any_active = matched_writable or matched_readonly
+                    if matched_any_active:
+                        g0 = matched_any_active[0]
                         target_device_id = g0["paired_device_id"]
                         target_device_name = g0["device_name"]
                         target_device_status = "active"
@@ -510,11 +622,11 @@ def classify_outbound_corrections(
                     deliverable = False
                     reason = "origin_unverifiable"
                     summary["unknown_origin"] += 1
-                elif matched_active:
+                elif matched_writable:
                     classification = "deliverable"
                     deliverable = True
                     reason = "device_authorized_offline_or_pending"
-                    g0 = matched_active[0]
+                    g0 = matched_writable[0]
                     target_device_id = g0["paired_device_id"]
                     target_device_name = g0["device_name"]
                     target_device_status = "active"
@@ -523,6 +635,17 @@ def classify_outbound_corrections(
                         summary["deliverable_verification_pending"] += 1
                     else:
                         summary["deliverable_unsent"] += 1
+                elif matched_readonly:
+                    # Active grant exists on this exact branch, but can_write=False so pull/confirm
+                    # are rejected with 403 unauthorized -> NOT deliverable!
+                    classification = "undeliverable_ungranted"
+                    deliverable = False
+                    reason = "write_permission_disabled"
+                    g0 = matched_readonly[0]
+                    target_device_id = g0["paired_device_id"]
+                    target_device_name = g0["device_name"]
+                    target_device_status = "active"
+                    summary["undeliverable_ungranted"] += 1
                 else:
                     rev_entry = _resolve_revoked_match()
                     if rev_entry is not None:
@@ -591,41 +714,86 @@ def classify_outbound_corrections(
                 if classification != "confirmed":
                     summary["pending_total"] += 1
 
-                items.append(
-                    {
-                        "operation_id": str(row["operation_id"]),
-                        "dataset_id": row_ds,
-                        "travel_id": row_tid,
-                        "travel_title": travel_title,
-                        "branch_id": row_bid,
-                        "branch_title": branch_title,
-                        "entity_id": row_eid,
-                        "expense_title": expense_title,
-                        "amount_cents": amount_cents,
-                        "expected_revision_id": str(row["expected_revision_id"]),
-                        "source_revision_id": str(row["source_revision_id"]),
-                        "delivery_state": row_state,
-                        "classification": classification,
-                        "deliverable": deliverable,
-                        "reason": reason,
-                        "queued_timing": queued_timing,
-                        "owner_source_device_id": owner_src,
-                        "origin_operation_id": origin_op_id,
-                        "target_device_id": target_device_id,
-                        "target_device_name": target_device_name,
-                        "target_device_status": target_device_status,
-                        "revoked_at": revoked_at,
-                        "confirmed_mobile_revision_id": (
-                            str(row["confirmed_mobile_revision_id"])
-                            if row["confirmed_mobile_revision_id"]
-                            else None
-                        ),
-                        "confirmed_at": str(row["confirmed_at"]) if row["confirmed_at"] else None,
-                        "created_at": created_at,
-                        "updated_at": updated_at,
-                    }
-                )
+                if include_items:
+                    items.append(
+                        {
+                            "operation_id": str(row["operation_id"]),
+                            "dataset_id": row_ds,
+                            "travel_id": row_tid,
+                            "travel_title": travel_title,
+                            "branch_id": row_bid,
+                            "branch_title": branch_title,
+                            "entity_id": row_eid,
+                            "expense_title": expense_title,
+                            "amount_cents": amount_cents,
+                            "expected_revision_id": str(row["expected_revision_id"]),
+                            "source_revision_id": str(row["source_revision_id"]),
+                            "delivery_state": row_state,
+                            "classification": classification,
+                            "deliverable": deliverable,
+                            "reason": reason,
+                            "queued_timing": queued_timing,
+                            "owner_source_device_id": owner_src,
+                            "origin_operation_id": origin_op_id,
+                            "target_device_id": target_device_id,
+                            "target_device_name": target_device_name,
+                            "target_device_status": target_device_status,
+                            "revoked_at": revoked_at,
+                            "confirmed_mobile_revision_id": (
+                                str(row["confirmed_mobile_revision_id"])
+                                if row["confirmed_mobile_revision_id"]
+                                else None
+                            ),
+                            "confirmed_at": (
+                                str(row["confirmed_at"]) if row["confirmed_at"] else None
+                            ),
+                            "created_at": created_at,
+                            "updated_at": updated_at,
+                        }
+                    )
     except (sqlite3.Error, OSError, ValueError, TypeError):
-        return {"summary": empty_outbound_summary(), "items": []}
+        return {
+            "summary": empty_outbound_summary(),
+            "items": [],
+            "items_total": 0,
+            "items_truncated": False,
+        }
 
-    return {"summary": summary, "items": items}
+    items_total = summary["total"]
+    if not include_items:
+        return {
+            "summary": summary,
+            "items": [],
+            "items_total": items_total,
+            "items_truncated": items_total > 0,
+        }
+
+    safe_offset = max(0, int(offset))
+    items_truncated = False
+    if max_items is not None:
+        safe_limit = max(0, int(max_items))
+        if safe_offset == 0 and len(items) > safe_limit:
+            # Prioritize non-confirmed items so pending/revoked/unknown records are never crowded
+            # out by large confirmed history logs.
+            non_confirmed = [it for it in items if it["classification"] != "confirmed"]
+            confirmed = [it for it in items if it["classification"] == "confirmed"]
+            if len(non_confirmed) >= safe_limit:
+                items = non_confirmed[:safe_limit]
+            else:
+                remaining = safe_limit - len(non_confirmed)
+                items = non_confirmed + confirmed[-remaining:] if remaining > 0 else non_confirmed
+            items_truncated = True
+        else:
+            sliced = items[safe_offset : safe_offset + safe_limit]
+            items_truncated = safe_offset > 0 or (safe_offset + len(sliced)) < items_total
+            items = sliced
+    elif safe_offset > 0:
+        items = items[safe_offset:]
+        items_truncated = True
+
+    return {
+        "summary": summary,
+        "items": items,
+        "items_total": items_total,
+        "items_truncated": items_truncated,
+    }

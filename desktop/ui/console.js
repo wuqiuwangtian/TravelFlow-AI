@@ -670,15 +670,23 @@ function renderSync(busy) {
           for (const srcId of trip?.default_source_devices || []) {
             addCandidate(srcId, "隔离旅行配置默认来源（context.json）");
           }
+          const receiptSrcSet = new Set(trip?.receipt_source_devices || []);
           for (const item of candidates) {
             const owner = sourceOwnerBySrc.get(item.srcId);
             const belongsToOther = Boolean(owner && owner.paired_device_id !== dev.device_id);
+            const unmappedHistorical = !owner && receiptSrcSet.has(item.srcId);
             const row = el("div", "sync-source-item");
             const desc = el("span", "");
             if (belongsToOther) {
               const ownerStatusLabel = owner.status === "revoked" ? "已撤销设备" : "其他已配对设备";
               desc.appendChild(
                 el("span", "hint", `${item.label}（已归属${ownerStatusLabel}「${owner.device_name}」${owner.paired_device_id}，不可复用于新设备）：`)
+              );
+              desc.appendChild(el("span", "mono", item.srcId));
+              row.appendChild(desc);
+            } else if (unmappedHistorical) {
+              desc.appendChild(
+                el("span", "hint", `${item.label}（已有历史回执但未匹配当前配对映射，可能是旧版已撤权或外部来源，不可复用于新设备）：`)
               );
               desc.appendChild(el("span", "mono", item.srcId));
               row.appendChild(desc);
@@ -774,7 +782,10 @@ function renderSync(busy) {
         parts.push(`旧记录归属不明（已保留） ${outboxSummary.unknown_origin} 条`);
       }
       parts.push(`已确认历史 ${outboxSummary.confirmed} 条`);
-      outboxSummaryEl.textContent = `${parts.join(" · ")}（账目、已确认回执与更正历史均完整保留）`;
+      const truncNote = outbox?.items_truncated
+        ? `；当前列表已优先展示 ${outboxItems.length}/${outbox.items_total || outboxSummary.total} 条明细`
+        : "";
+      outboxSummaryEl.textContent = `${parts.join(" · ")}（账目、已确认回执与更正历史均完整保留${truncNote}）`;
     }
   }
   if (canDom && outboxListEl) {
@@ -820,11 +831,17 @@ function renderSync(busy) {
             "；该设备无法领取，新配对设备亦不会收到此更正。已保留账目、已确认回执与更正历史。";
         } else if (item.classification === "undeliverable_ungranted") {
           badgeClass = "sync-badge";
-          badgeText = "设备未授权当前分支 · 暂无法投递";
-          detailText =
-            item.reason === "device_repaired_ungranted"
-              ? `设备「${item.target_device_name || item.target_device_id}」已重新配对，尚未重新授权此分支；已保留记录。`
-              : `设备「${item.target_device_name || item.target_device_id}」已改绑至其他分支，当前分支暂无法投递；已保留记录。`;
+          if (item.reason === "write_permission_disabled") {
+            badgeText = "写入权限已关闭 · 暂无法投递";
+            detailText =
+              `设备「${item.target_device_name || item.target_device_id}」（${item.target_device_id}）当前未开启写入权限（can_write 关闭），无法领取或确认此更正；已保留记录。`;
+          } else {
+            badgeText = "设备未授权当前分支 · 暂无法投递";
+            detailText =
+              item.reason === "device_repaired_ungranted"
+                ? `设备「${item.target_device_name || item.target_device_id}」已重新配对，尚未重新授权此分支；已保留记录。`
+                : `设备「${item.target_device_name || item.target_device_id}」已改绑至其他分支，当前分支暂无法投递；已保留记录。`;
+          }
         } else if (item.classification === "unknown_origin") {
           badgeClass = "sync-badge";
           badgeText = "旧记录归属不明 · 暂无法投递";

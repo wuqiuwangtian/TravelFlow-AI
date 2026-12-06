@@ -196,7 +196,7 @@ def _control_call(
     try:
         conn.request(method, path, body=payload, headers=headers)
         resp = conn.getresponse()
-        return resp.status, json.loads(resp.read(1024 * 1024).decode("utf-8"))
+        return resp.status, json.loads(resp.read().decode("utf-8"))
     finally:
         conn.close()
 
@@ -561,7 +561,11 @@ def test_normal_source_db_revoke_outbox_classification_restart_and_new_device_is
         # Both pending corrections are currently deliverable (both phones merely offline).
         st_s1, status1 = _control_call(state_dir, "GET", "/control/status")
         assert st_s1 == 200
-        ob1 = status1["outbound_corrections"]
+        assert "outbound_corrections" not in status1
+        assert status1["outbound_corrections_summary"]["deliverable"] == 2
+        st_ob1, ob_resp1 = _control_call(state_dir, "GET", "/control/outbound-corrections")
+        assert st_ob1 == 200
+        ob1 = ob_resp1["outbound_corrections"]
         assert ob1["summary"]["deliverable"] == 2
         assert ob1["summary"]["undeliverable_revoked"] == 0
         assert ob1["summary"]["confirmed"] == 1
@@ -598,7 +602,10 @@ def test_normal_source_db_revoke_outbox_classification_restart_and_new_device_is
 
         st_s2, status2 = _control_call(state_dir, "GET", "/control/status")
         assert st_s2 == 200
-        ob2 = status2["outbound_corrections"]
+        assert status2["outbound_corrections_summary"]["undeliverable_revoked"] == 2
+        st_ob2, ob_resp2 = _control_call(state_dir, "GET", "/control/outbound-corrections")
+        assert st_ob2 == 200
+        ob2 = ob_resp2["outbound_corrections"]
         assert ob2["summary"]["deliverable"] == 1
         assert ob2["summary"]["undeliverable_revoked"] == 2
         assert ob2["summary"]["undeliverable_revoked_before"] == 1
@@ -637,7 +644,10 @@ def test_normal_source_db_revoke_outbox_classification_restart_and_new_device_is
         host2, port2, pin2 = info2["lan_host"], info2["lan_port"], info2["cert_sha256"]
         st_s3, status3 = _control_call(state_dir, "GET", "/control/status")
         assert st_s3 == 200
-        ob3 = status3["outbound_corrections"]
+        assert status3["outbound_corrections_summary"]["undeliverable_revoked"] == 2
+        st_ob3, ob_resp3 = _control_call(state_dir, "GET", "/control/outbound-corrections")
+        assert st_ob3 == 200
+        ob3 = ob_resp3["outbound_corrections"]
         assert ob3["summary"]["deliverable"] == 1
         assert ob3["summary"]["undeliverable_revoked"] == 2
         assert ob3["summary"]["undeliverable_revoked_before"] == 1
@@ -744,7 +754,10 @@ def test_normal_source_db_revoke_outbox_classification_restart_and_new_device_is
         # Final status & ledger/receipt preservation check:
         st_s4, status4 = _control_call(state_dir, "GET", "/control/status")
         assert st_s4 == 200
-        ob4 = status4["outbound_corrections"]
+        assert status4["outbound_corrections_summary"]["undeliverable_revoked"] == 2
+        st_ob4, ob_resp4 = _control_call(state_dir, "GET", "/control/outbound-corrections")
+        assert st_ob4 == 200
+        ob4 = ob_resp4["outbound_corrections"]
         assert ob4["summary"]["deliverable"] == 0
         assert ob4["summary"]["undeliverable_revoked"] == 2
         assert ob4["summary"]["confirmed"] == 2
@@ -974,7 +987,10 @@ def test_isolated_handoff_db_rebound_and_unknown_origin_legacy_records_preserved
     try:
         st_s, status = _control_call(state_dir, "GET", "/control/status")
         assert st_s == 200
-        ob = status["outbound_corrections"]
+        assert status["outbound_corrections_summary"]["unknown_origin"] == 2
+        st_ob, ob_resp = _control_call(state_dir, "GET", "/control/outbound-corrections")
+        assert st_ob == 200
+        ob = ob_resp["outbound_corrections"]
         assert ob["summary"]["deliverable"] == 0
         assert ob["summary"]["undeliverable_revoked"] == 1
         assert ob["summary"]["undeliverable_ungranted"] == 1
@@ -1007,3 +1023,619 @@ def test_isolated_handoff_db_rebound_and_unknown_origin_legacy_records_preserved
         assert st_pd == 200 and pull_d == {"ok": True, "items": []}
     finally:
         srv2.stop()
+
+
+# ---------------------------------------------------------------------------
+# Test 3: Legacy pre-upgrade revoked data (NO device_exchange_grant_history)
+# ---------------------------------------------------------------------------
+
+
+def test_legacy_pre_upgrade_revoked_data_preserves_unknown_origin_and_blocks_new_device(
+    tmp_path: Path,
+):
+    """Upgrading a pre-history pairing DB with a previously revoked device keeps unknown-origin
+    corrections intact and prevents any newly paired device from pulling or confirming them."""
+    source_db = tmp_path / "legacy-source" / "travel.sqlite"
+    source_db.parent.mkdir(mode=0o700)
+    state_dir = tmp_path / "legacy-pairing"
+    seed = _create_normal_app_db(source_db)
+    travel_id = seed["travel_id"]
+    branch_id = seed["branch_id"]
+    enabled = enable_source_sync(source_db)
+    dataset_id = str(enabled["dataset_id"])
+
+    # 1. Simulate a pre-upgrade pairing + expense create + desktop edit + revoke, then strip
+    #    device_exchange_grant_history so pairing.sqlite matches the exact pre-upgrade schema!
+    srv_old = ForegroundPairingServer(
+        state_dir,
+        bind_host="127.0.0.1",
+        port=0,
+        trip_db=source_db,
+        allow_source_sync=True,
+    )
+    info_old = srv_old.start()
+    try:
+        host, port, pin = info_old["lan_host"], info_old["lan_port"], info_old["cert_sha256"]
+        dev_old = _pair_device(
+            state_dir,
+            host=host,
+            port=port,
+            pin=pin,
+            device_id="legacy-revoked-dev",
+            device_name="旧版已撤权手机",
+        )
+        hdr_old = {
+            "Authorization": f"Bearer {dev_old['token']}",
+            "X-Device-Id": dev_old["device_id"],
+        }
+        assert (
+            _bind_device(
+                state_dir,
+                device_id="legacy-revoked-dev",
+                dataset_id=dataset_id,
+                source_device_id="biz-legacy-revoked",
+                travel_id=travel_id,
+                branch_id=branch_id,
+            )[0]
+            == 200
+        )
+        st_c, res_c = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-create",
+            expected_cert_sha256=pin,
+            raw_body=_make_create_bytes(
+                dataset_id=dataset_id,
+                source_device_id="biz-legacy-revoked",
+                operation_id="op-legacy-rev-create",
+                travel_id=travel_id,
+                branch_id=branch_id,
+                entity_id="exp-legacy-rev",
+                expected_revision_id=seed["head_revision_id"],
+                amount_cents=1723,
+                title="旧版已撤权消费",
+            ),
+            headers=hdr_old,
+        )
+        assert st_c == 200
+        v_created = res_c["receipt"]["result_revision_id"]
+        _desktop_put_expense(
+            source_db,
+            version_id=v_created,
+            expense_id="exp-legacy-rev",
+            title="旧版已撤权消费",
+            amount="21.50",
+            notes="手机离线记账",
+        )
+        assert (
+            _control_call(
+                state_dir,
+                "POST",
+                "/control/devices/revoke",
+                {"device_id": "legacy-revoked-dev"},
+            )[0]
+            == 200
+        )
+    finally:
+        srv_old.stop()
+
+    # Drop device_exchange_grant_history to reproduce exact pre-upgrade revoked DB state.
+    with closing(sqlite3.connect(state_dir / "pairing.sqlite")) as pdb:
+        pdb.execute("DROP TABLE IF EXISTS device_exchange_grant_history")
+        pdb.commit()
+
+    with closing(sqlite3.connect(source_db)) as db:
+        db.row_factory = sqlite3.Row
+        ob_row = db.execute(
+            "SELECT * FROM exchange_outbound_operations WHERE entity_id = 'exp-legacy-rev'"
+        ).fetchone()
+        assert ob_row is not None
+        legacy_op = dict(ob_row)
+
+    # 2. Boot upgraded server on the legacy pre-upgrade pairing DB.
+    srv_up = ForegroundPairingServer(
+        state_dir,
+        bind_host="127.0.0.1",
+        port=0,
+        trip_db=source_db,
+        allow_source_sync=True,
+    )
+    info_up = srv_up.start()
+    try:
+        host2, port2, pin2 = info_up["lan_host"], info_up["lan_port"], info_up["cert_sha256"]
+
+        # Unmapped legacy correction is preserved and honestly classified as unknown_origin.
+        st_ob, ob_resp = _control_call(state_dir, "GET", "/control/outbound-corrections")
+        assert st_ob == 200
+        ob = ob_resp["outbound_corrections"]
+        assert ob["summary"]["unknown_origin"] == 1
+        assert ob["summary"]["deliverable"] == 0
+        assert ob["items"][0]["operation_id"] == legacy_op["operation_id"]
+        assert ob["items"][0]["classification"] == "unknown_origin"
+        assert ob["items"][0]["reason"] == "device_mapping_unknown"
+        assert ob["items"][0]["deliverable"] is False
+
+        # Pair a brand-new device after upgrade:
+        dev_new = _pair_device(
+            state_dir,
+            host=host2,
+            port=port2,
+            pin=pin2,
+            device_id="post-upgrade-new-dev",
+            device_name="升级后新手机",
+        )
+        hdr_new = {
+            "Authorization": f"Bearer {dev_new['token']}",
+            "X-Device-Id": dev_new["device_id"],
+        }
+
+        # (a) Attempting to bind the new device to biz-legacy-revoked MUST be rejected (409)!
+        st_hijack, res_hijack = _bind_device(
+            state_dir,
+            device_id="post-upgrade-new-dev",
+            dataset_id=dataset_id,
+            source_device_id="biz-legacy-revoked",
+            travel_id=travel_id,
+            branch_id=branch_id,
+        )
+        assert st_hijack == 409 and res_hijack == {
+            "ok": False,
+            "error": "source_device_already_bound",
+        }
+
+        # (b) Bind new device with its own business source ID: it CANNOT pull OR confirm!
+        assert (
+            _bind_device(
+                state_dir,
+                device_id="post-upgrade-new-dev",
+                dataset_id=dataset_id,
+                source_device_id="biz-post-upgrade-new",
+                travel_id=travel_id,
+                branch_id=branch_id,
+            )[0]
+            == 200
+        )
+        st_pull, res_pull = pinned_https_request(
+            host2,
+            port2,
+            "POST",
+            "/exchange/expense-patch/pull",
+            expected_cert_sha256=pin2,
+            body={},
+            headers=hdr_new,
+        )
+        assert st_pull == 200 and res_pull == {"ok": True, "items": []}
+
+        forged_confirm = _confirm_payload(
+            legacy_op,
+            mobile_rev="m-forged-1",
+            travel_id=travel_id,
+            branch_id=branch_id,
+        )
+        st_conf, res_conf = pinned_https_request(
+            host2,
+            port2,
+            "POST",
+            "/exchange/expense-patch/confirm",
+            expected_cert_sha256=pin2,
+            body=forged_confirm,
+            headers=hdr_new,
+        )
+        assert st_conf == 403 and res_conf["confirmed"] is False
+
+        # (c) Legacy revoked device itself still gets 403 device_revoked on pull and confirm.
+        st_old_p, res_old_p = pinned_https_request(
+            host2,
+            port2,
+            "POST",
+            "/exchange/expense-patch/pull",
+            expected_cert_sha256=pin2,
+            body={},
+            headers=hdr_old,
+        )
+        assert st_old_p == 403 and res_old_p["error"] == "device_revoked"
+        st_old_c, res_old_c = pinned_https_request(
+            host2,
+            port2,
+            "POST",
+            "/exchange/expense-patch/confirm",
+            expected_cert_sha256=pin2,
+            body=forged_confirm,
+            headers=hdr_old,
+        )
+        assert st_old_c == 403 and res_old_c["error"] == "device_revoked"
+
+        # (d) Record stays preserved in SQLite as unsent + unknown_origin; ledger & receipt intact!
+        ledger = _read_ledger_and_receipts(source_db, branch_id)
+        assert ledger["expenses"]["exp-legacy-rev"] == 2150
+        assert len(ledger["receipts"]) == 1
+        assert ledger["outbound"][0]["delivery_state"] == "unsent"
+        st_ob2, ob_resp2 = _control_call(state_dir, "GET", "/control/outbound-corrections")
+        assert st_ob2 == 200
+        assert ob_resp2["outbound_corrections"]["summary"]["unknown_origin"] == 1
+        assert ob_resp2["outbound_corrections"]["summary"]["deliverable"] == 0
+    finally:
+        srv_up.stop()
+
+
+# ---------------------------------------------------------------------------
+# Test 4: Deliverable status strictly matches actual `can_write` permission
+# ---------------------------------------------------------------------------
+
+
+def test_deliverable_status_matches_actual_can_write_permission(tmp_path: Path):
+    """When an active grant has can_write=False, pull/confirm return 403 and status is NOT
+    deliverable; re-enabling can_write restores both deliverable status and pull/confirm."""
+    trip_work = tmp_path / "perm-trip"
+    state_dir = tmp_path / "perm-pairing"
+    ctx = _init_handoff_trip(trip_work)
+    trip_db = Path(ctx["database"])
+    dataset_id, travel_id, branch_id = (
+        str(ctx["dataset_id"]),
+        str(ctx["travel_id"]),
+        str(ctx["branch_id"]),
+    )
+
+    srv = ForegroundPairingServer(state_dir, bind_host="127.0.0.1", port=0, trip_db=trip_db)
+    info = srv.start()
+    try:
+        host, port, pin = info["lan_host"], info["lan_port"], info["cert_sha256"]
+        dev = _pair_device(
+            state_dir,
+            host=host,
+            port=port,
+            pin=pin,
+            device_id="perm-dev-1",
+            device_name="权限校验手机",
+        )
+        hdr = {"Authorization": f"Bearer {dev['token']}", "X-Device-Id": dev["device_id"]}
+
+        assert (
+            _bind_device(
+                state_dir,
+                device_id="perm-dev-1",
+                dataset_id=dataset_id,
+                source_device_id="perm-biz-1",
+                travel_id=travel_id,
+                branch_id=branch_id,
+            )[0]
+            == 200
+        )
+        st_c, res_c = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-create",
+            expected_cert_sha256=pin,
+            raw_body=_make_create_bytes(
+                dataset_id=dataset_id,
+                source_device_id="perm-biz-1",
+                operation_id="op-perm-create",
+                travel_id=travel_id,
+                branch_id=branch_id,
+                entity_id="exp-perm-1",
+                expected_revision_id=ctx["current_revision_id"],
+                amount_cents=1500,
+                title="门票",
+            ),
+            headers=hdr,
+        )
+        assert st_c == 200
+        v1 = res_c["receipt"]["result_revision_id"]
+        _desktop_put_expense(
+            trip_db,
+            version_id=v1,
+            expense_id="exp-perm-1",
+            title="门票",
+            amount="19.50",
+            notes="手机离线记账",
+        )
+
+        # With can_write=True: deliverable == 1.
+        st_ob1, ob1 = _control_call(state_dir, "GET", "/control/outbound-corrections")
+        assert st_ob1 == 200
+        assert ob1["outbound_corrections"]["summary"]["deliverable"] == 1
+        assert ob1["outbound_corrections"]["items"][0]["deliverable"] is True
+
+        # Switch same active device grant to read-only (can_write=False)!
+        st_ro, _ = _control_call(
+            state_dir,
+            "POST",
+            "/control/devices/bind-exchange",
+            {
+                "device_id": "perm-dev-1",
+                "dataset_id": dataset_id,
+                "source_device_id": "perm-biz-1",
+                "travel_id": travel_id,
+                "branch_id": branch_id,
+                "can_write": False,
+                "can_lookup_receipt": True,
+                "can_read_expense_snapshot": True,
+            },
+        )
+        assert st_ro == 200
+
+        # Actual pull & confirm return 403 unauthorized, AND status reports NOT deliverable!
+        st_p_ro, res_p_ro = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-patch/pull",
+            expected_cert_sha256=pin,
+            body={},
+            headers=hdr,
+        )
+        assert st_p_ro == 403 and res_p_ro == {"ok": False, "error": "unauthorized"}
+
+        st_stat, stat = _control_call(state_dir, "GET", "/control/status")
+        assert st_stat == 200
+        assert stat["outbound_corrections_summary"]["deliverable"] == 0
+        assert stat["outbound_corrections_summary"]["undeliverable_ungranted"] == 1
+        st_ob2, ob2 = _control_call(state_dir, "GET", "/control/outbound-corrections")
+        assert st_ob2 == 200
+        item_ro = ob2["outbound_corrections"]["items"][0]
+        assert item_ro["classification"] == "undeliverable_ungranted"
+        assert item_ro["deliverable"] is False
+        assert item_ro["reason"] == "write_permission_disabled"
+
+        # Re-enable can_write=True -> deliverable again AND pull/confirm succeed!
+        assert (
+            _bind_device(
+                state_dir,
+                device_id="perm-dev-1",
+                dataset_id=dataset_id,
+                source_device_id="perm-biz-1",
+                travel_id=travel_id,
+                branch_id=branch_id,
+            )[0]
+            == 200
+        )
+        st_ob3, ob3 = _control_call(state_dir, "GET", "/control/outbound-corrections")
+        assert st_ob3 == 200
+        assert ob3["outbound_corrections"]["summary"]["deliverable"] == 1
+        assert ob3["outbound_corrections"]["items"][0]["deliverable"] is True
+
+        st_p_ok, pull_ok = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-patch/pull",
+            expected_cert_sha256=pin,
+            body={},
+            headers=hdr,
+        )
+        assert st_p_ok == 200 and len(pull_ok["items"]) == 1
+        st_cf_ok, cf_ok = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-patch/confirm",
+            expected_cert_sha256=pin,
+            body=_confirm_payload(
+                pull_ok["items"][0],
+                mobile_rev="m-perm-1",
+                travel_id=travel_id,
+                branch_id=branch_id,
+            ),
+            headers=hdr,
+        )
+        assert st_cf_ok == 200 and cf_ok["confirmed"] is True
+    finally:
+        srv.stop()
+
+
+# ---------------------------------------------------------------------------
+# Test 5: Liveness & /control/status decoupled from huge history detail size
+# ---------------------------------------------------------------------------
+
+
+def test_liveness_decoupled_from_large_history_payload(tmp_path: Path):
+    """Even with >1.5 MB of historical outbound rows and grant history, /control/health and
+    /control/status stay tiny and fast while /control/outbound-corrections supports pagination."""
+    trip_work = tmp_path / "huge-trip"
+    state_dir = tmp_path / "huge-pairing"
+    ctx = _init_handoff_trip(trip_work)
+    trip_db = Path(ctx["database"])
+    dataset_id, travel_id, branch_id = (
+        str(ctx["dataset_id"]),
+        str(ctx["travel_id"]),
+        str(ctx["branch_id"]),
+    )
+
+    srv = ForegroundPairingServer(state_dir, bind_host="127.0.0.1", port=0, trip_db=trip_db)
+    info = srv.start()
+    try:
+        host, port, pin = info["lan_host"], info["lan_port"], info["cert_sha256"]
+        dev_a = _pair_device(
+            state_dir, host=host, port=port, pin=pin, device_id="huge-dev-a", device_name="旧机 A"
+        )
+        dev_b = _pair_device(
+            state_dir, host=host, port=port, pin=pin, device_id="huge-dev-b", device_name="离线机 B"
+        )
+        hdr_a = {"Authorization": f"Bearer {dev_a['token']}", "X-Device-Id": dev_a["device_id"]}
+        hdr_b = {"Authorization": f"Bearer {dev_b['token']}", "X-Device-Id": dev_b["device_id"]}
+        assert (
+            _bind_device(
+                state_dir,
+                device_id="huge-dev-a",
+                dataset_id=dataset_id,
+                source_device_id="huge-biz-a",
+                travel_id=travel_id,
+                branch_id=branch_id,
+            )[0]
+            == 200
+        )
+        assert (
+            _bind_device(
+                state_dir,
+                device_id="huge-dev-b",
+                dataset_id=dataset_id,
+                source_device_id="huge-biz-b",
+                travel_id=travel_id,
+                branch_id=branch_id,
+            )[0]
+            == 200
+        )
+
+        # Create one expense per device, edit both, then revoke dev_a.
+        st_ca, res_ca = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-create",
+            expected_cert_sha256=pin,
+            raw_body=_make_create_bytes(
+                dataset_id=dataset_id,
+                source_device_id="huge-biz-a",
+                operation_id="op-huge-ca",
+                travel_id=travel_id,
+                branch_id=branch_id,
+                entity_id="exp-huge-a",
+                expected_revision_id=ctx["current_revision_id"],
+                amount_cents=1000,
+                title="饮品 A",
+            ),
+            headers=hdr_a,
+        )
+        assert st_ca == 200
+        v1 = res_ca["receipt"]["result_revision_id"]
+        st_cb, res_cb = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-create",
+            expected_cert_sha256=pin,
+            raw_body=_make_create_bytes(
+                dataset_id=dataset_id,
+                source_device_id="huge-biz-b",
+                operation_id="op-huge-cb",
+                travel_id=travel_id,
+                branch_id=branch_id,
+                entity_id="exp-huge-b",
+                expected_revision_id=v1,
+                amount_cents=2000,
+                title="饮品 B",
+            ),
+            headers=hdr_b,
+        )
+        assert st_cb == 200
+        v2 = res_cb["receipt"]["result_revision_id"]
+        v3 = _desktop_put_expense(
+            trip_db,
+            version_id=v2,
+            expense_id="exp-huge-a",
+            title="饮品 A",
+            amount="12.00",
+            notes="手机离线记账",
+        )
+        _desktop_put_expense(
+            trip_db,
+            version_id=v3,
+            expense_id="exp-huge-b",
+            title="饮品 B",
+            amount="22.00",
+            notes="手机离线记账",
+        )
+        assert (
+            _control_call(
+                state_dir, "POST", "/control/devices/revoke", {"device_id": "huge-dev-a"}
+            )[0]
+            == 200
+        )
+
+        # Inject 1,200 confirmed outbound rows (>1.5 MB raw JSON) + 200 grant history rows.
+        padding = "x" * 1200
+        big_raw = json.dumps({"patch": {"amount_cents": 500}, "pad": padding})
+        with closing(sqlite3.connect(trip_db)) as db:
+            rows_to_insert = [
+                (
+                    dataset_id,
+                    "desktop-device-1",
+                    f"op-hist-confirmed-{i:04d}",
+                    CANONICAL_PROFILE,
+                    "deadbeef",
+                    "{}",
+                    big_raw,
+                    v2,
+                    v3,
+                    travel_id,
+                    branch_id,
+                    "exp-huge-a",
+                    dataset_id,
+                    "huge-biz-a",
+                    "op-huge-ca",
+                    "confirmed",
+                    f"m-hist-{i:04d}",
+                    "2026-12-01T00:00:00+00:00",
+                    "2026-12-01T00:00:00+00:00",
+                    "2026-12-01T00:00:00+00:00",
+                )
+                for i in range(1200)
+            ]
+            db.executemany(
+                "INSERT INTO exchange_outbound_operations("
+                "dataset_id, source_device_id, operation_id, kind, canonical_profile, "
+                "intent_sha256, canonical_intent_json, raw_command_json, expected_revision_id, "
+                "source_revision_id, session_id, branch_id, entity_id, "
+                "origin_dataset_id, origin_source_device_id, origin_operation_id, "
+                "delivery_state, confirmed_mobile_revision_id, confirmed_at, created_at, "
+                "updated_at) VALUES (?, ?, ?, 'expense.patch', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                "?, ?, ?, ?, ?, ?)",
+                rows_to_insert,
+            )
+            db.commit()
+
+        with closing(sqlite3.connect(state_dir / "pairing.sqlite")) as pdb:
+            pdb.executemany(
+                "INSERT INTO device_exchange_grant_history("
+                "paired_device_id, device_name, dataset_id, source_device_id, "
+                "travel_id, branch_id, grant_version, granted_at, ended_at, end_reason"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'rebound')",
+                [
+                    (
+                        f"hist-dev-{i}",
+                        f"历史设备 {i} " + ("z" * 400),
+                        dataset_id,
+                        f"hist-biz-{i}",
+                        travel_id,
+                        branch_id,
+                        f"gv-000000000000-{i + 1}",
+                        "2026-12-01T00:00:00+00:00",
+                        "2026-12-01T00:01:00+00:00",
+                    )
+                    for i in range(200)
+                ],
+            )
+            pdb.commit()
+
+        # 1. /control/health is tiny (< 1 KB) and O(1).
+        st_h, health = _control_call(state_dir, "GET", "/control/health")
+        assert st_h == 200 and health["ok"] is True and health["status"] == "ok"
+        assert len(json.dumps(health).encode("utf-8")) < 1024
+
+        # 2. /control/status stays small (< 32 KB) with O(1) summary and NO unbounded detail lists!
+        st_s, status = _control_call(state_dir, "GET", "/control/status")
+        assert st_s == 200 and status["ok"] is True
+        assert "outbound_corrections" not in status
+        assert "exchange_grant_history" not in status
+        assert len(json.dumps(status).encode("utf-8")) < 32 * 1024
+        assert status["outbound_corrections_summary"]["total"] == 1202
+        assert status["outbound_corrections_summary"]["confirmed"] == 1200
+        assert status["outbound_corrections_summary"]["deliverable"] == 1
+        assert status["outbound_corrections_summary"]["undeliverable_revoked"] == 1
+
+        # 3. /control/outbound-corrections?limit=10 prioritizes pending/revoked items!
+        st_ob, ob_page = _control_call(
+            state_dir, "GET", "/control/outbound-corrections?limit=10&offset=0"
+        )
+        assert st_ob == 200
+        ob = ob_page["outbound_corrections"]
+        assert ob["summary"]["total"] == 1202
+        assert ob["items_total"] == 1202
+        assert ob["items_truncated"] is True
+        assert len(ob["items"]) == 10
+        top_classes = [it["classification"] for it in ob["items"][:2]]
+        assert set(top_classes) == {"deliverable", "undeliverable_revoked"}
+    finally:
+        srv.stop()
