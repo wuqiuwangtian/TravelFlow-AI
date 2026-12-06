@@ -543,3 +543,9 @@ $env:TRAVELFLOW_SYNC_PYTHON = "$env:TEMP\travelflow-win-py313-venv\Scripts\pytho
 - **未启动旅行助手时**：点击「在隔离体验中填入并预览此库」自动填入 `profile = application-qa`、`database = <state_dir>/lan-sync/trip/travel.sqlite` 并复用既有 `/api/inspect` → 人工勾选确认 → `/api/start` 路径启动；启动时将选择持久化到 `preferences.json`，关闭重开管理器后仍保留该数据来源。
 - **已运行同一隔离同步库且就绪时**：管理页显示直达链接「在旅行页面打开「<旅行名> / <分支名>」」（`/chat/<travel_id>?branch=<branch_id>`），随管理页切换目标旅行／分支即时更新；目标归档或不可用时隐藏链接。
 - **已有实例打开其他数据库时**：管理页禁用一键填入并隐藏打开链接，以告警明确列出当前打开库与隔离同步库、说明**已保留原实例**；后端 `Console.launch` 同样拒绝切换并保留原运行实例与配置，须先点击「停止旅行助手」后再切换。
+
+### 8.3 管理页更正状态
+
+管理页按选中旅行分支汇总更正，最多展示 40 条明细，优先显示未确认记录。「授权有效可发」表示手机连接后有权领取或确认；手机是否正在联网由手机端核对。关闭写权限、改绑分支、撤销设备或旧记录无法确认归属时，账目与历史仍保留。
+
+本地控制端以 `GET /control/health` 核对服务存活，`GET /control/status` 返回汇总。读取明细使用 `GET /control/outbound-corrections?limit=40&offset=0`，单页最多 100 条，可用 `travel_id` 和 `branch_id` 筛选。业务授权需要服务已打开相应的业务库，以便检查旧记录的接收设备。

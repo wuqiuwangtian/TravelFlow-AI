@@ -21,6 +21,7 @@ let lastSyncConfigSig = null;
 let syncDirty = false;
 let lastPendingSig = null;
 let lastDevicesSig = null;
+let lastOutboxSig = null;
 let lastTripsSig = null;
 let syncTargetDraft = null;
 const syncSourceDrafts = new Map();
@@ -124,11 +125,42 @@ function renderSync(busy) {
     : trip
       ? `${trip.title}（${trip.branch_title || trip.branch_id}） · 旅行 ${trip.travel_id} · 分支 ${trip.branch_id} · 数据集 ${trip.dataset_id}`
       : "首次启动时自动初始化隔离测试旅行（北京三日游）";
-  byId("sync-ledger").textContent = targetUnavailable
-    ? "当前选中目标不可用，请先重新选择可用旅行与分支"
-    : trip && trip.expense_count !== null
-      ? `${trip.expense_count} 笔消费 · 共 ${formatYuan(trip.paid_cents)} · 分支头 ${trip.head_revision_id} · 待发更正 ${trip.pending_outbound_count} / 已确认 ${trip.confirmed_outbound_count}`
-      : "尚未初始化";
+  const outbox = sync.outbound_corrections || null;
+  const outboxSummary = outbox?.summary || null;
+  const outboxItems = Array.isArray(outbox?.items) ? outbox.items : [];
+  if (targetUnavailable) {
+    byId("sync-ledger").textContent = "当前选中目标不可用，请先重新选择可用旅行与分支";
+  } else if (trip && trip.expense_count !== null) {
+    let queueText;
+    if (typeof trip.deliverable_outbound_count === "number" || outboxSummary) {
+      const deliverable = typeof trip.deliverable_outbound_count === "number"
+        ? trip.deliverable_outbound_count
+        : Number(outboxSummary?.deliverable || 0);
+      const revoked = typeof trip.revoked_outbound_count === "number"
+        ? trip.revoked_outbound_count
+        : Number(outboxSummary?.undeliverable_revoked || 0);
+      const ungranted = typeof trip.ungranted_outbound_count === "number"
+        ? trip.ungranted_outbound_count
+        : Number(outboxSummary?.undeliverable_ungranted || 0);
+      const unknown = typeof trip.unknown_origin_outbound_count === "number"
+        ? trip.unknown_origin_outbound_count
+        : Number(outboxSummary?.unknown_origin || 0);
+      const parts = [
+        `授权有效可发 ${deliverable}`,
+        `已撤权无法投递 ${revoked}`,
+      ];
+      if (ungranted > 0) parts.push(`未授权暂不可发 ${ungranted}`);
+      if (unknown > 0) parts.push(`归属不明 ${unknown}`);
+      parts.push(`已确认 ${trip.confirmed_outbound_count}`);
+      queueText = parts.join(" / ");
+    } else {
+      queueText = `待发更正 ${trip.pending_outbound_count} / 已确认 ${trip.confirmed_outbound_count}`;
+    }
+    byId("sync-ledger").textContent =
+      `${trip.expense_count} 笔消费 · 共 ${formatYuan(trip.paid_cents)} · 分支头 ${trip.head_revision_id} · ${queueText}`;
+  } else {
+    byId("sync-ledger").textContent = "尚未初始化";
+  }
 
   const useTripDbBtn = byId("sync-use-trip-db");
   const openTripLink = byId("sync-open-trip");
@@ -349,6 +381,46 @@ function renderSync(busy) {
 
   const devices = sync.devices || [];
   const grantsByDev = new Map((sync.exchange_grants || []).map((g) => [g.paired_device_id, g]));
+  const grantHistory = Array.isArray(sync.exchange_grant_history) ? sync.exchange_grant_history : [];
+  const historyByDev = new Map();
+  for (const h of grantHistory) {
+    if (!h?.paired_device_id) continue;
+    const arr = historyByDev.get(h.paired_device_id) || [];
+    arr.push(h);
+    historyByDev.set(h.paired_device_id, arr);
+  }
+  const devicesById = new Map(devices.map((d) => [d.device_id, d]));
+  const currentDatasetId = trip?.dataset_id || null;
+  const sourceOwnerBySrc = new Map();
+  for (const g of sync.exchange_grants || []) {
+    if (!g?.source_device_id) continue;
+    if (currentDatasetId && g.dataset_id && g.dataset_id !== currentDatasetId) continue;
+    const ownerDev = devicesById.get(g.paired_device_id);
+    sourceOwnerBySrc.set(g.source_device_id, {
+      paired_device_id: g.paired_device_id,
+      device_name: ownerDev?.device_name || g.paired_device_id,
+      status: ownerDev?.status || "active",
+    });
+  }
+  for (const h of grantHistory) {
+    if (!h?.source_device_id || sourceOwnerBySrc.has(h.source_device_id)) continue;
+    if (currentDatasetId && h.dataset_id && h.dataset_id !== currentDatasetId) continue;
+    const ownerDev = devicesById.get(h.paired_device_id);
+    sourceOwnerBySrc.set(h.source_device_id, {
+      paired_device_id: h.paired_device_id,
+      device_name: ownerDev?.device_name || h.device_name || h.paired_device_id,
+      status: ownerDev?.status || (h.end_reason === "revoked" ? "revoked" : "inactive"),
+    });
+  }
+  const revokedOutboxCountByDev = new Map();
+  for (const item of outboxItems) {
+    if (item.classification === "undeliverable_revoked" && item.target_device_id) {
+      revokedOutboxCountByDev.set(
+        item.target_device_id,
+        (revokedOutboxCountByDev.get(item.target_device_id) || 0) + 1
+      );
+    }
+  }
   const observedMap = sync.observed_source_devices || {};
   byId("sync-devices-empty").hidden = devices.length > 0;
   if (canDom) {
@@ -357,7 +429,9 @@ function renderSync(busy) {
       running: sync.running,
       devices,
       grants: sync.exchange_grants || [],
+      grantHistory,
       observed: observedMap,
+      outboxSummary,
       selectedTravelId: trip?.travel_id || null,
       selectedBranchId: trip?.branch_id || null,
       selectedTripTitle: trip?.title || null,
@@ -424,6 +498,30 @@ function renderSync(busy) {
           );
         } else if (dev.status === "active") {
           card.appendChild(el("p", "hint", "已配对但尚未授权旅行：此时提交消费、查询回执、读取消费快照与读取行程快照均会被拒绝（403）。请先核对下方待授权目标与手机业务来源 ID 再单独授权。"));
+        } else if (dev.status === "revoked") {
+          const hist = historyByDev.get(dev.device_id) || [];
+          const lastHist = hist.length > 0 ? hist[hist.length - 1] : null;
+          if (lastHist) {
+            const histTripLabel = `${lastHist.travel_title || lastHist.travel_id} / ${lastHist.branch_title || lastHist.branch_id}`;
+            card.appendChild(
+              el(
+                "p",
+                "hint mono",
+                `撤销前授权映射：${histTripLabel} · 业务来源 ID：${lastHist.source_device_id}` +
+                  (dev.revoked_at ? ` · 撤销时间：${dev.revoked_at}` : "")
+              )
+            );
+          }
+          const revCount = revokedOutboxCountByDev.get(dev.device_id) || 0;
+          card.appendChild(
+            el(
+              "p",
+              revCount > 0 ? "sync-warn" : "hint",
+              revCount > 0
+                ? `该设备已撤销，当前目标分支有 ${revCount} 条关联桌面更正无法投递（账目、已确认回执与更正历史已保留；该设备无法领取，新配对设备亦不会收到）。`
+                : "该设备已撤销，无法再读取或领取更正；既有账目与已确认回执保持不变。"
+            )
+          );
         }
         if (dev.status === "active") {
           const targetKey = trip ? `${dev.device_id}@${trip.travel_id}:${trip.branch_id}` : dev.device_id;
@@ -572,23 +670,42 @@ function renderSync(busy) {
           for (const srcId of trip?.default_source_devices || []) {
             addCandidate(srcId, "隔离旅行配置默认来源（context.json）");
           }
+          const receiptSrcSet = new Set(trip?.receipt_source_devices || []);
           for (const item of candidates) {
+            const owner = sourceOwnerBySrc.get(item.srcId);
+            const belongsToOther = Boolean(owner && owner.paired_device_id !== dev.device_id);
+            const unmappedHistorical = !owner && receiptSrcSet.has(item.srcId);
             const row = el("div", "sync-source-item");
             const desc = el("span", "");
-            desc.appendChild(el("span", "hint", `${item.label}：`));
-            desc.appendChild(el("span", "mono", item.srcId));
-            row.appendChild(desc);
-            const fillBtn = el("button", "secondary sync-source-btn", "核对并填入");
-            fillBtn.type = "button";
-            fillBtn.disabled = busy || !sync.running;
-            fillBtn.dataset.fillSource = item.srcId;
-            fillBtn.addEventListener("click", () => {
-              input.value = item.srcId;
-              syncSourceDrafts.set(dev.device_id, item.srcId);
-              syncAuthControls();
-              authBtn.focus();
-            });
-            row.appendChild(fillBtn);
+            if (belongsToOther) {
+              const ownerStatusLabel = owner.status === "revoked" ? "已撤销设备" : "其他已配对设备";
+              desc.appendChild(
+                el("span", "hint", `${item.label}（已归属${ownerStatusLabel}「${owner.device_name}」${owner.paired_device_id}，不可复用于新设备）：`)
+              );
+              desc.appendChild(el("span", "mono", item.srcId));
+              row.appendChild(desc);
+            } else if (unmappedHistorical) {
+              desc.appendChild(
+                el("span", "hint", `${item.label}（已有历史回执但未匹配当前配对映射，可能是旧版已撤权或外部来源，不可复用于新设备）：`)
+              );
+              desc.appendChild(el("span", "mono", item.srcId));
+              row.appendChild(desc);
+            } else {
+              desc.appendChild(el("span", "hint", `${item.label}：`));
+              desc.appendChild(el("span", "mono", item.srcId));
+              row.appendChild(desc);
+              const fillBtn = el("button", "secondary sync-source-btn", "核对并填入");
+              fillBtn.type = "button";
+              fillBtn.disabled = busy || !sync.running;
+              fillBtn.dataset.fillSource = item.srcId;
+              fillBtn.addEventListener("click", () => {
+                input.value = item.srcId;
+                syncSourceDrafts.set(dev.device_id, item.srcId);
+                syncAuthControls();
+                authBtn.focus();
+              });
+              row.appendChild(fillBtn);
+            }
             sourcesBox.appendChild(row);
           }
           sourcesBox.appendChild(
@@ -644,6 +761,121 @@ function renderSync(busy) {
           card.appendChild(actions);
         }
         box.appendChild(card);
+      }
+    }
+  }
+
+  const outboxSummaryEl = byId("sync-outbox-summary");
+  const outboxListEl = byId("sync-outbox-list");
+  if (outboxSummaryEl) {
+    if (!outboxSummary || outboxSummary.total === 0) {
+      outboxSummaryEl.textContent = "当前目标分支暂无桌面更正记录。";
+    } else {
+      const parts = [
+        `授权有效（手机连接后可领取或确认） ${outboxSummary.deliverable} 条`,
+        `设备已撤权无法投递 ${outboxSummary.undeliverable_revoked} 条`,
+      ];
+      if (outboxSummary.undeliverable_ungranted > 0) {
+        parts.push(`投递权限不足 ${outboxSummary.undeliverable_ungranted} 条`);
+      }
+      if (outboxSummary.unknown_origin > 0) {
+        parts.push(`旧记录归属不明（已保留） ${outboxSummary.unknown_origin} 条`);
+      }
+      parts.push(`已确认历史 ${outboxSummary.confirmed} 条`);
+      const truncNote = outbox?.items_truncated
+        ? `；当前列表已优先展示 ${outboxItems.length}/${outbox.items_total || outboxSummary.total} 条明细`
+        : "";
+      outboxSummaryEl.textContent = `${parts.join(" · ")}（账目、已确认回执与更正历史均完整保留${truncNote}）`;
+    }
+  }
+  if (canDom && outboxListEl) {
+    const outboxSig = JSON.stringify({ outboxSummary, outboxItems });
+    if (outboxSig !== lastOutboxSig) {
+      lastOutboxSig = outboxSig;
+      outboxListEl.textContent = "";
+      for (const item of outboxItems) {
+        const card = el("div", "sync-card");
+        card.dataset.operationId = item.operation_id;
+        card.dataset.classification = item.classification;
+        const head = el("div", "sync-card-head");
+        const expLabel = item.expense_title
+          ? `${item.expense_title}（${item.entity_id}）`
+          : item.entity_id;
+        head.appendChild(
+          el("span", "sync-card-title", `${expLabel} · 更正为 ${formatYuan(item.amount_cents)}`)
+        );
+        let badgeClass = "sync-badge";
+        let badgeText = "待核对";
+        let detailText = "";
+        if (item.classification === "deliverable") {
+          badgeClass = "sync-badge sync-badge-ok";
+          badgeText =
+            item.delivery_state === "verification_pending"
+              ? "已下发待确认 · 手机连接后可核验"
+              : "待领取 · 手机连接后可接收";
+          detailText =
+            `目标设备「${item.target_device_name || item.target_device_id}」（${item.target_device_id}）仍具当前分支有效授权；` +
+            `手机连接后可继续领取并确认此更正。`;
+        } else if (item.classification === "undeliverable_revoked") {
+          badgeClass = "sync-badge sync-badge-danger";
+          const timingLabel =
+            item.queued_timing === "after_revoke"
+              ? "撤权后桌面新增更正"
+              : item.queued_timing === "before_revoke"
+                ? "撤权前已排队更正"
+                : "设备已撤权";
+          badgeText = `设备已撤权 · 无法投递（${timingLabel}）`;
+          detailText =
+            `归属设备「${item.target_device_name || item.target_device_id}」（${item.target_device_id}）` +
+            (item.revoked_at ? `已于 ${item.revoked_at} 撤销` : "已撤销") +
+            "；该设备无法领取，新配对设备亦不会收到此更正。已保留账目、已确认回执与更正历史。";
+        } else if (item.classification === "undeliverable_ungranted") {
+          badgeClass = "sync-badge";
+          if (item.reason === "write_permission_disabled") {
+            badgeText = "写入权限已关闭 · 暂无法投递";
+            detailText =
+              `设备「${item.target_device_name || item.target_device_id}」（${item.target_device_id}）当前未开启写入权限（can_write 关闭），无法领取或确认此更正；已保留记录。`;
+          } else {
+            badgeText = "设备未授权当前分支 · 暂无法投递";
+            detailText =
+              item.reason === "device_repaired_ungranted"
+                ? `设备「${item.target_device_name || item.target_device_id}」已重新配对，尚未重新授权此分支；已保留记录。`
+                : `设备「${item.target_device_name || item.target_device_id}」已改绑至其他分支，当前分支暂无法投递；已保留记录。`;
+          }
+        } else if (item.classification === "unknown_origin") {
+          badgeClass = "sync-badge";
+          badgeText = "旧记录归属不明 · 暂无法投递";
+          detailText =
+            item.reason === "origin_unverifiable"
+              ? "该旧更正记录无法唯一确认原始手机新增回执，已按原样保留，不会向任何设备误投。"
+              : "未在当前配对记录中匹配到该业务来源设备的配对映射，已按原样保留，不会向其他设备误投。";
+        } else if (item.classification === "confirmed") {
+          badgeClass = "sync-badge";
+          badgeText = "已确认送达（历史保留）";
+          detailText =
+            `手机已确认（结果版本 ${item.confirmed_mobile_revision_id || "—"}` +
+            (item.confirmed_at ? ` · ${item.confirmed_at}` : "") +
+            "）。" +
+            (item.target_device_status === "revoked"
+              ? "原设备后续已撤销，此条已确认回执与账目历史保持不变。"
+              : "");
+        }
+        head.appendChild(el("span", badgeClass, badgeText));
+        card.appendChild(head);
+        card.appendChild(
+          el(
+            "p",
+            "hint mono",
+            `操作 ID：${item.operation_id} · 业务来源：${item.owner_source_device_id || "归属不明"} · ` +
+              `版本 ${item.expected_revision_id} → ${item.source_revision_id} · 队列状态：${item.delivery_state}`
+          )
+        );
+        if (detailText) {
+          card.appendChild(
+            el("p", item.classification === "undeliverable_revoked" ? "sync-warn" : "hint", detailText)
+          );
+        }
+        outboxListEl.appendChild(card);
       }
     }
   }

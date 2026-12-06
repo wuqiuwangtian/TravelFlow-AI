@@ -3247,6 +3247,404 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(snap_reopened["sync"]["trip"]["pending_outbound_count"], 0)
         self.assertEqual(snap_reopened["sync"]["trip"]["confirmed_outbound_count"], 1)
 
+    def test_console_distinguishes_offline_deliverable_vs_revoked_outbox_across_restart(self):
+        backend_py = sync_backend_python()
+        if backend_py is None:
+            self.skipTest("backend Python 3.13+ venv not available")
+
+        def wait_sync_idle(rec: dict, timeout: float = 30.0) -> dict:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                snap = console_request(rec, "/api/state")
+                if not snap.get("busy"):
+                    return snap
+                time.sleep(0.1)
+            self.fail("console stayed busy")
+
+        def pair_via_console(rec: dict, *, dev_id: str, dev_name: str) -> tuple[str, str, int, str]:
+            console_request(rec, "/api/sync-open-pairing", {"ttl_seconds": 120})
+            snap_p = wait_sync_idle(rec)
+            bundle = snap_p["sync"]["pairing"]
+            self.assertIsNotNone(bundle)
+            host, port = bundle["lan_host"], int(bundle["lan_port"])
+            pin = bundle["cert_sha256"]
+            nonce = f"nonce-{dev_id}"
+            st_r, req = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/pair/request",
+                expected_cert_sha256=pin,
+                body={
+                    "pairing_session_id": bundle["pairing_session_id"],
+                    "pairing_code": bundle["pairing_code"],
+                    "device_id": dev_id,
+                    "device_name": dev_name,
+                    "client_nonce": nonce,
+                },
+            )
+            self.assertEqual(st_r, 200)
+            sas = compute_sas_code(
+                pairing_code=bundle["pairing_code"],
+                cert_sha256=pin,
+                pairing_session_id=bundle["pairing_session_id"],
+                device_id=dev_id,
+                client_nonce=nonce,
+                server_nonce=req["server_nonce"],
+            )
+            console_request(
+                rec,
+                "/api/sync-approve",
+                {"request_id": req["request_id"], "sas_code": sas},
+            )
+            wait_sync_idle(rec)
+            st_c, comp = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/pair/complete",
+                expected_cert_sha256=pin,
+                body={
+                    "request_id": req["request_id"],
+                    "device_id": dev_id,
+                    "client_nonce": nonce,
+                    "sas_code": sas,
+                },
+            )
+            self.assertEqual(st_c, 200)
+            return str(comp["device_token"]), host, port, pin
+
+        def desktop_edit_amount(
+            db_path: Path, *, version_id: str, expense_id: str, title: str, amount: str
+        ) -> str:
+            script = (
+                "import asyncio, sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, str(Path('backend').resolve()))\n"
+                "sys.path.insert(0, str(Path('backend/tests').resolve()))\n"
+                "from test_exchange_receive_trip import _open_isolated_app, _close_isolated_app\n"
+                "async def main():\n"
+                "    conn, _s, cp_cm, _g, client = await _open_isolated_app(Path(sys.argv[1]))\n"
+                "    try:\n"
+                "        r = await client.put(\n"
+                "            f'/api/versions/{sys.argv[2]}/expenses/{sys.argv[3]}',\n"
+                "            json={'title': sys.argv[4], 'amount': sys.argv[5], "
+                "'category': 'meal', 'notes': 'console-test'},\n"
+                "        )\n"
+                "        assert r.status_code == 200, r.text\n"
+                "        print(r.json()['version']['id'])\n"
+                "    finally:\n"
+                "        await _close_isolated_app(conn, cp_cm, client)\n"
+                "asyncio.run(main())\n"
+            )
+            proc = subprocess.run(
+                [
+                    str(backend_py),
+                    "-c",
+                    script,
+                    str(db_path),
+                    version_id,
+                    expense_id,
+                    title,
+                    amount,
+                ],
+                cwd=Path(__file__).resolve().parents[2],
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                check=True,
+            )
+            return proc.stdout.strip().splitlines()[-1]
+
+        record = open_console(self.folder, browser=False)
+        console_request(record, "/api/sync-start", {"bind_host": "127.0.0.1", "port": 0})
+        snap_started = wait_sync_idle(record)
+        self.assertTrue(snap_started["sync"]["running"])
+        trip = snap_started["sync"]["trip"]
+        trip_db = Path(trip["database"])
+        dataset_id, travel_id, branch_id = trip["dataset_id"], trip["travel_id"], trip["branch_id"]
+        head_rev = trip["head_revision_id"]
+
+        # Pair & authorize Phone A (to be revoked) and Phone B (stays active offline).
+        tok_a, host, port, pin = pair_via_console(
+            record, dev_id="console-dev-a", dev_name="控制台手机 A"
+        )
+        tok_b, _, _, _ = pair_via_console(record, dev_id="console-dev-b", dev_name="控制台手机 B")
+        hdr_a = {"Authorization": f"Bearer {tok_a}", "X-Device-Id": "console-dev-a"}
+        hdr_b = {"Authorization": f"Bearer {tok_b}", "X-Device-Id": "console-dev-b"}
+
+        for dev_id, src_id in (
+            ("console-dev-a", "console-biz-a"),
+            ("console-dev-b", "console-biz-b"),
+        ):
+            console_request(
+                record,
+                "/api/sync-authorize",
+                {
+                    "device_id": dev_id,
+                    "source_device_id": src_id,
+                    "travel_id": travel_id,
+                    "branch_id": branch_id,
+                },
+            )
+            wait_sync_idle(record)
+
+        def create_cmd(src_id: str, op_id: str, eid: str, exp_rev: str, cents: int, title: str):
+            return json.dumps(
+                {
+                    "profile": "p1-host-control-1",
+                    "kind": "expense.create",
+                    "operation": {
+                        "dataset_id": dataset_id,
+                        "source_device_id": src_id,
+                        "operation_id": op_id,
+                    },
+                    "target": {"travel_id": travel_id, "branch_id": branch_id, "entity_id": eid},
+                    "expected_revision_id": exp_rev,
+                    "payload": {
+                        "title": title,
+                        "amount_cents": cents,
+                        "currency": "CNY",
+                        "paid_on": None,
+                        "category": "meal",
+                        "day": None,
+                        "activity_id": None,
+                        "notes": "console-test",
+                        "receipt_ids": [],
+                        "allow_shared_receipts": False,
+                        "budget_item_id": None,
+                        "settles_budget": False,
+                    },
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+
+        st_a, res_a = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-create",
+            expected_cert_sha256=pin,
+            raw_body=create_cmd("console-biz-a", "op-con-a", "exp-con-a", head_rev, 1500, "豆汁"),
+            headers=hdr_a,
+        )
+        self.assertEqual(st_a, 200)
+        v1 = res_a["receipt"]["result_revision_id"]
+
+        st_b, res_b = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-create",
+            expected_cert_sha256=pin,
+            raw_body=create_cmd("console-biz-b", "op-con-b", "exp-con-b", v1, 2000, "烤鸭"),
+            headers=hdr_b,
+        )
+        self.assertEqual(st_b, 200)
+        v2 = res_b["receipt"]["result_revision_id"]
+
+        # Desktop edits both while both phones are temporarily offline -> 2 deliverable!
+        v3 = desktop_edit_amount(
+            trip_db, version_id=v2, expense_id="exp-con-a", title="豆汁", amount="18.00"
+        )
+        v4 = desktop_edit_amount(
+            trip_db, version_id=v3, expense_id="exp-con-b", title="烤鸭", amount="24.00"
+        )
+        snap_before = console_request(record, "/api/state")
+        ob_before = snap_before["sync"]["outbound_corrections"]
+        self.assertEqual(ob_before["summary"]["deliverable"], 2)
+        self.assertEqual(ob_before["summary"]["undeliverable_revoked"], 0)
+        self.assertEqual(snap_before["sync"]["trip"]["deliverable_outbound_count"], 2)
+        self.assertEqual(snap_before["sync"]["trip"]["revoked_outbound_count"], 0)
+
+        # Revoke Phone A, then desktop edits Phone A's expense again (18.00 -> 22.00).
+        time.sleep(0.01)
+        console_request(record, "/api/sync-revoke", {"device_id": "console-dev-a"})
+        wait_sync_idle(record)
+        time.sleep(0.01)
+        desktop_edit_amount(
+            trip_db, version_id=v4, expense_id="exp-con-a", title="豆汁", amount="22.00"
+        )
+
+        snap_rev = console_request(record, "/api/state")
+        ob_rev = snap_rev["sync"]["outbound_corrections"]
+        self.assertEqual(ob_rev["summary"]["deliverable"], 1)
+        self.assertEqual(ob_rev["summary"]["undeliverable_revoked"], 2)
+        self.assertEqual(ob_rev["summary"]["undeliverable_revoked_before"], 1)
+        self.assertEqual(ob_rev["summary"]["undeliverable_revoked_after"], 1)
+
+        # Stop sync server AND close/reopen console: classification stays accurate while stopped!
+        console_request(record, "/api/sync-stop", {})
+        wait_sync_idle(record)
+        close_console(self.folder)
+
+        record2 = open_console(self.folder, browser=False)
+        snap_stopped = console_request(record2, "/api/state")
+        self.assertFalse(snap_stopped["sync"]["running"])
+        ob_stopped = snap_stopped["sync"]["outbound_corrections"]
+        self.assertEqual(ob_stopped["summary"]["deliverable"], 1)
+        self.assertEqual(ob_stopped["summary"]["undeliverable_revoked"], 2)
+        self.assertEqual(ob_stopped["summary"]["undeliverable_revoked_before"], 1)
+        self.assertEqual(ob_stopped["summary"]["undeliverable_revoked_after"], 1)
+
+        # Restart sync server: classification stays exact; revoked Phone A gets 403;
+        # newly paired Phone C cannot claim console-biz-a and receives ZERO old corrections.
+        console_request(record2, "/api/sync-start", {})
+        snap_restarted = wait_sync_idle(record2)
+        self.assertTrue(snap_restarted["sync"]["running"])
+        ob_restarted = snap_restarted["sync"]["outbound_corrections"]
+        self.assertEqual(ob_restarted["summary"]["deliverable"], 1)
+        self.assertEqual(ob_restarted["summary"]["undeliverable_revoked"], 2)
+
+        tok_c, host2, port2, pin2 = pair_via_console(
+            record2, dev_id="console-dev-c", dev_name="控制台新手机 C"
+        )
+        hdr_c = {"Authorization": f"Bearer {tok_c}", "X-Device-Id": "console-dev-c"}
+
+        # Attempt to bind Phone C to revoked Phone A's source_device_id fails with clear error.
+        console_request(
+            record2,
+            "/api/sync-authorize",
+            {
+                "device_id": "console-dev-c",
+                "source_device_id": "console-biz-a",
+                "travel_id": travel_id,
+                "branch_id": branch_id,
+            },
+        )
+        snap_hijack = wait_sync_idle(record2)
+        self.assertIn("已归属其他已配对、已撤销或历史未映射设备", snap_hijack.get("error") or "")
+
+        # Authorize Phone C with its own source_device_id -> pulls ZERO old corrections!
+        console_request(
+            record2,
+            "/api/sync-authorize",
+            {
+                "device_id": "console-dev-c",
+                "source_device_id": "console-biz-c",
+                "travel_id": travel_id,
+                "branch_id": branch_id,
+            },
+        )
+        wait_sync_idle(record2)
+        st_pc, pull_c = pinned_https_request(
+            host2,
+            port2,
+            "POST",
+            "/exchange/expense-patch/pull",
+            expected_cert_sha256=pin2,
+            body={},
+            headers=hdr_c,
+        )
+        self.assertEqual(st_pc, 200)
+        self.assertEqual(pull_c, {"ok": True, "items": []})
+
+        # Revoked Phone A gets 403; offline Phone B reconnects and receives ONLY its own 2400 patch.
+        st_pa, res_pa = pinned_https_request(
+            host2,
+            port2,
+            "POST",
+            "/exchange/expense-patch/pull",
+            expected_cert_sha256=pin2,
+            body={},
+            headers=hdr_a,
+        )
+        self.assertEqual(st_pa, 403)
+        self.assertEqual(res_pa["error"], "device_revoked")
+
+        st_pb, pull_b = pinned_https_request(
+            host2,
+            port2,
+            "POST",
+            "/exchange/expense-patch/pull",
+            expected_cert_sha256=pin2,
+            body={},
+            headers=hdr_b,
+        )
+        self.assertEqual(st_pb, 200)
+        self.assertEqual(len(pull_b["items"]), 1)
+        self.assertEqual(pull_b["items"][0]["entity_id"], "exp-con-b")
+
+        # Inject >1.5 MB of historical outbound rows & grant history: liveness MUST remain True!
+        big_raw = json.dumps({"patch": {"amount_cents": 500}, "pad": "y" * 1200})
+        with closing(sqlite3.connect(trip_db)) as db:
+            db.executemany(
+                "INSERT INTO exchange_outbound_operations("
+                "dataset_id, source_device_id, operation_id, kind, canonical_profile, "
+                "intent_sha256, canonical_intent_json, raw_command_json, expected_revision_id, "
+                "source_revision_id, session_id, branch_id, entity_id, "
+                "origin_dataset_id, origin_source_device_id, origin_operation_id, "
+                "delivery_state, confirmed_mobile_revision_id, confirmed_at, created_at, "
+                "updated_at) VALUES (?, 'desktop-device-1', ?, 'expense.patch', "
+                "'p1-host-intent-c14n-1', 'deadbeef', '{}', ?, ?, ?, ?, ?, 'exp-con-a', "
+                "?, 'console-biz-a', 'op-con-a', 'confirmed', 'm-bulk', "
+                "'2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00', "
+                "'2026-12-01T00:00:00+00:00')",
+                [
+                    (
+                        dataset_id,
+                        f"op-con-bulk-{i:04d}",
+                        big_raw,
+                        v2,
+                        v3,
+                        travel_id,
+                        branch_id,
+                        dataset_id,
+                    )
+                    for i in range(1200)
+                ],
+            )
+            db.commit()
+
+        with closing(
+            sqlite3.connect(self.folder / "lan-sync" / "pairing-state" / "pairing.sqlite")
+        ) as pdb:
+            pdb.executemany(
+                "INSERT INTO device_exchange_grant_history("
+                "paired_device_id, device_name, dataset_id, source_device_id, "
+                "travel_id, branch_id, grant_version, granted_at, ended_at, end_reason"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'rebound')",
+                [
+                    (
+                        f"con-hist-dev-{i}",
+                        f"历史设备 {i} " + ("z" * 400),
+                        dataset_id,
+                        f"con-hist-biz-{i}",
+                        travel_id,
+                        branch_id,
+                        f"gv-000000000000-{i + 1}",
+                        "2026-12-01T00:00:00+00:00",
+                        "2026-12-01T00:01:00+00:00",
+                    )
+                    for i in range(200)
+                ],
+            )
+            pdb.commit()
+
+        snap_huge = console_request(record2, "/api/state")
+        self.assertTrue(snap_huge["sync"]["running"])
+        ob_huge = snap_huge["sync"]["outbound_corrections"]
+        self.assertEqual(ob_huge["summary"]["total"], 1203)
+        self.assertEqual(ob_huge["summary"]["deliverable"], 1)
+        self.assertEqual(ob_huge["summary"]["undeliverable_revoked"], 2)
+        self.assertEqual(ob_huge["summary"]["confirmed"], 1200)
+        self.assertTrue(ob_huge["items_truncated"])
+        self.assertEqual(len(ob_huge["items"]), 40)
+        self.assertLessEqual(len(snap_huge["sync"]["exchange_grant_history"]), 50)
+        self.assertEqual(
+            {it["classification"] for it in ob_huge["items"][:3]},
+            {"deliverable", "undeliverable_revoked"},
+        )
+
+        # Duplicate start still sees live service via /control/health; stop still works cleanly.
+        console_request(record2, "/api/sync-start", {})
+        snap_dup = wait_sync_idle(record2)
+        self.assertIn("已在运行", snap_dup.get("error") or "")
+        console_request(record2, "/api/sync-stop", {})
+        snap_final_stop = wait_sync_idle(record2)
+        self.assertFalse(snap_final_stop["sync"]["running"])
+
 
 if __name__ == "__main__":
     unittest.main()

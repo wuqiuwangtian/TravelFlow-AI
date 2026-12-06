@@ -40,7 +40,7 @@ from desktop.runtime import (
     recover as recover_runtime,
 )
 
-CONSOLE_VERSION = 12
+CONSOLE_VERSION = 13
 ASSETS = Path(__file__).with_name("ui")
 _LAUNCHED = []
 
@@ -65,7 +65,7 @@ def console_request(record, path="/api/ping", payload=None):
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     with opener.open(req, timeout=3) as response:
-        return json.loads(response.read(64 * 1024))
+        return json.loads(response.read(512 * 1024))
 
 
 def live_record(folder):
