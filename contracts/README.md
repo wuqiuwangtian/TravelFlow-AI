@@ -15,8 +15,9 @@
 | [itinerary-day-snapshot-candidate](itinerary-day-snapshot-candidate/SPEC.md) | `travelflow.itinerary-day-snapshot-candidate` `0.1.0-candidate.1` | 按天读取行程只读快照评审候选（`shared_contract_version: null`），单分支一致读、天序/活动序、空天与缺失时间留空，来源 `29ef665` | 桌面 `0bc7c48` 与移动 `1cb57ff` 已验收 |
 | [exchange-scope-candidate](exchange-scope-candidate/SPEC.md) | `travelflow.exchange-scope-candidate` `0.1.0-candidate.1` | 已配对设备只读授权范围查询评审候选（`shared_contract_version: null`），`GET /exchange/scope` 返回实际授予的数据集、旅行／分支 ID 与可读名称及显式布尔权限，来源 `a9fd318` | 桌面 `65d985b` 与移动 `e2f5405` 已验收 |
 | [exchange-scope-candidate.2](exchange-scope-candidate.2/SPEC.md) | `travelflow.exchange-scope-candidate` `0.1.0-candidate.2` | 授权版本绑定业务请求评审候选（`shared_contract_version: null`），`GET /exchange/scope`（`X-Exchange-Scope-Version: 0.1.0-candidate.2`）返回单调 `grant_version`，6 类业务请求通过 `X-Exchange-Grant-Version` 校验并按设备线性化并发改绑／撤权，来源 `3344124` | 桌面候选待评审，评审后交移动侧接入 |
+| [expense-create-v0.2.0-candidate.1](expense-create-v0.2.0-candidate.1/SPEC.md) | `travelflow.expense-create-candidate` `0.2.0-candidate.1` | 独立无关联 CNY 新增消费祖先合并评审候选（`shared_contract_version: null`），通过 `X-Exchange-Expense-Create-Version` 与已冻结 `0.1.0` 严格并存；同分支共同祖先证明、期间实体创建/删除冲突阻断、三版本回执与原命令幂等重放，来源 `132957e` | 桌面候选待评审，评审后交移动侧接入 |
 
-已发布或已冻结目录不可原地修改；新规则建立新版本，桌面保留旧版本／检查方式，移动仓库通过固定 Git 提交显式导入并核对摘要。一方升级不等于另一方已兼容，联合验收通过后才能更新支持声明。Python 生成器当前核对 `ledger-v1`；新增消费 `0.1.0` 与候选包由 `desktop/expense_vectors.py` 与 `scripts/check-contracts.mjs` 核对。
+已发布或已冻结目录不可原地修改；新规则建立新版本，桌面保留旧版本／检查方式，移动仓库通过固定 Git 提交显式导入并核对摘要。一方升级不等于另一方已兼容，联合验收通过后才能更新支持声明。Python 生成器当前核对 `ledger-v1`；新增消费 `0.1.0` 与候选包由 `desktop/expense_vectors.py`、`desktop/expense_create_v020_candidate.py` 与 `scripts/check-contracts.mjs` 核对。
 
 根目录运行 `node scripts/check-contracts.mjs` 验证清单与摘要，`uv run --project backend python backend/scripts/export_ledger_vectors.py --check` 核对当前Python语义。移动仓库独立运行其领域检查，不在本仓库安装Android工具链。两端维护者共同审阅规则变化，现阶段不额外发布共享npm包或创建第三个仓库。
 

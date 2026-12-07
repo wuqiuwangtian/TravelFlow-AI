@@ -662,6 +662,75 @@ for (const [folder, version] of [
   console.log("Exchange-scope candidate 0.1.0-candidate.2 manifest, canonical digests, and bundle checks passed.");
 }
 
+{
+  const createV2Dir = path.join(root, "contracts", "expense-create-v0.2.0-candidate.1");
+  const expectedCreateV2Files = [
+    "SPEC.md",
+    "canonical-digests.json",
+    "normative-vectors.json",
+    "result-mapping.json",
+  ];
+  assert(existsSync(createV2Dir), "Registered contract directory missing: contracts/expense-create-v0.2.0-candidate.1");
+  const createV2Manifest = JSON.parse(readFileSync(path.join(createV2Dir, "manifest.json"), "utf8"));
+  assert.equal(createV2Manifest.contract_id, "travelflow.expense-create-candidate");
+  assert.equal(createV2Manifest.contract_version, "0.2.0-candidate.1");
+  assert.equal(createV2Manifest.status, "candidate");
+  assert.equal(createV2Manifest.shared_contract_version, null);
+  assert.deepEqual(Object.keys(createV2Manifest.files).sort(), expectedCreateV2Files);
+  const actualCreateV2Entries = readdirSync(createV2Dir, { withFileTypes: true }).map((entry) => {
+    assert(!entry.isSymbolicLink(), `Contract cannot contain symlink: contracts/expense-create-v0.2.0-candidate.1/${entry.name}`);
+    assert(!entry.isDirectory(), `Contract cannot contain unexpected subdir: contracts/expense-create-v0.2.0-candidate.1/${entry.name}`);
+    return entry.name;
+  }).sort();
+  assert.deepEqual(actualCreateV2Entries, [...expectedCreateV2Files, "manifest.json"].sort());
+  for (const [name, expectedSha] of Object.entries(createV2Manifest.files)) {
+    const actualSha = createHash("sha256").update(readFileSync(path.join(createV2Dir, name))).digest("hex");
+    assert.equal(actualSha, expectedSha, `Contract digest mismatch: contracts/expense-create-v0.2.0-candidate.1/${name}`);
+  }
+  const createV2Digests = JSON.parse(readFileSync(path.join(createV2Dir, "canonical-digests.json"), "utf8"));
+  const createV2Normative = JSON.parse(readFileSync(path.join(createV2Dir, "normative-vectors.json"), "utf8"));
+  const createV2Mapping = JSON.parse(readFileSync(path.join(createV2Dir, "result-mapping.json"), "utf8"));
+  assert.equal(createV2Digests.contract_id, createV2Manifest.contract_id);
+  assert.equal(createV2Normative.contract_id, createV2Manifest.contract_id);
+  assert.equal(createV2Mapping.contract_id, createV2Manifest.contract_id);
+  assert.equal(createV2Mapping.version_header, "X-Exchange-Expense-Create-Version");
+  const createV2Computed = new Map();
+  for (const item of createV2Digests.cases) {
+    const wrapped = {
+      canonical_profile: createV2Digests.canonical_profile,
+      channel: item.channel,
+      intent: sortUtf16(JSON.parse(item.raw_json)),
+    };
+    const encoded = Buffer.from(JSON.stringify(wrapped), "utf8");
+    const actualSha = createHash("sha256").update(encoded).digest("hex");
+    assert.equal(encoded.toString("utf8"), item.canonical_json, `Expense-create v0.2.0 canonical JSON mismatch: ${item.id}`);
+    assert.equal(encoded.toString("hex"), item.canonical_utf8_hex, `Expense-create v0.2.0 canonical hex mismatch: ${item.id}`);
+    assert.equal(actualSha, item.sha256, `Expense-create v0.2.0 canonical SHA-256 mismatch: ${item.id}`);
+    createV2Computed.set(item.id, actualSha);
+  }
+  for (const rel of createV2Digests.relations) {
+    const unique = new Set(rel.ids.map((id) => createV2Computed.get(id)));
+    if (rel.relation === "same") assert.equal(unique.size, 1);
+    else assert.equal(unique.size, rel.ids.length);
+  }
+  assert.equal(createV2Mapping.outcomes.rejected_baseline_conflict_legacy.http_status, 409);
+  assert.equal(createV2Mapping.outcomes.rejected_unprovable_ancestor.http_status, 409);
+  assert.equal(createV2Mapping.outcomes.rejected_entity_history_conflict.http_status, 409);
+  assert.equal(createV2Mapping.outcomes.rejected_unsupported_contract_version.http_status, 400);
+  assert(createV2Normative.scenarios.length >= 12);
+  for (const sc of createV2Normative.scenarios) {
+    for (const st of sc.steps) {
+      if (st.expected && st.expected.business_outcome) {
+        assert(
+          st.expected.business_outcome in createV2Mapping.outcomes,
+          `Unmapped expense-create v0.2.0 outcome: ${sc.id}/${st.name}`,
+        );
+      }
+    }
+  }
+  console.log("Expense-create candidate 0.2.0-candidate.1 manifest, canonical digests, and bundle checks passed.");
+}
+
 // 摘要一致不代表版本不可改：同时更新内容与摘要也必须被基线比较拒绝。
 if (baseline && !/^0{40}$/.test(baseline)) {
   const git = (...parameters) => execFileSync("git", parameters, { cwd: root, maxBuffer: 4 * 1024 * 1024 });

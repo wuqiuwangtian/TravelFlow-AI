@@ -1,0 +1,18 @@
+{
+  "contract_id": "travelflow.expense-create-candidate",
+  "contract_version": "0.2.0-candidate.1",
+  "status": "candidate",
+  "shared_contract_version": null,
+  "authority_repo": "TravelFlow-AI",
+  "base_commit": "132957e",
+  "frozen_dependency": {
+    "contract_id": "travelflow.expense-create",
+    "contract_version": "0.1.0"
+  },
+  "files": {
+    "SPEC.md": "6a5756a2b6b56ff259089251755332f9479d295da984cb0bf1b62e1754f62866",
+    "canonical-digests.json": "dc1fbb983eb6bd90362789716a17fc8630fc6762329ac0249d81643afa05db5a",
+    "normative-vectors.json": "d006db572c38b512d49d807b90d70ffd03bfda16b2f33bc1004a079088179812",
+    "result-mapping.json": "d28686a9461e8baf2cbec32ca6a8d64a987a5909431417247941324d56125a64"
+  }
+}
