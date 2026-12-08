@@ -25,7 +25,18 @@ from typing import Any, TypeGuard
 import aiosqlite
 
 from app.services.exchange_outbox import _sort_utf16
-from app.services.exchange_receive import CANONICAL_PROFILE
+from app.services.exchange_receive import (
+    CANONICAL_PROFILE,
+    EXPENSE_CREATE_VERSION_HEADER,
+    MAX_CANONICAL_BYTES,
+    MAX_RAW_BODY_BYTES,
+)
+from app.services.exchange_receive import (
+    CONTRACT_VERSION as EXPENSE_CREATE_VERSION_V010,
+)
+from app.services.exchange_receive import (
+    CONTRACT_VERSION_V020_CANDIDATE as EXPENSE_CREATE_VERSION_V020,
+)
 
 EXCHANGE_SCOPE_CONTRACT_ID = "travelflow.exchange-scope-candidate"
 EXCHANGE_SCOPE_CONTRACT_VERSION = "0.1.0-candidate.1"
@@ -91,6 +102,7 @@ async def read_authorized_exchange_scope(
     can_read_itinerary_snapshot: bool,
     contract_version: str = EXCHANGE_SCOPE_CONTRACT_VERSION,
     grant_version: str | None = None,
+    enable_expense_create_v020: bool = False,
 ) -> dict[str, Any]:
     """Read authoritative read-only scope for one paired device's active desktop grant."""
     if contract_version not in SUPPORTED_EXCHANGE_SCOPE_VERSIONS:
@@ -178,7 +190,7 @@ async def read_authorized_exchange_scope(
                 assert grant_version is not None
                 scope_body["grant_version"] = grant_version
             scope_sha256 = compute_scope_sha256(scope_body)
-            return {
+            response: dict[str, Any] = {
                 "ok": True,
                 "contract_id": EXCHANGE_SCOPE_CONTRACT_ID,
                 "contract_version": contract_version,
@@ -189,6 +201,20 @@ async def read_authorized_exchange_scope(
                     "scope_sha256": scope_sha256,
                 },
             }
+            if (
+                contract_version == EXCHANGE_SCOPE_CONTRACT_VERSION_V2
+                and enable_expense_create_v020
+            ):
+                response["capabilities"] = {
+                    "expense_create_versions": [
+                        EXPENSE_CREATE_VERSION_V010,
+                        EXPENSE_CREATE_VERSION_V020,
+                    ],
+                    "expense_create_version_header": EXPENSE_CREATE_VERSION_HEADER,
+                    "max_raw_body_bytes": MAX_RAW_BODY_BYTES,
+                    "max_canonical_bytes": MAX_CANONICAL_BYTES,
+                }
+            return response
         finally:
             if ro_conn.in_transaction:
                 await ro_conn.execute("ROLLBACK")

@@ -55,6 +55,7 @@ SCOPE_VERSION_V1 = "0.1.0-candidate.1"
 SCOPE_VERSION_V2 = "0.1.0-candidate.2"
 SUPPORTED_SCOPE_VERSIONS = frozenset({SCOPE_VERSION_V1, SCOPE_VERSION_V2})
 GRANT_VERSION_RE = re.compile(r"^gv-[0-9a-f]{12}-[1-9][0-9]*$")
+EXCHANGE_MAX_RAW_BODY_BYTES = 131072
 
 PAIRING_SCHEMA = """
 CREATE TABLE IF NOT EXISTS paired_devices (
@@ -863,6 +864,7 @@ class _TripExchangeBridge:
         trip_db: Path,
         *,
         allow_source_sync: bool = False,
+        enable_expense_create_v020: bool = False,
         op_timeout: float = 30.0,
         shutdown_drain_timeout: float = 5.0,
         cancel_wait_timeout: float = 10.0,
@@ -888,6 +890,7 @@ class _TripExchangeBridge:
         self.trip_db = self.db_identity.db_path
         self.dataset_id = self.db_identity.dataset_id
         self.database_kind = self.db_identity.kind
+        self.enable_expense_create_v020 = bool(enable_expense_create_v020)
         self.op_timeout = float(op_timeout)
         self.shutdown_drain_timeout = max(0.0, float(shutdown_drain_timeout))
         self.cancel_wait_timeout = max(0.05, float(cancel_wait_timeout))
@@ -1205,6 +1208,7 @@ class _TripExchangeBridge:
         raw_bytes: bytes,
         grant: dict[str, Any],
         *,
+        version_headers: list[str] | None = None,
         on_complete: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         from app.services.exchange_receive import (  # type: ignore[import-not-found]
@@ -1247,6 +1251,8 @@ class _TripExchangeBridge:
                 raw_bytes,
                 scope=scope,
                 graph=self._graph,
+                version_headers=version_headers,
+                allow_v020_candidate=self.enable_expense_create_v020,
                 on_before_commit=(
                     (lambda: self._invoke_before_commit_hook("expense_create"))
                     if self.before_commit_hook is not None
@@ -1273,6 +1279,7 @@ class _TripExchangeBridge:
         raw_bytes: bytes,
         grant: dict[str, Any],
         *,
+        version_headers: list[str] | None = None,
         on_complete: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         from app.services.exchange_receive import (  # type: ignore[import-not-found]
@@ -1291,7 +1298,13 @@ class _TripExchangeBridge:
         async def _op() -> dict[str, Any]:
             if self.before_commit_hook is not None:
                 await self._invoke_before_commit_hook("receipt_lookup")
-            return await lookup_exchange_receipt(self._store, raw_bytes, scope=scope)
+            return await lookup_exchange_receipt(
+                self._store,
+                raw_bytes,
+                scope=scope,
+                version_headers=version_headers,
+                allow_v020_candidate=self.enable_expense_create_v020,
+            )
 
         return self._run_with_lease(_op, kind="receipt_lookup", on_complete=on_complete)
 
@@ -1368,6 +1381,7 @@ class _TripExchangeBridge:
                 can_read_itinerary_snapshot=bool(grant.get("can_read_itinerary_snapshot")),
                 contract_version=contract_version,
                 grant_version=str(grant.get("grant_version") or ""),
+                enable_expense_create_v020=self.enable_expense_create_v020,
             )
 
         return self._run_with_lease(_op, kind="exchange_scope", on_complete=on_complete)
@@ -1885,17 +1899,30 @@ def _send_json(handler: BaseHTTPRequestHandler, status: int, payload: dict[str, 
     handler.wfile.write(data)
 
 
-def _read_raw_body(handler: BaseHTTPRequestHandler) -> bytes | None:
+def _read_raw_body(
+    handler: BaseHTTPRequestHandler,
+    *,
+    max_bytes: int = EXCHANGE_MAX_RAW_BODY_BYTES,
+) -> tuple[bytes | None, tuple[int, dict[str, Any]] | None]:
     length_hdr = handler.headers.get("Content-Length")
     if not length_hdr:
-        return b""
+        return b"", None
     try:
         length = int(length_hdr)
     except ValueError:
-        return None
-    if length < 0 or length > 65536:
-        return None
-    return handler.rfile.read(length) if length > 0 else b""
+        return None, (400, {"ok": False, "error": "invalid_body"})
+    if length < 0:
+        return None, (400, {"ok": False, "error": "invalid_body"})
+    if length > max_bytes:
+        return None, (
+            413,
+            {
+                "ok": False,
+                "error": "payload_too_large",
+                "max_raw_body_bytes": max_bytes,
+            },
+        )
+    return (handler.rfile.read(length) if length > 0 else b""), None
 
 
 def _exchange_http_status(result: dict[str, Any]) -> int:
@@ -1906,10 +1933,20 @@ def _exchange_http_status(result: dict[str, Any]) -> int:
         return 403
     if err == "target_not_found":
         return 404
+    if err == "payload_too_large":
+        return 413
+    if err == "unsupported_capability":
+        return 422
+    if err == "storage_busy":
+        return 503
     if err in (
         "intent_conflict",
         "baseline_conflict",
+        "unprovable_ancestor",
         "entity_exists",
+        "entity_history_conflict",
+        "expense_limit_exceeded",
+        "outbound_patch_order_conflict",
         "invalid_target_state",
         "target_unavailable",
         "grant_version_mismatch",
@@ -2159,10 +2196,12 @@ def _make_lan_handler(
                 if gv_err is not None:
                     _send_json(self, 400, {"ok": False, "error": gv_err})
                     return
-                raw_bytes = _read_raw_body(self)
-                if raw_bytes is None:
-                    _send_json(self, 400, {"ok": False, "error": "invalid_body"})
+                raw_bytes, raw_err = _read_raw_body(self)
+                if raw_err is not None or raw_bytes is None:
+                    assert raw_err is not None
+                    _send_json(self, raw_err[0], raw_err[1])
                     return
+                create_version_headers = self.headers.get_all("X-Exchange-Expense-Create-Version")
                 parsed_confirm: dict[str, Any] | None = None
                 if self.path == "/exchange/expense-patch/confirm":
                     try:
@@ -2199,7 +2238,10 @@ def _make_lan_handler(
                     if self.path == "/exchange/expense-create":
                         lease_handed_off = True
                         result = exchange_bridge.receive_expense_create(
-                            raw_bytes, grant, on_complete=release_cb
+                            raw_bytes,
+                            grant,
+                            version_headers=create_version_headers,
+                            on_complete=release_cb,
                         )
                         if not result.get("ok") and result.get("error") == "unauthorized":
                             coordinator.record_observed_source_device(
@@ -2208,7 +2250,10 @@ def _make_lan_handler(
                     elif self.path == "/exchange/receipt-lookup":
                         lease_handed_off = True
                         result = exchange_bridge.lookup_receipt(
-                            raw_bytes, grant, on_complete=release_cb
+                            raw_bytes,
+                            grant,
+                            version_headers=create_version_headers,
+                            on_complete=release_cb,
                         )
                         if not result.get("ok") and result.get("error") == "unauthorized":
                             coordinator.record_observed_source_device(
@@ -2684,6 +2729,7 @@ class ForegroundPairingServer:
         san_ips: list[str] | None = None,
         trip_db: Path | None = None,
         allow_source_sync: bool = False,
+        enable_expense_create_v020: bool = False,
         op_timeout: float = 30.0,
         request_lock_timeout: float = 30.0,
         control_lock_timeout: float = 30.0,
@@ -2740,6 +2786,7 @@ class ForegroundPairingServer:
                 _TripExchangeBridge(
                     trip_db,
                     allow_source_sync=allow_source_sync,
+                    enable_expense_create_v020=enable_expense_create_v020,
                     op_timeout=op_timeout,
                     shutdown_drain_timeout=self.shutdown_drain_timeout,
                     cancel_wait_timeout=self.cancel_wait_timeout,
@@ -3105,6 +3152,15 @@ def main(argv: list[str] | None = None) -> int:
         default=False,
         help="Internal: allow explicitly sync-enabled normal-app SQLite databases.",
     )
+    serve_p.add_argument(
+        "--enable-expense-create-v020",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in: advertise and accept expense.create 0.2.0-candidate.2 ancestor-append "
+            "over paired HTTPS for joint testing."
+        ),
+    )
     serve_p.add_argument("--open-pairing", action="store_true")
     serve_p.add_argument("--op-timeout", type=float, default=None)
     serve_p.add_argument("--shutdown-drain-timeout", type=float, default=None)
@@ -3179,6 +3235,7 @@ def main(argv: list[str] | None = None) -> int:
                 san_ips=args.san_ip,
                 trip_db=args.trip_db,
                 allow_source_sync=bool(args.allow_source_sync),
+                enable_expense_create_v020=bool(args.enable_expense_create_v020),
                 op_timeout=op_timeout,
                 shutdown_drain_timeout=shutdown_drain_timeout,
                 before_commit_hook=env_pause_hook,

@@ -833,13 +833,15 @@ async def save_expense_patch_with_outbox(
             next_seq = head_seq + 1
             await tx_conn.execute(
                 "INSERT INTO versions(id, branch_id, seq, summary, detail_level, trigger, "
-                "checkpoint_id, created_at) VALUES (?, ?, ?, ?, ?, 'itinerary_edit', NULL, ?)",
+                "checkpoint_id, parent_version_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?, 'itinerary_edit', NULL, ?, ?)",
                 (
                     new_version_id,
                     branch_id,
                     next_seq,
                     f"更正消费：{payload.title}",
                     head_row["detail_level"],
+                    expected_revision_id,
                     now_local,
                 ),
             )
