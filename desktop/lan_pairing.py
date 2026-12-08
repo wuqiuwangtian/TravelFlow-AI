@@ -55,7 +55,9 @@ SCOPE_VERSION_V1 = "0.1.0-candidate.1"
 SCOPE_VERSION_V2 = "0.1.0-candidate.2"
 SUPPORTED_SCOPE_VERSIONS = frozenset({SCOPE_VERSION_V1, SCOPE_VERSION_V2})
 GRANT_VERSION_RE = re.compile(r"^gv-[0-9a-f]{12}-[1-9][0-9]*$")
+LEGACY_MAX_RAW_BODY_BYTES = 65536
 EXCHANGE_MAX_RAW_BODY_BYTES = 131072
+EXPENSE_CREATE_VERSION_V020 = "0.2.0-candidate.2"
 
 PAIRING_SCHEMA = """
 CREATE TABLE IF NOT EXISTS paired_devices (
@@ -1902,7 +1904,8 @@ def _send_json(handler: BaseHTTPRequestHandler, status: int, payload: dict[str, 
 def _read_raw_body(
     handler: BaseHTTPRequestHandler,
     *,
-    max_bytes: int = EXCHANGE_MAX_RAW_BODY_BYTES,
+    max_bytes: int = LEGACY_MAX_RAW_BODY_BYTES,
+    oversize_as_413: bool = False,
 ) -> tuple[bytes | None, tuple[int, dict[str, Any]] | None]:
     length_hdr = handler.headers.get("Content-Length")
     if not length_hdr:
@@ -1914,18 +1917,20 @@ def _read_raw_body(
     if length < 0:
         return None, (400, {"ok": False, "error": "invalid_body"})
     if length > max_bytes:
-        return None, (
-            413,
-            {
-                "ok": False,
-                "error": "payload_too_large",
-                "max_raw_body_bytes": max_bytes,
-            },
-        )
+        if oversize_as_413:
+            return None, (
+                413,
+                {
+                    "ok": False,
+                    "error": "payload_too_large",
+                    "max_raw_body_bytes": max_bytes,
+                },
+            )
+        return None, (400, {"ok": False, "error": "invalid_body"})
     return (handler.rfile.read(length) if length > 0 else b""), None
 
 
-def _exchange_http_status(result: dict[str, Any]) -> int:
+def _exchange_http_status(result: dict[str, Any], *, is_v020_candidate: bool = False) -> int:
     if result.get("ok") is True:
         return 200
     err = str(result.get("error", ""))
@@ -1933,20 +1938,24 @@ def _exchange_http_status(result: dict[str, Any]) -> int:
         return 403
     if err == "target_not_found":
         return 404
-    if err == "payload_too_large":
-        return 413
-    if err == "unsupported_capability":
-        return 422
-    if err == "storage_busy":
-        return 503
+    if is_v020_candidate:
+        if err == "payload_too_large":
+            return 413
+        if err == "unsupported_capability":
+            return 422
+        if err == "storage_busy":
+            return 503
+        if err in (
+            "unprovable_ancestor",
+            "entity_history_conflict",
+            "expense_limit_exceeded",
+            "outbound_patch_order_conflict",
+        ):
+            return 409
     if err in (
         "intent_conflict",
         "baseline_conflict",
-        "unprovable_ancestor",
         "entity_exists",
-        "entity_history_conflict",
-        "expense_limit_exceeded",
-        "outbound_patch_order_conflict",
         "invalid_target_state",
         "target_unavailable",
         "grant_version_mismatch",
@@ -2196,12 +2205,27 @@ def _make_lan_handler(
                 if gv_err is not None:
                     _send_json(self, 400, {"ok": False, "error": gv_err})
                     return
-                raw_bytes, raw_err = _read_raw_body(self)
+                create_version_headers = self.headers.get_all("X-Exchange-Expense-Create-Version")
+                is_v020_candidate_path = (
+                    self.path in ("/exchange/expense-create", "/exchange/receipt-lookup")
+                    and exchange_bridge.enable_expense_create_v020
+                    and bool(create_version_headers)
+                    and len(create_version_headers) == 1
+                    and create_version_headers[0].strip() == EXPENSE_CREATE_VERSION_V020
+                )
+                raw_bytes, raw_err = _read_raw_body(
+                    self,
+                    max_bytes=(
+                        EXCHANGE_MAX_RAW_BODY_BYTES
+                        if is_v020_candidate_path
+                        else LEGACY_MAX_RAW_BODY_BYTES
+                    ),
+                    oversize_as_413=is_v020_candidate_path,
+                )
                 if raw_err is not None or raw_bytes is None:
                     assert raw_err is not None
                     _send_json(self, raw_err[0], raw_err[1])
                     return
-                create_version_headers = self.headers.get_all("X-Exchange-Expense-Create-Version")
                 parsed_confirm: dict[str, Any] | None = None
                 if self.path == "/exchange/expense-patch/confirm":
                     try:
@@ -2288,7 +2312,11 @@ def _make_lan_handler(
                 finally:
                     if not lease_handed_off:
                         coordinator.release_device_gate(device_id)
-                _send_json(self, _exchange_http_status(result), result)
+                _send_json(
+                    self,
+                    _exchange_http_status(result, is_v020_candidate=is_v020_candidate_path),
+                    result,
+                )
                 return
 
             body = _read_json_body(self)

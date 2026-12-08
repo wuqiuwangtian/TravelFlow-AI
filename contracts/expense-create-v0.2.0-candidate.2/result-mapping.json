@@ -18,7 +18,7 @@
       "if receipt.receipt_format == 'v0.2.0': receipt.base_revision_id == local.expected_revision_id and non-empty receipt.applied_onto_revision_id",
       "if receipt.receipt_format == 'legacy_0.1.0': merge_mode, base_revision_id, and applied_onto_revision_id are explicitly null (never fabricated)"
     ],
-    "synced_desktop_revision_rule": "fast_forward advances synced_desktop_revision_id directly to result_revision_id; ancestor_append confirms the create and clears pending_operations while keeping synced_desktop_revision_id at base_revision_id until intervening outbound patches are pulled/confirmed (or pull returns empty) and then bridges applied_onto_revision_id -> result_revision_id."
+    "synced_desktop_revision_rule": "Advance synced_desktop_revision_id directly to result_revision_id ONLY when receipt.applied_onto_revision_id == current synced_desktop_revision_id. Otherwise confirm the create, clear it from pending_operations, keep synced_desktop_revision_id unchanged, record bridge applied_onto_revision_id -> result_revision_id, and after pulling/confirming pending outbound patches (or receiving an empty pull), walk recorded bridges in order."
   },
   "outcomes": {
     "committed_fast_forward": {

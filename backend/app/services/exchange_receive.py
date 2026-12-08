@@ -520,16 +520,22 @@ async def _find_blocking_outbound_patches(
     current_head_id: str,
     id_to_seq: dict[str, int],
 ) -> list[str] | None:
-    """Verify any unconfirmed outbound patches for this device form a deliverable chain R0..head.
+    """Verify any unconfirmed outbound patches for this device preserve strict delivery order.
 
-    Returns None when ancestor_append is safe (either no unconfirmed patches for this device,
-    or all unconfirmed patches form an unbroken contiguous chain from expected_revision_id to
-    current_head_id so mobile can confirm the create, keep synced_desktop_revision_id at R0,
-    pull & apply every patch in original order, and bridge applied_onto -> result).
+    Returns None when committing the create is safe:
+    - Either there are no unconfirmed outbound patches for this device on this branch, OR
+    - Starting from the earlier of expected_revision_id and the first unconfirmed patch's
+      expected_revision_id, every revision step all the way to current_head_id is accounted for
+      strictly by either (a) an unconfirmed owned expense.patch (expected -> source) or (b) a
+      previously committed v0.2.0 expense.create from this exact same device (applied_onto ->
+      result), with every unconfirmed owned patch consumed in exact order.
 
-    Returns a non-empty list of blocking outbound operation IDs when order cannot be guaranteed
-    (e.g. a non-patch revision separates R0 from an unconfirmed patch, or an unconfirmed patch
-    has unverifiable ownership), signalling the receiver to defer merge with zero writes.
+    This allows consecutive offline creates from the same mobile device while a desktop patch
+    is pending (e.g. P1: R0->R1, E2: R1->R2, E3: R2->R3), so mobile confirms E2 & E3 while
+    keeping synced_desktop_revision_id at R0, applies & confirms P1(R0->R1), and walks its own
+    committed bridges R1->R2->R3. Whenever a non-patch desktop edit or ambiguous patch breaks
+    that contiguous chain, returns blocking outbound operation IDs so the receiver defers merge
+    with zero writes and preserves both sides' pending queues.
     """
     from app.services.exchange_outbox import (
         _OUTBOUND_SELECT,
@@ -578,14 +584,50 @@ async def _find_blocking_outbound_patches(
         return None
 
     owned.sort(key=lambda item: (item[0], item[1], str(item[2]["operation_id"])))
-    cursor_rev = expected_revision_id
-    for src_seq, exp_seq, row in owned:
-        if exp_seq < base_seq or src_seq > head_seq:
+    if any(src_seq > head_seq for src_seq, _, _ in owned):
+        return [str(r["operation_id"]) for _, _, r in owned]
+
+    # Collect this exact device's own committed v0.2.0 create bridges (applied_onto -> result).
+    cur = await tx_conn.execute(
+        "SELECT applied_onto_revision_id, result_version_id "
+        "FROM exchange_operation_receipts "
+        "WHERE dataset_id = ? AND source_device_id = ? "
+        "  AND session_id = ? AND branch_id = ? "
+        "  AND kind = 'expense.create' AND origin_direction = 'received' "
+        "  AND merge_mode IS NOT NULL AND applied_onto_revision_id IS NOT NULL",
+        (dataset_id, source_device_id, travel_id, branch_id),
+    )
+    own_bridges: dict[str, str] = {}
+    for b_row in await cur.fetchall():
+        a_rev = str(b_row["applied_onto_revision_id"])
+        r_rev = str(b_row["result_version_id"])
+        if a_rev in id_to_seq and r_rev in id_to_seq and id_to_seq[r_rev] == id_to_seq[a_rev] + 1:
+            own_bridges[a_rev] = r_rev
+
+    earliest_patch_exp_seq = owned[0][1]
+    earliest_patch_exp_rev = str(owned[0][2]["expected_revision_id"])
+    cursor_rev = (
+        expected_revision_id if base_seq <= earliest_patch_exp_seq else earliest_patch_exp_rev
+    )
+
+    patch_idx = 0
+    visited: set[str] = set()
+    while cursor_rev != current_head_id:
+        if cursor_rev in visited:
             return [str(r["operation_id"]) for _, _, r in owned]
-        if str(row["expected_revision_id"]) != cursor_rev:
+        visited.add(cursor_rev)
+        if (
+            patch_idx < len(owned)
+            and str(owned[patch_idx][2]["expected_revision_id"]) == cursor_rev
+        ):
+            cursor_rev = str(owned[patch_idx][2]["source_revision_id"])
+            patch_idx += 1
+        elif cursor_rev in own_bridges:
+            cursor_rev = own_bridges[cursor_rev]
+        else:
             return [str(r["operation_id"]) for _, _, r in owned]
-        cursor_rev = str(row["source_revision_id"])
-    if cursor_rev != current_head_id:
+
+    if patch_idx != len(owned):
         return [str(r["operation_id"]) for _, _, r in owned]
     return None
 
@@ -996,27 +1038,28 @@ async def receive_expense_create(
                         committed_base_rev_id = expected_rev_id
                         committed_applied_onto_rev_id = current_head_id
 
-                        # Verify unconfirmed outbound patch order before mutating branch head.
-                        if not is_fast_forward:
-                            blocking = await _find_blocking_outbound_patches(
-                                tx_conn,
-                                dataset_id=op["dataset_id"],
-                                travel_id=target["travel_id"],
-                                branch_id=target["branch_id"],
-                                source_device_id=op["source_device_id"],
-                                expected_revision_id=expected_rev_id,
-                                current_head_id=current_head_id,
-                                id_to_seq=id_to_seq,
-                            )
-                            if blocking:
-                                await tx_conn.execute("ROLLBACK")
-                                return {
-                                    "ok": False,
-                                    "error": "outbound_patch_order_conflict",
-                                    "current_revision_id": current_head_id,
-                                    "blocking_outbound_operation_ids": blocking,
-                                    **ver_extra,
-                                }
+                        # Verify unconfirmed outbound patch order before mutating branch head
+                        # (applies to both ancestor_append and chained fast_forward while a patch
+                        # is still pending for this device).
+                        blocking = await _find_blocking_outbound_patches(
+                            tx_conn,
+                            dataset_id=op["dataset_id"],
+                            travel_id=target["travel_id"],
+                            branch_id=target["branch_id"],
+                            source_device_id=op["source_device_id"],
+                            expected_revision_id=expected_rev_id,
+                            current_head_id=current_head_id,
+                            id_to_seq=id_to_seq,
+                        )
+                        if blocking:
+                            await tx_conn.execute("ROLLBACK")
+                            return {
+                                "ok": False,
+                                "error": "outbound_patch_order_conflict",
+                                "current_revision_id": current_head_id,
+                                "blocking_outbound_operation_ids": blocking,
+                                **ver_extra,
+                            }
 
                     cur = await tx_conn.execute(
                         "SELECT markdown, citations, todos, searched_at, itinerary, requirements "

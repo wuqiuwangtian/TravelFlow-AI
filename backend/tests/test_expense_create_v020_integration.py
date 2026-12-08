@@ -1264,6 +1264,29 @@ def test_i07_https_raw_body_and_canonical_size_boundaries(tmp_path: Path) -> Non
     )
     assert MAX_CANONICAL_BYTES < len(over_64kb_canonical) < MAX_RAW_BODY_BYTES
 
+    usd_doc = json.loads(compact_cmd.decode("utf-8"))
+    usd_doc["operation"]["operation_id"] = "op-i07-usd"
+    usd_doc["target"]["entity_id"] = "exp-i07-usd"
+    usd_doc["expected_revision_id"] = r_after
+    usd_doc["payload"]["currency"] = "USD"
+    usd_cmd = json.dumps(usd_doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    padded_70kb_at_head_doc = json.loads(compact_cmd.decode("utf-8"))
+    padded_70kb_at_head_doc["operation"]["operation_id"] = "op-i07-leg-70kb"
+    padded_70kb_at_head_doc["target"]["entity_id"] = "exp-i07-leg-70kb"
+    padded_70kb_at_head_doc["expected_revision_id"] = r_after
+    padded_70kb_at_head = (b" " * 70000) + json.dumps(
+        padded_70kb_at_head_doc, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    padded_70kb_lookup = (b" " * 70000) + _build_lookup_query(
+        dataset_id=seeded["dataset_id"],
+        source_device_id="mobile-dev-1",
+        operation_id="op-i07-padded",
+    )
+    padded_70kb_patch_body = (b" " * 70000) + b"{}"
+
+    before_compat = _read_branch_head_state(db_path, seeded["main_branch_id"])
+
     srv = ForegroundPairingServer(
         state_dir, trip_db=db_path, allow_source_sync=True, enable_expense_create_v020=True
     )
@@ -1278,7 +1301,78 @@ def test_i07_https_raw_body_and_canonical_size_boundaries(tmp_path: Path) -> Non
         )
         host, port, pin = str(info["lan_host"]), int(info["lan_port"]), str(info["cert_sha256"])
 
-        # 1. >128KiB raw body -> HTTP 413 payload_too_large.
+        # 0. Legacy & existing patch endpoints MUST preserve 64KiB / 400 behavior even when
+        #    enable_expense_create_v020=True!
+        for legacy_hdr in ({}, {EXPENSE_CREATE_VERSION_HEADER: "0.1.0"}):
+            # Non-CNY on legacy 0.1.0 -> HTTP 400 (NOT 422!).
+            st_u, body_u = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-create",
+                expected_cert_sha256=pin,
+                raw_body=usd_cmd,
+                headers={**auth, "X-Exchange-Grant-Version": gv, **legacy_hdr},
+            )
+            assert st_u == 400 and body_u == {"ok": False, "error": "unsupported_capability"}
+
+            # >64KiB whitespace-padded create on legacy 0.1.0 -> HTTP 400 invalid_body (zero write).
+            st_l70, body_l70 = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-create",
+                expected_cert_sha256=pin,
+                raw_body=padded_70kb_at_head,
+                headers={**auth, "X-Exchange-Grant-Version": gv, **legacy_hdr},
+            )
+            assert st_l70 == 400 and body_l70 == {"ok": False, "error": "invalid_body"}
+
+            # >64KiB whitespace-padded lookup on legacy 0.1.0 -> HTTP 400 invalid_body.
+            st_q70, body_q70 = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/receipt-lookup",
+                expected_cert_sha256=pin,
+                raw_body=padded_70kb_lookup,
+                headers={**auth, "X-Exchange-Grant-Version": gv, **legacy_hdr},
+            )
+            assert st_q70 == 400 and body_q70 == {"ok": False, "error": "invalid_body"}
+
+        # Existing patch pull & confirm endpoints retain 64KiB limit & 400 invalid_body even if
+        # X-Exchange-Expense-Create-Version is sent!
+        for patch_route in ("/exchange/expense-patch/pull", "/exchange/expense-patch/confirm"):
+            for hdr_extra in ({}, {EXPENSE_CREATE_VERSION_HEADER: V020_C2}):
+                st_p70, body_p70 = pinned_https_request(
+                    host,
+                    port,
+                    "POST",
+                    patch_route,
+                    expected_cert_sha256=pin,
+                    raw_body=padded_70kb_patch_body,
+                    headers={**auth, "X-Exchange-Grant-Version": gv, **hdr_extra},
+                )
+                assert st_p70 == 400 and body_p70 == {"ok": False, "error": "invalid_body"}
+
+        # Candidate 0.2.0-candidate.2 non-CNY -> HTTP 422 unsupported_capability (zero writes).
+        st_u2, body_u2 = pinned_https_request(
+            host,
+            port,
+            "POST",
+            "/exchange/expense-create",
+            expected_cert_sha256=pin,
+            raw_body=usd_cmd,
+            headers={
+                **auth,
+                "X-Exchange-Grant-Version": gv,
+                EXPENSE_CREATE_VERSION_HEADER: V020_C2,
+            },
+        )
+        assert st_u2 == 422 and body_u2["error"] == "unsupported_capability"
+        assert _read_branch_head_state(db_path, seeded["main_branch_id"]) == before_compat
+
+        # 1. >128KiB raw body on candidate path -> HTTP 413 payload_too_large.
         st_413, body_413 = pinned_https_request(
             host,
             port,
@@ -1348,289 +1442,416 @@ def test_i07_https_raw_body_and_canonical_size_boundaries(tmp_path: Path) -> Non
 def test_i08_desktop_patch_first_then_mobile_append_patch_still_deliverable(
     tmp_path: Path,
 ) -> None:
-    """I08: Desktop patches old mobile expense E1 (R0->R1), THEN mobile appends E2(R0)->R2.
+    """I08: Desktop patches E1 (R0->R1), THEN mobile submits TWO offline creates E2 & E3.
 
-    Verifies:
+    Verifies BOTH:
+    - same_offline_base: E2(expected=R0)->R2 (ancestor_append) + E3(expected=R0)->R3
+      (ancestor_append), and
+    - chained_on_e2_result: E2(expected=R0)->R2 (ancestor_append) + E3(expected=R2)->R3
+      (fast_forward while applied_onto=R2 != synced=R0).
+
+    In both modes:
     - Snapshot permissions remain OFF throughout.
-    - E2 commits via ancestor_append (base=R0, applied_onto=R1, result=R2) while P1(R0->R1)
-      stays intact and deliverable in desktop outbox.
-    - Mobile confirms E2 (clearing pending_operations), keeps synced_desktop_revision_id at R0,
-      pulls & applies P1(R0->R1) using real expense-patch-candidate.2 replica, confirms P1,
-      bridges synced_desktop_revision_id across R1->R2, and cleanly receives a follow-up patch P2!
+    - Simulated HTTPS reply drop on E3 + full server reopen + pinned lookup + original-bytes retry
+      guarantees E2 and E3 each commit ONCE.
+    - Mobile distinguishes commit receipt from synced_desktop_revision_id (kept at R0 until P1
+      applies), pulls/applies/confirms P1(R0->R1) via real expense-patch-candidate.2 replica,
+      walks recorded bridges R1->R2->R3, and confirms a follow-up patch P2(R3->R4) on E3.
     """
-    db_path = tmp_path / "patch_then_append.sqlite"
-    state_dir = tmp_path / "state"
-    mobile_db = tmp_path / "mobile_replica.sqlite"
-    seeded = _seed_normal_app_source_db(db_path)
+    for mode in ("same_offline_base", "chained_on_e2_result"):
+        case_dir = tmp_path / mode
+        case_dir.mkdir()
+        db_path = case_dir / "patch_then_append.sqlite"
+        state_dir = case_dir / "state"
+        mobile_db = case_dir / "mobile_replica.sqlite"
+        seeded = _seed_normal_app_source_db(db_path)
 
-    # Step 1: Mobile creates E1 (17.23 CNY) and confirms at R0.
-    srv = ForegroundPairingServer(
-        state_dir, trip_db=db_path, allow_source_sync=True, enable_expense_create_v020=True
-    )
-    info = srv.start()
-    try:
-        auth, gv = _pair_and_bind(
-            srv,
-            info,
-            dataset_id=seeded["dataset_id"],
-            travel_id=seeded["travel_id"],
-            branch_id=seeded["main_branch_id"],
-            can_read_expense_snapshot=False,
-            can_read_itinerary_snapshot=False,
+        # Step 1: Mobile creates E1 (17.23 CNY) and confirms at R0.
+        srv = ForegroundPairingServer(
+            state_dir, trip_db=db_path, allow_source_sync=True, enable_expense_create_v020=True
         )
-        host, port, pin = str(info["lan_host"]), int(info["lan_port"]), str(info["cert_sha256"])
-
-        cmd_e1 = _build_create_cmd(
-            dataset_id=seeded["dataset_id"],
-            source_device_id="mobile-dev-1",
-            operation_id="op-i08-e1",
-            travel_id=seeded["travel_id"],
-            branch_id=seeded["main_branch_id"],
-            entity_id="exp-i08-e1",
-            expected_revision_id=seeded["main_head"],
-            title="旧消费船票",
-            amount_cents=1723,
-        )
-        st_e1, body_e1 = pinned_https_request(
-            host,
-            port,
-            "POST",
-            "/exchange/expense-create",
-            expected_cert_sha256=pin,
-            raw_body=cmd_e1,
-            headers={
-                **auth,
-                "X-Exchange-Grant-Version": gv,
-                EXPENSE_CREATE_VERSION_HEADER: V020_C2,
-            },
-        )
-        assert st_e1 == 200 and body_e1["receipt"]["merge_mode"] == "fast_forward"
-        r0 = body_e1["receipt"]["result_revision_id"]
-
-        # Initialize mobile replica synced to R0 with E1=1723.
-        init_mobile_replica(
-            mobile_db,
-            defaults={
-                "dataset_id": seeded["dataset_id"],
-                "travel_id": seeded["travel_id"],
-                "branch_id": seeded["main_branch_id"],
-                "initial_local_revision_id": "m-rev-1",
-                "initial_synced_desktop_revision_id": r0,
-                "initial_expense": {
-                    "id": "exp-i08-e1",
-                    "title": "旧消费船票",
-                    "amount_cents": 1723,
-                    "currency": "CNY",
-                    "paid_on": None,
-                    "category": "meal",
-                    "notes": "",
-                    "updated_at": "2026-12-08T11:00:00+00:00",
-                },
-            },
-        )
-
-        # Step 2: Desktop corrects E1 (17.23 -> 21.50) via real normal-app PUT -> R1 + outbound P1.
-        r1 = _desktop_edit_expense_amount(
-            db_path, version_id=r0, expense_id="exp-i08-e1", new_amount="21.50"
-        )
-        st_after_p1 = _read_branch_head_state(db_path, seeded["main_branch_id"])
-        assert st_after_p1["head_id"] == r1
-        assert len(st_after_p1["outbound"]) == 1
-        p1_row = st_after_p1["outbound"][0]
-        assert p1_row["expected_revision_id"] == r0
-        assert p1_row["source_revision_id"] == r1
-        assert p1_row["delivery_state"] == "unsent"
-
-        # Step 3: Mobile (still at R0 offline) submits new independent expense E2 (35.00).
-        cmd_e2 = _build_create_cmd(
-            dataset_id=seeded["dataset_id"],
-            source_device_id="mobile-dev-1",
-            operation_id="op-i08-e2",
-            travel_id=seeded["travel_id"],
-            branch_id=seeded["main_branch_id"],
-            entity_id="exp-i08-e2",
-            expected_revision_id=r0,
-            title="离线新增龙井茶",
-            amount_cents=3500,
-        )
-        st_e2, body_e2 = pinned_https_request(
-            host,
-            port,
-            "POST",
-            "/exchange/expense-create",
-            expected_cert_sha256=pin,
-            raw_body=cmd_e2,
-            headers={
-                **auth,
-                "X-Exchange-Grant-Version": gv,
-                EXPENSE_CREATE_VERSION_HEADER: V020_C2,
-            },
-        )
-        assert st_e2 == 200, body_e2
-        e2_rcpt = body_e2["receipt"]
-        assert e2_rcpt["receipt_format"] == "v0.2.0"
-        assert e2_rcpt["merge_mode"] == "ancestor_append"
-        assert e2_rcpt["base_revision_id"] == r0
-        assert e2_rcpt["applied_onto_revision_id"] == r1
-        r2 = e2_rcpt["result_revision_id"]
-
-        # Step 4: Mobile confirms E2 locally (clearing pending_operations!) while keeping
-        # synced_desktop_revision_id at R0 (NOT jumping to R2!), and records bridge R1 -> R2.
-        with closing(sqlite3.connect(mobile_db)) as mconn:
-            mconn.execute(
-                "INSERT INTO expenses(dataset_id, travel_id, branch_id, entity_id, title, "
-                "amount_cents, currency, paid_on, category, notes, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,NULL,?,?,?)",
-                (
-                    seeded["dataset_id"],
-                    seeded["travel_id"],
-                    seeded["main_branch_id"],
-                    "exp-i08-e2",
-                    "离线新增龙井茶",
-                    3500,
-                    "CNY",
-                    "meal",
-                    "",
-                    "2026-12-08T12:00:00+00:00",
-                ),
-            )
-            mconn.commit()
-        append_bridge = (e2_rcpt["applied_onto_revision_id"], e2_rcpt["result_revision_id"])
-
-        # Step 5: Mobile pulls desktop's unconfirmed patch P1(R0 -> R1) over real HTTPS!
-        st_pull, body_pull = pinned_https_request(
-            host,
-            port,
-            "POST",
-            "/exchange/expense-patch/pull",
-            expected_cert_sha256=pin,
-            raw_body=b"{}",
-            headers={**auth, "X-Exchange-Grant-Version": gv},
-        )
-        assert st_pull == 200 and len(body_pull["items"]) == 1
-        pulled_p1 = body_pull["items"][0]
-        assert pulled_p1["expected_revision_id"] == r0
-        assert pulled_p1["source_revision_id"] == r1
-
-        # Step 6: Mobile applies P1 via real expense-patch-candidate.2 executor -> SUCCEEDS!
-        patch_scope = PatchScope(
-            dataset_id=seeded["dataset_id"],
-            authorized_devices=frozenset({pulled_p1["source_device_id"]}),
-            authorized_targets=frozenset({(seeded["travel_id"], seeded["main_branch_id"])}),
-        )
-        p1_apply_res = apply_desktop_patch(
-            mobile_db,
-            pulled_p1["raw_command_json"].encode("utf-8"),
-            scope=patch_scope,
-        )
-        assert p1_apply_res["ok"] is True and p1_apply_res["state"] == "committed"
-        assert p1_apply_res["receipt"]["effect"] == "changed"
-        assert p1_apply_res["receipt"]["synced_desktop_revision_id"] == r1
-
-        # Step 7: Mobile confirms P1 over real HTTPS -> desktop marks P1 confirmed!
-        st_cf, body_cf = pinned_https_request(
-            host,
-            port,
-            "POST",
-            "/exchange/expense-patch/confirm",
-            expected_cert_sha256=pin,
-            body=p1_apply_res,
-            headers={**auth, "X-Exchange-Grant-Version": gv},
-        )
-        assert st_cf == 200 and body_cf["confirmed"] is True
-
-        # Step 8: Mobile reached applied_onto (R1), so it bridges synced_desktop_revision_id R1->R2!
-        assert p1_apply_res["receipt"]["synced_desktop_revision_id"] == append_bridge[0]
-        with closing(sqlite3.connect(mobile_db)) as mconn:
-            mconn.execute(
-                "UPDATE branch_state SET synced_desktop_revision_id = ? "
-                "WHERE dataset_id = ? AND travel_id = ? AND branch_id = ?",
-                (
-                    append_bridge[1],
-                    seeded["dataset_id"],
-                    seeded["travel_id"],
-                    seeded["main_branch_id"],
-                ),
-            )
-            mconn.commit()
-    finally:
-        srv.stop()
-
-    # Step 9: Reopen server & verify desktop + mobile converged; follow-up patch P2 on E2 works!
-    r3 = _desktop_edit_expense_amount(
-        db_path, version_id=r2, expense_id="exp-i08-e2", new_amount="38.00"
-    )
-    srv2 = ForegroundPairingServer(
-        state_dir, trip_db=db_path, allow_source_sync=True, enable_expense_create_v020=True
-    )
-    info2 = srv2.start()
-    try:
-        host, port, pin = str(info2["lan_host"]), int(info2["lan_port"]), str(info2["cert_sha256"])
-        st_pull2, body_pull2 = pinned_https_request(
-            host,
-            port,
-            "POST",
-            "/exchange/expense-patch/pull",
-            expected_cert_sha256=pin,
-            raw_body=b"{}",
-            headers={**auth, "X-Exchange-Grant-Version": gv},
-        )
-        assert st_pull2 == 200 and len(body_pull2["items"]) == 1
-        pulled_p2 = body_pull2["items"][0]
-        assert pulled_p2["expected_revision_id"] == r2
-        assert pulled_p2["source_revision_id"] == r3
-
-        p2_res = apply_desktop_patch(
-            mobile_db,
-            pulled_p2["raw_command_json"].encode("utf-8"),
-            scope=PatchScope(
+        info = srv.start()
+        try:
+            auth, gv = _pair_and_bind(
+                srv,
+                info,
                 dataset_id=seeded["dataset_id"],
-                authorized_devices=frozenset({pulled_p2["source_device_id"]}),
+                travel_id=seeded["travel_id"],
+                branch_id=seeded["main_branch_id"],
+                can_read_expense_snapshot=False,
+                can_read_itinerary_snapshot=False,
+            )
+            host, port, pin = str(info["lan_host"]), int(info["lan_port"]), str(info["cert_sha256"])
+
+            cmd_e1 = _build_create_cmd(
+                dataset_id=seeded["dataset_id"],
+                source_device_id="mobile-dev-1",
+                operation_id=f"op-i08-{mode}-e1",
+                travel_id=seeded["travel_id"],
+                branch_id=seeded["main_branch_id"],
+                entity_id="exp-i08-e1",
+                expected_revision_id=seeded["main_head"],
+                title="旧消费船票",
+                amount_cents=1723,
+            )
+            st_e1, body_e1 = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-create",
+                expected_cert_sha256=pin,
+                raw_body=cmd_e1,
+                headers={
+                    **auth,
+                    "X-Exchange-Grant-Version": gv,
+                    EXPENSE_CREATE_VERSION_HEADER: V020_C2,
+                },
+            )
+            assert st_e1 == 200 and body_e1["receipt"]["merge_mode"] == "fast_forward"
+            r0 = body_e1["receipt"]["result_revision_id"]
+
+            # Initialize mobile replica synced to R0 with E1=1723.
+            init_mobile_replica(
+                mobile_db,
+                defaults={
+                    "dataset_id": seeded["dataset_id"],
+                    "travel_id": seeded["travel_id"],
+                    "branch_id": seeded["main_branch_id"],
+                    "initial_local_revision_id": "m-rev-1",
+                    "initial_synced_desktop_revision_id": r0,
+                    "initial_expense": {
+                        "id": "exp-i08-e1",
+                        "title": "旧消费船票",
+                        "amount_cents": 1723,
+                        "currency": "CNY",
+                        "paid_on": None,
+                        "category": "meal",
+                        "notes": "",
+                        "updated_at": "2026-12-08T11:00:00+00:00",
+                    },
+                },
+            )
+
+            # Step 2: Desktop corrects E1 (17.23 -> 21.50) via real normal-app PUT -> R1 + P1.
+            r1 = _desktop_edit_expense_amount(
+                db_path, version_id=r0, expense_id="exp-i08-e1", new_amount="21.50"
+            )
+            st_after_p1 = _read_branch_head_state(db_path, seeded["main_branch_id"])
+            assert st_after_p1["head_id"] == r1
+            assert len(st_after_p1["outbound"]) == 1
+            p1_row = st_after_p1["outbound"][0]
+            assert p1_row["expected_revision_id"] == r0
+            assert p1_row["source_revision_id"] == r1
+            assert p1_row["delivery_state"] == "unsent"
+
+            # Step 3: Mobile (offline at R0) submits FIRST offline create E2 (35.00, expected=R0).
+            cmd_e2 = _build_create_cmd(
+                dataset_id=seeded["dataset_id"],
+                source_device_id="mobile-dev-1",
+                operation_id=f"op-i08-{mode}-e2",
+                travel_id=seeded["travel_id"],
+                branch_id=seeded["main_branch_id"],
+                entity_id="exp-i08-e2",
+                expected_revision_id=r0,
+                title="离线新增龙井茶",
+                amount_cents=3500,
+            )
+            st_e2, body_e2 = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-create",
+                expected_cert_sha256=pin,
+                raw_body=cmd_e2,
+                headers={
+                    **auth,
+                    "X-Exchange-Grant-Version": gv,
+                    EXPENSE_CREATE_VERSION_HEADER: V020_C2,
+                },
+            )
+            assert st_e2 == 200, (mode, body_e2)
+            e2_rcpt = body_e2["receipt"]
+            assert e2_rcpt["receipt_format"] == "v0.2.0"
+            assert e2_rcpt["merge_mode"] == "ancestor_append"
+            assert e2_rcpt["base_revision_id"] == r0
+            assert e2_rcpt["applied_onto_revision_id"] == r1
+            r2 = e2_rcpt["result_revision_id"]
+
+            # Step 4: Mobile submits SECOND offline create E3 (18.00) with reply dropped!
+            e3_expected = r0 if mode == "same_offline_base" else r2
+            e3_expected_mode = "ancestor_append" if mode == "same_offline_base" else "fast_forward"
+            cmd_e3 = _build_create_cmd(
+                dataset_id=seeded["dataset_id"],
+                source_device_id="mobile-dev-1",
+                operation_id=f"op-i08-{mode}-e3",
+                travel_id=seeded["travel_id"],
+                branch_id=seeded["main_branch_id"],
+                entity_id="exp-i08-e3",
+                expected_revision_id=e3_expected,
+                title="离线新增定胜糕",
+                amount_cents=1800,
+            )
+            _, _, e3_sha = canonicalize_exchange_intent(cmd_e3, "control")
+            assert srv.exchange_bridge is not None
+            srv.exchange_bridge.arm_fault_once("after_commit_before_reply")
+            dropped = False
+            try:
+                pinned_https_request(
+                    host,
+                    port,
+                    "POST",
+                    "/exchange/expense-create",
+                    expected_cert_sha256=pin,
+                    raw_body=cmd_e3,
+                    headers={
+                        **auth,
+                        "X-Exchange-Grant-Version": gv,
+                        EXPENSE_CREATE_VERSION_HEADER: V020_C2,
+                    },
+                )
+            except Exception:
+                dropped = True
+            assert dropped
+        finally:
+            srv.stop()
+
+        # Step 5: Full server reopen; mobile recovers E3 via lookup + original-bytes retry (once!).
+        srv_mid = ForegroundPairingServer(
+            state_dir, trip_db=db_path, allow_source_sync=True, enable_expense_create_v020=True
+        )
+        info_mid = srv_mid.start()
+        try:
+            host, port, pin = (
+                str(info_mid["lan_host"]),
+                int(info_mid["lan_port"]),
+                str(info_mid["cert_sha256"]),
+            )
+            q_e3 = _build_lookup_query(
+                dataset_id=seeded["dataset_id"],
+                source_device_id="mobile-dev-1",
+                operation_id=f"op-i08-{mode}-e3",
+            )
+            st_lu3, body_lu3 = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/receipt-lookup",
+                expected_cert_sha256=pin,
+                raw_body=q_e3,
+                headers={
+                    **auth,
+                    "X-Exchange-Grant-Version": gv,
+                    EXPENSE_CREATE_VERSION_HEADER: V020_C2,
+                },
+            )
+            assert st_lu3 == 200 and body_lu3["state"] == "committed"
+            e3_rcpt = body_lu3["receipt"]
+            assert e3_rcpt["intent_sha256"] == e3_sha
+            assert e3_rcpt["receipt_format"] == "v0.2.0"
+            assert e3_rcpt["merge_mode"] == e3_expected_mode
+            assert e3_rcpt["base_revision_id"] == e3_expected
+            assert e3_rcpt["applied_onto_revision_id"] == r2
+            r3 = e3_rcpt["result_revision_id"]
+
+            # Retry exact original bytes of BOTH E2 and E3 -> replayed: true, zero duplicates!
+            for raw_cmd, expected_rcpt in ((cmd_e2, e2_rcpt), (cmd_e3, e3_rcpt)):
+                st_rp, body_rp = pinned_https_request(
+                    host,
+                    port,
+                    "POST",
+                    "/exchange/expense-create",
+                    expected_cert_sha256=pin,
+                    raw_body=raw_cmd,
+                    headers={
+                        **auth,
+                        "X-Exchange-Grant-Version": gv,
+                        EXPENSE_CREATE_VERSION_HEADER: V020_C2,
+                    },
+                )
+                assert st_rp == 200 and body_rp["replayed"] is True
+                assert body_rp["receipt"] == expected_rcpt
+
+            # Step 6: Mobile confirms E2 & E3 locally (clearing pending_operations!) while keeping
+            # synced_desktop_revision_id at R0 (applied_onto != synced for BOTH, even when E3 is
+            # fast_forward on R2!), and records bridges {R1 -> R2, R2 -> R3}.
+            synced_cursor = r0
+            assert e2_rcpt["applied_onto_revision_id"] != synced_cursor
+            assert e3_rcpt["applied_onto_revision_id"] != synced_cursor
+            with closing(sqlite3.connect(mobile_db)) as mconn:
+                for eid, title, cents in (
+                    ("exp-i08-e2", "离线新增龙井茶", 3500),
+                    ("exp-i08-e3", "离线新增定胜糕", 1800),
+                ):
+                    mconn.execute(
+                        "INSERT INTO expenses(dataset_id, travel_id, branch_id, entity_id, title, "
+                        "amount_cents, currency, paid_on, category, notes, updated_at) "
+                        "VALUES (?,?,?,?,?,?,?,NULL,?,?,?)",
+                        (
+                            seeded["dataset_id"],
+                            seeded["travel_id"],
+                            seeded["main_branch_id"],
+                            eid,
+                            title,
+                            cents,
+                            "CNY",
+                            "meal",
+                            "",
+                            "2026-12-08T12:00:00+00:00",
+                        ),
+                    )
+                mconn.commit()
+            bridges = {
+                e2_rcpt["applied_onto_revision_id"]: e2_rcpt["result_revision_id"],
+                e3_rcpt["applied_onto_revision_id"]: e3_rcpt["result_revision_id"],
+            }
+
+            # Step 7: Mobile pulls desktop's unconfirmed patch P1(R0 -> R1) over real HTTPS!
+            st_pull, body_pull = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-patch/pull",
+                expected_cert_sha256=pin,
+                raw_body=b"{}",
+                headers={**auth, "X-Exchange-Grant-Version": gv},
+            )
+            assert st_pull == 200 and len(body_pull["items"]) == 1
+            pulled_p1 = body_pull["items"][0]
+            assert pulled_p1["expected_revision_id"] == r0
+            assert pulled_p1["source_revision_id"] == r1
+
+            # Step 8: Mobile applies P1 via real expense-patch-candidate.2 executor -> SUCCEEDS!
+            patch_scope = PatchScope(
+                dataset_id=seeded["dataset_id"],
+                authorized_devices=frozenset({pulled_p1["source_device_id"]}),
                 authorized_targets=frozenset({(seeded["travel_id"], seeded["main_branch_id"])}),
-            ),
-        )
-        assert p2_res["ok"] is True and p2_res["receipt"]["synced_desktop_revision_id"] == r3
-        st_cf2, body_cf2 = pinned_https_request(
-            host,
-            port,
-            "POST",
-            "/exchange/expense-patch/confirm",
-            expected_cert_sha256=pin,
-            body=p2_res,
-            headers={**auth, "X-Exchange-Grant-Version": gv},
-        )
-        assert st_cf2 == 200 and body_cf2["confirmed"] is True
-    finally:
-        srv2.stop()
+            )
+            p1_apply_res = apply_desktop_patch(
+                mobile_db,
+                pulled_p1["raw_command_json"].encode("utf-8"),
+                scope=patch_scope,
+            )
+            assert p1_apply_res["ok"] is True and p1_apply_res["state"] == "committed"
+            assert p1_apply_res["receipt"]["effect"] == "changed"
+            assert p1_apply_res["receipt"]["synced_desktop_revision_id"] == r1
 
-    desk_final = _read_branch_head_state(db_path, seeded["main_branch_id"])
-    assert desk_final["head_id"] == r3
-    assert {e["id"]: e["amount_cents"] for e in desk_final["expenses"]} == {
-        seeded["init_expense_id"]: 15000,
-        "exp-i08-e1": 2150,
-        "exp-i08-e2": 3800,
-    }
-    assert all(row["delivery_state"] == "confirmed" for row in desk_final["outbound"])
-    assert len(desk_final["outbound"]) == 2
+            # Step 9: Mobile confirms P1 over real HTTPS -> desktop marks P1 confirmed!
+            st_cf, body_cf = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-patch/confirm",
+                expected_cert_sha256=pin,
+                body=p1_apply_res,
+                headers={**auth, "X-Exchange-Grant-Version": gv},
+            )
+            assert st_cf == 200 and body_cf["confirmed"] is True
 
-    with closing(sqlite3.connect(mobile_db)) as mconn:
-        mconn.row_factory = sqlite3.Row
-        m_exps = {
-            r["entity_id"]: r["amount_cents"]
-            for r in mconn.execute("SELECT entity_id, amount_cents FROM expenses").fetchall()
+            # Step 10: Mobile walks recorded bridges R1 -> R2 -> R3!
+            synced_cursor = str(p1_apply_res["receipt"]["synced_desktop_revision_id"])
+            while synced_cursor in bridges:
+                synced_cursor = bridges[synced_cursor]
+            assert synced_cursor == r3
+            with closing(sqlite3.connect(mobile_db)) as mconn:
+                mconn.execute(
+                    "UPDATE branch_state SET synced_desktop_revision_id = ? "
+                    "WHERE dataset_id = ? AND travel_id = ? AND branch_id = ?",
+                    (
+                        synced_cursor,
+                        seeded["dataset_id"],
+                        seeded["travel_id"],
+                        seeded["main_branch_id"],
+                    ),
+                )
+                mconn.commit()
+        finally:
+            srv_mid.stop()
+
+        # Step 11: Reopen server & verify follow-up desktop correction P2 on E3 (R3 -> R4) works!
+        r4 = _desktop_edit_expense_amount(
+            db_path, version_id=r3, expense_id="exp-i08-e3", new_amount="22.00"
+        )
+        srv2 = ForegroundPairingServer(
+            state_dir, trip_db=db_path, allow_source_sync=True, enable_expense_create_v020=True
+        )
+        info2 = srv2.start()
+        try:
+            host, port, pin = (
+                str(info2["lan_host"]),
+                int(info2["lan_port"]),
+                str(info2["cert_sha256"]),
+            )
+            st_pull2, body_pull2 = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-patch/pull",
+                expected_cert_sha256=pin,
+                raw_body=b"{}",
+                headers={**auth, "X-Exchange-Grant-Version": gv},
+            )
+            assert st_pull2 == 200 and len(body_pull2["items"]) == 1
+            pulled_p2 = body_pull2["items"][0]
+            assert pulled_p2["expected_revision_id"] == r3
+            assert pulled_p2["source_revision_id"] == r4
+
+            p2_res = apply_desktop_patch(
+                mobile_db,
+                pulled_p2["raw_command_json"].encode("utf-8"),
+                scope=PatchScope(
+                    dataset_id=seeded["dataset_id"],
+                    authorized_devices=frozenset({pulled_p2["source_device_id"]}),
+                    authorized_targets=frozenset({(seeded["travel_id"], seeded["main_branch_id"])}),
+                ),
+            )
+            assert p2_res["ok"] is True and p2_res["receipt"]["synced_desktop_revision_id"] == r4
+            st_cf2, body_cf2 = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-patch/confirm",
+                expected_cert_sha256=pin,
+                body=p2_res,
+                headers={**auth, "X-Exchange-Grant-Version": gv},
+            )
+            assert st_cf2 == 200 and body_cf2["confirmed"] is True
+        finally:
+            srv2.stop()
+
+        desk_final = _read_branch_head_state(db_path, seeded["main_branch_id"])
+        assert desk_final["head_id"] == r4
+        assert desk_final["receipt_count"] == 3  # E1, E2, E3 each committed exactly once
+        assert {e["id"]: e["amount_cents"] for e in desk_final["expenses"]} == {
+            seeded["init_expense_id"]: 15000,
+            "exp-i08-e1": 2150,
+            "exp-i08-e2": 3500,
+            "exp-i08-e3": 2200,
         }
-        m_sync = mconn.execute("SELECT synced_desktop_revision_id FROM branch_state").fetchone()[
-            "synced_desktop_revision_id"
-        ]
-    assert m_exps == {"exp-i08-e1": 2150, "exp-i08-e2": 3800}
-    assert m_sync == r3
+        assert all(row["delivery_state"] == "confirmed" for row in desk_final["outbound"])
+        assert len(desk_final["outbound"]) == 2
+
+        with closing(sqlite3.connect(mobile_db)) as mconn:
+            mconn.row_factory = sqlite3.Row
+            m_exps = {
+                r["entity_id"]: r["amount_cents"]
+                for r in mconn.execute("SELECT entity_id, amount_cents FROM expenses").fetchall()
+            }
+            m_sync = mconn.execute(
+                "SELECT synced_desktop_revision_id FROM branch_state"
+            ).fetchone()["synced_desktop_revision_id"]
+        assert m_exps == {"exp-i08-e1": 2150, "exp-i08-e2": 3500, "exp-i08-e3": 2200}
+        assert m_sync == r4
 
 
 def test_i09_unorderable_outbound_patch_defers_merge_and_preserves_both_pending(
     tmp_path: Path,
 ) -> None:
     """I09: Unconfirmed patch separated by non-patch edit defers merge with 409 and zero writes."""
-    for case_kind in ("itinerary_before_patch", "itinerary_after_patch"):
+    for case_kind in (
+        "itinerary_before_patch",
+        "itinerary_after_patch",
+        "itinerary_between_two_creates_with_pending_patch",
+    ):
         case_dir = tmp_path / case_kind
         case_dir.mkdir()
         db_path = case_dir / "source.sqlite"
@@ -1689,7 +1910,7 @@ def test_i09_unorderable_outbound_patch_defers_merge_and_preserves_both_pending(
                 r2 = _desktop_edit_expense_amount(
                     db_path, version_id=r1, expense_id=f"exp-{case_kind}-e1", new_amount="21.50"
                 )
-            else:
+            elif case_kind == "itinerary_after_patch":
                 r1 = _desktop_edit_expense_amount(
                     db_path, version_id=r0, expense_id=f"exp-{case_kind}-e1", new_amount="21.50"
                 )
@@ -1698,6 +1919,45 @@ def test_i09_unorderable_outbound_patch_defers_merge_and_preserves_both_pending(
                     version_id=r1,
                     activity_id=seeded["day1_activity_id"],
                     new_title="先更正再改行程",
+                )
+            else:
+                # Desktop patches E1 (R0->R1), mobile appends first create E2 (R1->R2), THEN
+                # desktop edits itinerary (R2->R3) while P1 is STILL unconfirmed; mobile's second
+                # create E3(R0) MUST be deferred with 409 outbound_patch_order_conflict!
+                r1 = _desktop_edit_expense_amount(
+                    db_path, version_id=r0, expense_id=f"exp-{case_kind}-e1", new_amount="21.50"
+                )
+                cmd_first = _build_create_cmd(
+                    dataset_id=seeded["dataset_id"],
+                    source_device_id="mobile-dev-1",
+                    operation_id=f"op-{case_kind}-first",
+                    travel_id=seeded["travel_id"],
+                    branch_id=seeded["main_branch_id"],
+                    entity_id=f"exp-{case_kind}-first",
+                    expected_revision_id=r0,
+                    title="第一笔离线消费",
+                    amount_cents=1200,
+                )
+                st_f, body_f = pinned_https_request(
+                    host,
+                    port,
+                    "POST",
+                    "/exchange/expense-create",
+                    expected_cert_sha256=pin,
+                    raw_body=cmd_first,
+                    headers={
+                        **auth,
+                        "X-Exchange-Grant-Version": gv,
+                        EXPENSE_CREATE_VERSION_HEADER: V020_C2,
+                    },
+                )
+                assert st_f == 200
+                r_first = body_f["receipt"]["result_revision_id"]
+                r2 = _desktop_edit_itinerary(
+                    db_path,
+                    version_id=r_first,
+                    activity_id=seeded["day1_activity_id"],
+                    new_title="两笔新增之间改行程",
                 )
 
             before = _read_branch_head_state(db_path, seeded["main_branch_id"])

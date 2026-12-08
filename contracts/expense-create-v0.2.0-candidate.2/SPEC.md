@@ -10,10 +10,13 @@
 
 本候选在 `0.2.0-candidate.1` 的基础上，补齐接入真实桌面原库与配对 HTTPS 所需的 5 项跨端约定：
 
-1. **HTTPS 原文预算与规范化上限分层明确**：
-   - 局域网 HTTPS 传输层原文上限：**`max_raw_body_bytes = 131072`**（128 KiB）；超限直接返回 HTTP `413`（`{"ok": false, "error": "payload_too_large", "max_raw_body_bytes": 131072}`），不进入业务事务。
+1. **HTTPS 原文预算、规范化上限与旧路径严格隔离**：
+   - **仅限候选路径（开启开关且携 `X-Exchange-Expense-Create-Version: 0.2.0-candidate.2` 的 `/exchange/expense-create` 与 `/exchange/receipt-lookup`）**：
+     - 局域网 HTTPS 传输层原文上限：**`max_raw_body_bytes = 131072`**（128 KiB）；超限直接返回 HTTP `413`（`{"ok": false, "error": "payload_too_large", "max_raw_body_bytes": 131072}`），不进入业务事务。
+     - 新版候选错误状态码：`unsupported_capability` 返回 HTTP `422`、`storage_busy` 返回 HTTP `503`、`unprovable_ancestor`／`entity_history_conflict`／`expense_limit_exceeded`／`outbound_patch_order_conflict` 返回 HTTP `409`。
+   - **旧版路径与既有更正入口严格保持原行为**：省略版本头、`0.1.0`、未开启开关时的请求，以及 `/exchange/expense-patch/pull`、`/exchange/expense-patch/confirm` 一律保持原 **64 KiB（`65536` 字节）** 传输上限与原错误码（超限返回 `400 invalid_body`、旧版非 CNY 返回 `400 unsupported_capability`）。
    - `p1-host-intent-c14n-1` 规范化后 UTF-8 上限：**`max_canonical_bytes = 65536`**（64 KiB），与正式 `0.1.0` 逐字节一致；超限返回 HTTP `400`（`canonical_bytes`）。
-   - **发送端构造边界**：移动客户端应生成紧凑 UTF-8 JSON（远小于 64 KiB），且全部标识符（含 `expected_revision_id`、`operation_id`）满足正式 `0.1.0` 边界（1..256 字符、UTF-8 ≤ 1024 字节）；服务端同时接受合法带空白原文（≤ 128 KiB 且规范化后 ≤ 64 KiB），确保新旧版本算出同一 `intent_sha256`。
+   - **发送端构造边界**：移动客户端应生成紧凑 UTF-8 JSON（远小于 64 KiB），且全部标识符（含 `expected_revision_id`、`operation_id`）满足正式 `0.1.0` 边界（1..256 字符、UTF-8 ≤ 1024 字节）；候选路径同时接受合法带空白原文（≤ 128 KiB 且规范化后 ≤ 64 KiB），确保新旧版本算出同一 `intent_sha256`。
 2. **同授权范围内的能力声明（`GET /exchange/scope`）**：
    - 仅当桌面显式开启联验开关（`--enable-expense-create-v020` / `enable_expense_create_v020=True`）且客户端请求 `X-Exchange-Scope-Version: 0.1.0-candidate.2` 时，`GET /exchange/scope` 在**同一只读 WAL 事务与同一授权版本（`grant_version`）**下，于顶层返回兄弟字段 `capabilities`（位于 `scope` 之外，**不改动 `scope` 结构与 `scope_sha256`**）：
      ```json
@@ -43,13 +46,13 @@
      - 升级前旧库既有前缀允许 `parent_version_id IS NULL`（以连续唯一 `seq` 与完整 `plans.itinerary` 证明线性历史）；一旦分支上出现非空 `parent_version_id`，其后每一版都必须非空且严格等于 `seq - 1` 的 `id`（任何断链、成环、跨分支引用或降级缺失均失败闭合）；
      - 分叉分支的 `fork_version_id` 属于父分支而非当前分支，若提交父分支版本作为当前分支基线，返回 `unprovable_ancestor`（HTTP `409`），零写入；
      - 从 `expected_revision_id` 到当前头（含两端）每一版均须存在 `plans` 行且 `itinerary` 可解析，且 `target.entity_id` 未在当前头或任何期间版本及回执中出现（否则分别返回 `entity_exists` / `entity_history_conflict`），零写入。
-5. **区分入账回执与已收桌面修订，以及未确认桌面更正的顺序保证**：
+5. **区分入账回执与已收桌面修订，以及未确认桌面更正与连续多笔离线新增的顺序保证**：
    - 手机须将 **`expense.create` 入账回执（`result_revision_id`）** 与 **手机已实际收到的桌面修订（`synced_desktop_revision_id`）** 严格区分：
-     - `merge_mode == "fast_forward"` 时，`synced_desktop_revision_id` 可直接推进至 `result_revision_id`；
-     - `merge_mode == "ancestor_append"` 时（`base_revision_id != applied_onto_revision_id`），手机先凭回执确认该笔新增并移出 `pending_operations`，但**保持 `synced_desktop_revision_id` 在原基线 `base_revision_id`**，并记录自身追加桥接 `applied_onto_revision_id -> result_revision_id`。随后调用 `POST /exchange/expense-patch/pull`：
-       - 若桌面在 `(base_revision_id .. applied_onto_revision_id]` 存在一条或多条连续的未确认 `expense.patch`（例如典型场景：**桌面先更正旧消费 `R0 -> R1`，手机再提交离线新消费 `E2(R0)` 追加到 `R2`**）：手机拉取并按原顺序应用每条更正（因 `E2` 已确认不再触发 `local_pending_conflict`，且 `patch.expected_revision_id == R0 == synced_desktop_revision_id`），逐条确认后 `synced_desktop_revision_id` 抵达 `applied_onto_revision_id (R1)`，随即沿桥接推进至 `result_revision_id (R2)`，后续桌面再更正（`R2 -> R3`）亦可无缝衔接。
-       - 若 `pull` 返回空队列（例如期间仅发生桌面改行程或桌面新增另一笔消费），手机即可将 `synced_desktop_revision_id` 推进至 `result_revision_id`。
-   - **无法保证更正顺序时显式延后合并（零写入）**：若桌面存在面向该设备的未确认 `expense.patch`，但其 `expected_revision_id -> source_revision_id` 未能与 `[expected_revision_id .. current_head]` 构成从 `expected_revision_id` 起点直达 `current_head` 的无间断更正链（例如桌面先改行程 `R0 -> R1` 再更正旧消费 `R1 -> R2`，或更正 `R0 -> R1` 后又改行程 `R1 -> R2`，或存在归属不明的未确认更正），桌面在 `BEGIN IMMEDIATE` 事务内拒绝追加并返回 HTTP `409`：
+     - 仅当回执满足 **`applied_onto_revision_id == 当前 synced_desktop_revision_id`** 时，`synced_desktop_revision_id` 才可直接推进至 `result_revision_id`；
+     - 只要 **`applied_onto_revision_id != 当前 synced_desktop_revision_id`**（包括祖先追加，以及在未确认桌面更正尚未拉取前连续提交后续离线新增），手机先凭回执确认该笔新增并移出 `pending_operations`，但**保持 `synced_desktop_revision_id` 不变**，并持久记录自身追加桥接 `applied_onto_revision_id -> result_revision_id`。待全部待发新增清空后调用 `POST /exchange/expense-patch/pull`：
+       - 若桌面在原基线与当前头之间存在由未确认 `expense.patch` 与**同一设备**既有 `0.2.0-candidate.2` 追加回执构成的连续可保序链（例如：**桌面先更正旧消费 `R0 -> R1` 产生未确认 `P1`，手机连续提交两笔离线新增 `E2(R0) -> R2`、`E3(R0) -> R3`**）：两笔新增各入账一次并保留 `P1(expected=R0, source=R1)` 可拉取；手机按原顺序拉取、应用并确认 `P1`（`synced` 推进至 `R1`），再沿已记录的桥接链 `R1 -> R2 -> R3` 连续推进至 `R3`，后续桌面再更正（`R3 -> R4`）亦可无缝衔接。
+       - 若 `pull` 返回空队列（例如期间仅发生桌面改行程或桌面新增另一笔消费），手机即可将 `synced_desktop_revision_id` 推进至最新已确认的 `result_revision_id`。
+   - **无法保证更正顺序时显式延后合并（零写入）**：若桌面存在面向该设备的未确认 `expense.patch`，但从原基线（或最早未确认更正的 `expected_revision_id`）到当前头之间插入了非更正桌面编辑（例如桌面先改行程 `R0 -> R1` 再更正旧消费 `R1 -> R2`，或 `R0 -> R1(P1) -> R2(E2)` 之后桌面又改行程到 `R3` 再来第二笔 `E3(R0)`）或存在归属不明的未确认更正，桌面在 `BEGIN IMMEDIATE` 事务内拒绝该次提交并返回 HTTP `409`：
      `{"ok": false, "error": "outbound_patch_order_conflict", "current_revision_id": "<head>", "blocking_outbound_operation_ids": [...], "contract_version": "0.2.0-candidate.2"}`，**零写入并同时保留桌面未确认更正与手机待发新增**。
 
 ## 2. 权限边界与稳定读回执查询
@@ -68,6 +71,6 @@
 ### 桌面复跑命令
 
 ```sh
-node scripts/check-contracts.mjs --baseline 0f8771b50a7c0b3a054c6f2d8b46a1a43f91b4c0
+node scripts/check-contracts.mjs --baseline 0f8771be05269ab7ab8baddec5cabd01ff554b7b
 uv run --project backend pytest backend/tests/test_expense_create_v020_integration.py -v
 ```
