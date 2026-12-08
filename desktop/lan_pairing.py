@@ -57,6 +57,9 @@ SUPPORTED_SCOPE_VERSIONS = frozenset({SCOPE_VERSION_V1, SCOPE_VERSION_V2})
 GRANT_VERSION_RE = re.compile(r"^gv-[0-9a-f]{12}-[1-9][0-9]*$")
 LEGACY_MAX_RAW_BODY_BYTES = 65536
 EXCHANGE_MAX_RAW_BODY_BYTES = 131072
+OVERSIZE_REJECT_MAX_DRAIN_BYTES = 262144
+OVERSIZE_REJECT_MAX_WAIT_SECONDS = 0.5
+OVERSIZE_REJECT_CHUNK_BYTES = 16384
 EXPENSE_CREATE_VERSION_V020 = "0.2.0-candidate.2"
 
 PAIRING_SCHEMA = """
@@ -1892,13 +1895,107 @@ def _read_json_body(handler: BaseHTTPRequestHandler) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def _send_json(handler: BaseHTTPRequestHandler, status: int, payload: dict[str, Any]) -> None:
+def _send_json(
+    handler: BaseHTTPRequestHandler,
+    status: int,
+    payload: dict[str, Any],
+    *,
+    close_connection: bool = False,
+) -> None:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(data)))
+    if close_connection:
+        handler.send_header("Connection", "close")
     handler.end_headers()
     handler.wfile.write(data)
+
+
+def _send_early_reject_json(
+    handler: BaseHTTPRequestHandler,
+    status: int,
+    payload: dict[str, Any],
+    *,
+    max_drain_bytes: int = OVERSIZE_REJECT_MAX_DRAIN_BYTES,
+    max_wait_seconds: float = OVERSIZE_REJECT_MAX_WAIT_SECONDS,
+) -> int:
+    """Send an early JSON rejection with bounded RFC 7230 §6.6 drain/linger.
+
+    Flushing the response before draining allows clients that read early to receive the JSON
+    immediately; draining up to ``max_drain_bytes`` within ``max_wait_seconds`` allows blocking
+    clients (notably Windows Winsock + TLS) to finish writing moderate oversize bodies and read
+    the complete rejection JSON without TCP RST, while keeping reads and wait time strictly
+    bounded.
+    """
+    handler.close_connection = True
+    _send_json(handler, status, payload, close_connection=True)
+    with suppress(OSError, ValueError):
+        handler.wfile.flush()
+
+    length_hdr = handler.headers.get("Content-Length")
+    declared_body_bytes = 0
+    if length_hdr:
+        try:
+            declared_body_bytes = max(0, int(length_hdr))
+        except ValueError:
+            declared_body_bytes = 0
+
+    conn = getattr(handler, "connection", None)
+    if conn is None or declared_body_bytes <= 0:
+        return 0
+    try:
+        prev_timeout = conn.gettimeout()
+    except OSError:
+        return 0
+
+    deadline = time.monotonic() + max(0.0, max_wait_seconds)
+    drain_cap = max(0, max_drain_bytes)
+    drain_target = min(declared_body_bytes, drain_cap)
+    drained = 0
+    eof = False
+    try:
+        while drained < drain_target:
+            remaining_time = deadline - time.monotonic()
+            if remaining_time <= 0:
+                break
+            conn.settimeout(max(0.005, min(0.05, remaining_time)))
+            to_read = min(OVERSIZE_REJECT_CHUNK_BYTES, drain_target - drained)
+            try:
+                chunk = handler.rfile.read1(to_read)
+            except TimeoutError:
+                continue
+            except (OSError, ssl.SSLError, ValueError):
+                eof = True
+                break
+            if not chunk:
+                eof = True
+                break
+            drained += len(chunk)
+
+        with suppress(OSError):
+            conn.shutdown(socket.SHUT_WR)
+
+        truncated = declared_body_bytes > drain_cap
+        while not eof and not truncated:
+            remaining_time = deadline - time.monotonic()
+            if remaining_time <= 0:
+                break
+            conn.settimeout(max(0.005, min(0.05, remaining_time)))
+            try:
+                chunk = handler.rfile.read1(1)
+            except TimeoutError:
+                continue
+            except (OSError, ssl.SSLError, ValueError):
+                break
+            if not chunk:
+                break
+            # Unexpected trailing data after Connection: close; stop immediately.
+            break
+    finally:
+        with suppress(OSError):
+            conn.settimeout(prev_timeout)
+    return drained
 
 
 def _read_raw_body(
@@ -2224,7 +2321,7 @@ def _make_lan_handler(
                 )
                 if raw_err is not None or raw_bytes is None:
                     assert raw_err is not None
-                    _send_json(self, raw_err[0], raw_err[1])
+                    _send_early_reject_json(self, raw_err[0], raw_err[1])
                     return
                 parsed_confirm: dict[str, Any] | None = None
                 if self.path == "/exchange/expense-patch/confirm":
@@ -2740,7 +2837,9 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         _, exc, _ = sys.exc_info()
-        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ssl.SSLError)):
+        if isinstance(
+            exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ssl.SSLError)
+        ):
             return
         super().handle_error(request, client_address)
 

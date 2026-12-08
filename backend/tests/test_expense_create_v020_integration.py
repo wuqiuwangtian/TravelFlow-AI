@@ -1372,23 +1372,122 @@ def test_i07_https_raw_body_and_canonical_size_boundaries(tmp_path: Path) -> Non
         assert st_u2 == 422 and body_u2["error"] == "unsupported_capability"
         assert _read_branch_head_state(db_path, seeded["main_branch_id"]) == before_compat
 
-        # 1. >128KiB raw body on candidate path -> HTTP 413 payload_too_large.
-        st_413, body_413 = pinned_https_request(
-            host,
-            port,
-            "POST",
-            "/exchange/expense-create",
-            expected_cert_sha256=pin,
-            raw_body=over_128kb,
-            headers={
-                **auth,
-                "X-Exchange-Grant-Version": gv,
-                EXPENSE_CREATE_VERSION_HEADER: V020_C2,
-            },
+        # 1. >128KiB raw body on candidate path -> HTTP 413 payload_too_large (repeatedly readable
+        #    on Windows & POSIX, both create & lookup, zero writes).
+        over_200kb = (b" " * 200000) + compact_cmd
+        over_128kb_lookup = (b" " * (MAX_RAW_BODY_BYTES + 1)) + _build_lookup_query(
+            dataset_id=seeded["dataset_id"],
+            source_device_id="mobile-dev-1",
+            operation_id="op-i07-padded",
         )
-        assert st_413 == 413 and body_413["error"] == "payload_too_large"
+        for route, body_bytes in (
+            ("/exchange/expense-create", over_128kb),
+            ("/exchange/expense-create", over_128kb),
+            ("/exchange/expense-create", over_200kb),
+            ("/exchange/receipt-lookup", over_128kb_lookup),
+        ):
+            st_413, body_413 = pinned_https_request(
+                host,
+                port,
+                "POST",
+                route,
+                expected_cert_sha256=pin,
+                raw_body=body_bytes,
+                headers={
+                    **auth,
+                    "X-Exchange-Grant-Version": gv,
+                    EXPENSE_CREATE_VERSION_HEADER: V020_C2,
+                },
+            )
+            assert st_413 == 413
+            assert body_413 == {
+                "ok": False,
+                "error": "payload_too_large",
+                "max_raw_body_bytes": MAX_RAW_BODY_BYTES,
+            }
 
-        # 2. <=128KiB raw body but >64KiB canonical -> HTTP 400 canonical_bytes.
+        # 1b. Stalled 10 MiB oversize request (headers + 256B only): client immediately reads full
+        #     413 JSON AND server handler exits within bounded wait time even if client stays open.
+        import http.client
+        import socket
+        import ssl
+        import time
+
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        raw_s = socket.create_connection((host, port), timeout=5.0)
+        tls_s = ctx.wrap_socket(raw_s, server_hostname=host)
+        try:
+            stall_hdrs = (
+                f"POST /exchange/expense-create HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Authorization: {auth['Authorization']}\r\n"
+                f"X-Device-Id: {auth['X-Device-Id']}\r\n"
+                f"X-Exchange-Grant-Version: {gv}\r\n"
+                f"{EXPENSE_CREATE_VERSION_HEADER}: {V020_C2}\r\n"
+                f"Content-Type: application/json; charset=utf-8\r\n"
+                f"Content-Length: 10485760\r\n"
+                f"\r\n"
+            ).encode("ascii") + (b" " * 256)
+            t_stall = time.monotonic()
+            tls_s.sendall(stall_hdrs)
+            resp_stall = http.client.HTTPResponse(tls_s)
+            resp_stall.begin()
+            stall_payload = json.loads(resp_stall.read().decode("utf-8"))
+            assert resp_stall.status == 413
+            assert stall_payload == {
+                "ok": False,
+                "error": "payload_too_large",
+                "max_raw_body_bytes": MAX_RAW_BODY_BYTES,
+            }
+            # Even while client keeps socket open without sending the remaining ~10 MiB, server
+            # stops waiting within its bounded deadline.
+            assert srv.lan_server is not None
+            assert srv.lan_server.wait_active_requests(timeout=2.0, exclude_current=False)
+            assert (time.monotonic() - t_stall) < 2.0
+        finally:
+            tls_s.close()
+
+        # 1c. Continuous 1 MiB flood: server caps bytes drained, does not stall, keeps zero writes.
+        raw_f = socket.create_connection((host, port), timeout=5.0)
+        tls_f = ctx.wrap_socket(raw_f, server_hostname=host)
+        try:
+            flood_total = 1024 * 1024
+            flood_hdrs = (
+                f"POST /exchange/expense-create HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Authorization: {auth['Authorization']}\r\n"
+                f"X-Device-Id: {auth['X-Device-Id']}\r\n"
+                f"X-Exchange-Grant-Version: {gv}\r\n"
+                f"{EXPENSE_CREATE_VERSION_HEADER}: {V020_C2}\r\n"
+                f"Content-Type: application/json; charset=utf-8\r\n"
+                f"Content-Length: {flood_total}\r\n"
+                f"\r\n"
+            ).encode("ascii")
+            tls_f.sendall(flood_hdrs)
+            sent_flood = 0
+            chunk_16k = b" " * 16384
+            write_aborted = False
+            while sent_flood < flood_total:
+                try:
+                    tls_f.sendall(chunk_16k)
+                    sent_flood += len(chunk_16k)
+                except (OSError, ssl.SSLError):
+                    write_aborted = True
+                    break
+            assert srv.lan_server is not None
+            assert srv.lan_server.wait_active_requests(timeout=2.0, exclude_current=False)
+            # Either the server closed before accepting the full 1 MiB, or it closed cleanly right
+            # after its bounded drain cap while kernel buffers absorbed the remainder.
+            assert write_aborted or sent_flood == flood_total
+        finally:
+            tls_f.close()
+
+        assert _read_branch_head_state(db_path, seeded["main_branch_id"]) == before_compat
+
+        # 2. <=128KiB raw body but >64KiB canonical -> HTTP 400 canonical_bytes (zero writes).
         st_400, body_400 = pinned_https_request(
             host,
             port,
@@ -1403,6 +1502,7 @@ def test_i07_https_raw_body_and_canonical_size_boundaries(tmp_path: Path) -> Non
             },
         )
         assert st_400 == 400 and body_400["error"] == "canonical_bytes"
+        assert _read_branch_head_state(db_path, seeded["main_branch_id"]) == before_compat
 
         # 3. 70KiB padded raw JSON with 129-char rev ID -> 200 ancestor_append!
         st_ok, body_ok = pinned_https_request(
