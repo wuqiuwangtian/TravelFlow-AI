@@ -1,0 +1,170 @@
+{
+  "contract_id": "travelflow.expense-create-candidate",
+  "contract_version": "0.2.0-candidate.1",
+  "status": "candidate",
+  "shared_contract_version": null,
+  "version_header": "X-Exchange-Expense-Create-Version",
+  "confirmation_rule": {
+    "minimal_receipt_sufficient_for_intent_confirmation": false,
+    "required_for_confirmed_state": [
+      "receipt.operation == local.operation",
+      "receipt.canonical_profile == 'p1-host-intent-c14n-1'",
+      "receipt.intent_sha256 == local.intent_sha256",
+      "receipt.base_revision_id == local.expected_revision_id",
+      "non-empty receipt.applied_onto_revision_id and receipt.result_revision_id"
+    ]
+  },
+  "outcomes": {
+    "committed_fast_forward": {
+      "http_status": 200,
+      "desktop": {
+        "ok": true,
+        "replayed": false,
+        "state": "committed",
+        "merge_mode": "fast_forward"
+      },
+      "mobile_review": "pending_mobile_review"
+    },
+    "committed_ancestor_append": {
+      "http_status": 200,
+      "desktop": {
+        "ok": true,
+        "replayed": false,
+        "state": "committed",
+        "merge_mode": "ancestor_append"
+      },
+      "mobile_review": "pending_mobile_review"
+    },
+    "replayed_committed": {
+      "http_status": 200,
+      "desktop": {
+        "ok": true,
+        "replayed": true,
+        "state": "committed"
+      },
+      "mobile_review": "pending_mobile_review"
+    },
+    "lookup_committed": {
+      "http_status": 200,
+      "desktop": {
+        "ok": true,
+        "state": "committed",
+        "includes_intent_sha256": true,
+        "includes_three_revisions": true
+      },
+      "mobile_review": "pending_mobile_review"
+    },
+    "lookup_not_found": {
+      "http_status": 200,
+      "desktop": {
+        "ok": true,
+        "state": "not_found_at_settled_read"
+      },
+      "mobile_review": "pending_mobile_review"
+    },
+    "lookup_unknown_busy": {
+      "http_status": 200,
+      "desktop": {
+        "ok": true,
+        "state": "unknown",
+        "reason": "storage_busy"
+      },
+      "mobile_review": "pending_mobile_review"
+    },
+    "rejected_baseline_conflict_legacy": {
+      "http_status": 409,
+      "desktop": {
+        "ok": false,
+        "error": "baseline_conflict",
+        "contract_version": "0.1.0"
+      },
+      "mobile_review": "pending_mobile_review"
+    },
+    "rejected_unprovable_ancestor": {
+      "http_status": 409,
+      "desktop": {
+        "ok": false,
+        "error": "unprovable_ancestor"
+      },
+      "mobile_review": "pending_mobile_review"
+    },
+    "rejected_entity_exists": {
+      "http_status": 409,
+      "desktop": {
+        "ok": false,
+        "error": "entity_exists"
+      },
+      "mobile_review": "pending_mobile_review"
+    },
+    "rejected_entity_history_conflict": {
+      "http_status": 409,
+      "desktop": {
+        "ok": false,
+        "error": "entity_history_conflict"
+      },
+      "mobile_review": "pending_mobile_review"
+    },
+    "rejected_intent_conflict": {
+      "http_status": 409,
+      "desktop": {
+        "ok": false,
+        "error": "intent_conflict"
+      },
+      "mobile_review": "pending_mobile_review"
+    },
+    "rejected_expense_limit_exceeded": {
+      "http_status": 409,
+      "desktop": {
+        "ok": false,
+        "error": "expense_limit_exceeded"
+      },
+      "mobile_review": "pending_mobile_review"
+    },
+    "rejected_unsupported_capability": {
+      "http_status": 422,
+      "desktop": {
+        "ok": false,
+        "error": "unsupported_capability"
+      },
+      "mobile_review": "pending_mobile_review"
+    },
+    "rejected_unsupported_contract_version": {
+      "http_status": 400,
+      "desktop": {
+        "ok": false,
+        "error": "unsupported_contract_version"
+      },
+      "mobile_review": "pending_mobile_review"
+    },
+    "rejected_unauthorized": {
+      "http_status": 403,
+      "desktop": {
+        "ok": false,
+        "error": "unauthorized"
+      },
+      "mobile_review": "pending_mobile_review"
+    },
+    "rejected_invalid_input": {
+      "http_status": 400,
+      "desktop": {
+        "ok": false,
+        "errors": [
+          "encoding",
+          "json",
+          "unicode",
+          "duplicate_key",
+          "resource_number",
+          "integer_range",
+          "type",
+          "shape",
+          "identity",
+          "unsupported_profile",
+          "unsupported_command",
+          "canonical_bytes",
+          "invalid_field"
+        ]
+      },
+      "mobile_review": "pending_mobile_review"
+    }
+  }
+}

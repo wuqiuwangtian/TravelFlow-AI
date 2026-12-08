@@ -1,0 +1,2456 @@
+{
+  "contract_id": "travelflow.expense-create-candidate",
+  "contract_version": "0.2.0-candidate.1",
+  "status": "candidate",
+  "shared_contract_version": null,
+  "canonical_profile": "p1-host-intent-c14n-1",
+  "defaults": {
+    "dataset_id": "ds-v020-cand-01",
+    "travel_id": "trip-hangzhou-v020",
+    "branch_id": "branch-main",
+    "initial_revision_id": "rev-000",
+    "initial_itinerary": {
+      "day1_title": "西湖环湖"
+    },
+    "initial_expenses": [
+      {
+        "id": "exp-init-001",
+        "title": "高铁票",
+        "amount_cents": 15000,
+        "currency": "CNY",
+        "category": "transport",
+        "notes": "初始消费"
+      }
+    ],
+    "authorized_devices": [
+      "dev-phone-01"
+    ]
+  },
+  "scenarios": [
+    {
+      "id": "V01_fast_forward_replay_lookup",
+      "description": "Head unchanged (R0 == head): fast_forward commit, replay, and receipt.lookup.",
+      "steps": [
+        {
+          "name": "commit_fast_forward",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v01"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-001"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "龙井茶",
+              "amount_cents": 4200,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "result_revision_id": "rev-001",
+          "expected": {
+            "business_outcome": "committed_fast_forward",
+            "receipt_checks": {
+              "merge_mode": "fast_forward",
+              "base_revision_id": "rev-000",
+              "applied_onto_revision_id": "rev-000",
+              "result_revision_id": "rev-001",
+              "entity_id": "exp-mob-001"
+            },
+            "db_checks": {
+              "head_revision_id": "rev-001",
+              "expense_count": 2,
+              "paid_cents": 19200,
+              "receipt_count": 1
+            }
+          }
+        },
+        {
+          "name": "replay_same_bytes",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v01"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-001"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "龙井茶",
+              "amount_cents": 4200,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "result_revision_id": "rev-unused",
+          "expected": {
+            "business_outcome": "replayed_committed",
+            "receipt_checks": {
+              "merge_mode": "fast_forward",
+              "base_revision_id": "rev-000",
+              "applied_onto_revision_id": "rev-000",
+              "result_revision_id": "rev-001"
+            },
+            "db_checks": {
+              "head_revision_id": "rev-001",
+              "expense_count": 2,
+              "paid_cents": 19200,
+              "receipt_count": 1
+            }
+          }
+        },
+        {
+          "name": "lookup_committed",
+          "action": "lookup",
+          "input": {
+            "profile": "p1-host-query-1",
+            "kind": "receipt.lookup",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v01"
+            }
+          },
+          "expected": {
+            "business_outcome": "lookup_committed",
+            "receipt_checks": {
+              "merge_mode": "fast_forward",
+              "base_revision_id": "rev-000",
+              "applied_onto_revision_id": "rev-000",
+              "result_revision_id": "rev-001"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "V02_desktop_itinerary_edit_ancestor_append",
+      "description": "Desktop edits itinerary (R0 -> R1); mobile submits original command built on R0 and commits via ancestor_append.",
+      "steps": [
+        {
+          "name": "desktop_edit_itinerary",
+          "action": "desktop_revision",
+          "new_revision_id": "rev-001",
+          "trigger": "desktop_itinerary_edit",
+          "itinerary_patch": {
+            "day1_title": "西湖断桥＋灵隐寺"
+          },
+          "expected": {}
+        },
+        {
+          "name": "mobile_ancestor_append",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v02"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-002"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "西湖游船",
+              "amount_cents": 6800,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "result_revision_id": "rev-002",
+          "expected": {
+            "business_outcome": "committed_ancestor_append",
+            "receipt_checks": {
+              "merge_mode": "ancestor_append",
+              "base_revision_id": "rev-000",
+              "applied_onto_revision_id": "rev-001",
+              "result_revision_id": "rev-002",
+              "entity_id": "exp-mob-002"
+            },
+            "db_checks": {
+              "head_revision_id": "rev-002",
+              "day1_title": "西湖断桥＋灵隐寺",
+              "expense_count": 2,
+              "paid_cents": 21800,
+              "receipt_count": 1
+            }
+          }
+        },
+        {
+          "name": "mobile_replay_original_command",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v02"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-002"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "西湖游船",
+              "amount_cents": 6800,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "result_revision_id": "rev-unused",
+          "expected": {
+            "business_outcome": "replayed_committed",
+            "receipt_checks": {
+              "merge_mode": "ancestor_append",
+              "base_revision_id": "rev-000",
+              "applied_onto_revision_id": "rev-001",
+              "result_revision_id": "rev-002"
+            },
+            "db_checks": {
+              "head_revision_id": "rev-002",
+              "expense_count": 2,
+              "paid_cents": 21800,
+              "receipt_count": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "V03_desktop_other_expense_ancestor_append",
+      "description": "Desktop adds another independent expense (R0 -> R1); mobile appends its distinct expense from R0 -> R2.",
+      "steps": [
+        {
+          "name": "desktop_add_expense",
+          "action": "desktop_revision",
+          "new_revision_id": "rev-001",
+          "trigger": "desktop_expense_create",
+          "add_expenses": [
+            {
+              "id": "exp-desk-001",
+              "title": "桌面新增门票",
+              "amount_cents": 3500,
+              "currency": "CNY",
+              "category": "ticket",
+              "notes": ""
+            }
+          ],
+          "expected": {}
+        },
+        {
+          "name": "mobile_ancestor_append",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v03"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-003"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "片儿川",
+              "amount_cents": 2900,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "result_revision_id": "rev-002",
+          "expected": {
+            "business_outcome": "committed_ancestor_append",
+            "receipt_checks": {
+              "merge_mode": "ancestor_append",
+              "base_revision_id": "rev-000",
+              "applied_onto_revision_id": "rev-001",
+              "result_revision_id": "rev-002",
+              "entity_id": "exp-mob-003"
+            },
+            "db_checks": {
+              "head_revision_id": "rev-002",
+              "expense_count": 3,
+              "paid_cents": 21400,
+              "receipt_count": 1
+            }
+          }
+        },
+        {
+          "name": "lookup_three_revisions",
+          "action": "lookup",
+          "input": {
+            "profile": "p1-host-query-1",
+            "kind": "receipt.lookup",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v03"
+            }
+          },
+          "expected": {
+            "business_outcome": "lookup_committed",
+            "receipt_checks": {
+              "merge_mode": "ancestor_append",
+              "base_revision_id": "rev-000",
+              "applied_onto_revision_id": "rev-001",
+              "result_revision_id": "rev-002"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "V04_dropped_reply_further_edit_late_replay",
+      "description": "Reply drops after commit; desktop advances further (R2 -> R3); mobile late replay with original R0 command gets replayed receipt with zero duplicate ledger rows.",
+      "steps": [
+        {
+          "name": "desktop_edit_before_mobile",
+          "action": "desktop_revision",
+          "new_revision_id": "rev-001",
+          "trigger": "desktop_itinerary_edit",
+          "itinerary_patch": {
+            "day1_title": "九溪十八涧"
+          },
+          "expected": {}
+        },
+        {
+          "name": "mobile_commit_then_drop_reply",
+          "action": "create_drop_reply",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v04"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-004"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "九溪打车",
+              "amount_cents": 5100,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "result_revision_id": "rev-002",
+          "expected": {
+            "db_checks": {
+              "head_revision_id": "rev-002",
+              "expense_count": 2,
+              "paid_cents": 20100,
+              "receipt_count": 1
+            }
+          }
+        },
+        {
+          "name": "desktop_adds_expense_after_drop",
+          "action": "desktop_revision",
+          "new_revision_id": "rev-003",
+          "trigger": "desktop_expense_create",
+          "add_expenses": [
+            {
+              "id": "exp-desk-002",
+              "title": "桌面后续消费",
+              "amount_cents": 1900,
+              "currency": "CNY",
+              "category": "meal",
+              "notes": ""
+            }
+          ],
+          "expected": {}
+        },
+        {
+          "name": "mobile_late_replay_original_command",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v04"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-004"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "九溪打车",
+              "amount_cents": 5100,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "result_revision_id": "rev-should-not-create",
+          "expected": {
+            "business_outcome": "replayed_committed",
+            "receipt_checks": {
+              "merge_mode": "ancestor_append",
+              "base_revision_id": "rev-000",
+              "applied_onto_revision_id": "rev-001",
+              "result_revision_id": "rev-002",
+              "entity_id": "exp-mob-004"
+            },
+            "db_checks": {
+              "head_revision_id": "rev-003",
+              "day1_title": "九溪十八涧",
+              "expense_count": 3,
+              "paid_cents": 22000,
+              "receipt_count": 1
+            }
+          }
+        },
+        {
+          "name": "lookup_committed_after_drop",
+          "action": "lookup",
+          "input": {
+            "profile": "p1-host-query-1",
+            "kind": "receipt.lookup",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v04"
+            }
+          },
+          "expected": {
+            "business_outcome": "lookup_committed",
+            "receipt_checks": {
+              "merge_mode": "ancestor_append",
+              "base_revision_id": "rev-000",
+              "applied_onto_revision_id": "rev-001",
+              "result_revision_id": "rev-002"
+            }
+          }
+        },
+        {
+          "name": "lookup_unseen_operation",
+          "action": "lookup",
+          "input": {
+            "profile": "p1-host-query-1",
+            "kind": "receipt.lookup",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v04-missing"
+            }
+          },
+          "expected": {
+            "business_outcome": "lookup_not_found"
+          }
+        }
+      ]
+    },
+    {
+      "id": "V05_same_operation_key_different_intent",
+      "description": "Reusing operation key with altered amount or allow_shared_receipts returns intent_conflict with zero writes.",
+      "steps": [
+        {
+          "name": "desktop_edit",
+          "action": "desktop_revision",
+          "new_revision_id": "rev-001",
+          "trigger": "desktop_itinerary_edit",
+          "itinerary_patch": {
+            "day1_title": "河坊街"
+          },
+          "expected": {}
+        },
+        {
+          "name": "initial_commit",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v05"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-005"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "咖啡",
+              "amount_cents": 4500,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "result_revision_id": "rev-002",
+          "expected": {
+            "business_outcome": "committed_ancestor_append",
+            "db_checks": {
+              "head_revision_id": "rev-002",
+              "expense_count": 2,
+              "paid_cents": 19500,
+              "receipt_count": 1
+            }
+          }
+        },
+        {
+          "name": "same_key_changed_amount",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v05"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-005"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "咖啡",
+              "amount_cents": 4600,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "result_revision_id": "rev-003",
+          "expected": {
+            "business_outcome": "rejected_intent_conflict",
+            "db_checks": {
+              "head_revision_id": "rev-002",
+              "expense_count": 2,
+              "paid_cents": 19500,
+              "receipt_count": 1
+            }
+          }
+        },
+        {
+          "name": "same_key_changed_shared_receipts_flag",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v05"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-005"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "咖啡",
+              "amount_cents": 4500,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": true,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "result_revision_id": "rev-004",
+          "expected": {
+            "business_outcome": "rejected_intent_conflict",
+            "db_checks": {
+              "head_revision_id": "rev-002",
+              "expense_count": 2,
+              "paid_cents": 19500,
+              "receipt_count": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "V06_wrong_branch_or_wrong_trip_zero_writes",
+      "description": "Submitting to unauthorized branch, unauthorized trip, or unauthorized device fails closed with unauthorized and zero writes.",
+      "extra_branches": [
+        {
+          "branch_id": "branch-alt",
+          "revision_id": "rev-alt-000"
+        },
+        {
+          "travel_id": "trip-other",
+          "branch_id": "branch-main",
+          "revision_id": "rev-other-000"
+        }
+      ],
+      "steps": [
+        {
+          "name": "wrong_branch",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v06-1"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-alt",
+              "entity_id": "exp-v06-1"
+            },
+            "expected_revision_id": "rev-alt-000",
+            "payload": {
+              "title": "手机消费",
+              "amount_cents": 4200,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_unauthorized",
+            "db_checks": {
+              "head_revision_id": "rev-000",
+              "expense_count": 1,
+              "paid_cents": 15000,
+              "receipt_count": 0
+            }
+          }
+        },
+        {
+          "name": "wrong_trip",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v06-2"
+            },
+            "target": {
+              "travel_id": "trip-other",
+              "branch_id": "branch-main",
+              "entity_id": "exp-v06-2"
+            },
+            "expected_revision_id": "rev-other-000",
+            "payload": {
+              "title": "手机消费",
+              "amount_cents": 4200,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_unauthorized",
+            "db_checks": {
+              "head_revision_id": "rev-000",
+              "expense_count": 1,
+              "paid_cents": 15000,
+              "receipt_count": 0
+            }
+          }
+        },
+        {
+          "name": "unauthorized_device",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-rogue-99",
+              "operation_id": "op-v06-3"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-v06-3"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "手机消费",
+              "amount_cents": 4200,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_unauthorized",
+            "db_checks": {
+              "head_revision_id": "rev-000",
+              "expense_count": 1,
+              "paid_cents": 15000,
+              "receipt_count": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "V07_unprovable_ancestor_zero_writes",
+      "description": "Unknown revision, cross-branch revision, diverged side-branch revision, and broken parent chain all reject with unprovable_ancestor and zero writes.",
+      "extra_branches": [
+        {
+          "branch_id": "branch-alt",
+          "revision_id": "rev-alt-000"
+        }
+      ],
+      "steps": [
+        {
+          "name": "create_side_branch_rev",
+          "action": "desktop_revision",
+          "new_revision_id": "rev-side-001",
+          "trigger": "side_fork",
+          "parent_override": "rev-000",
+          "advance_head": false,
+          "expected": {}
+        },
+        {
+          "name": "advance_main_head",
+          "action": "desktop_revision",
+          "new_revision_id": "rev-001",
+          "trigger": "desktop_itinerary_edit",
+          "itinerary_patch": {
+            "day1_title": "主线前进"
+          },
+          "expected": {}
+        },
+        {
+          "name": "unknown_revision",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v07-1"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-v07-1"
+            },
+            "expected_revision_id": "rev-unknown-999",
+            "payload": {
+              "title": "手机消费",
+              "amount_cents": 4200,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_unprovable_ancestor",
+            "db_checks": {
+              "head_revision_id": "rev-001",
+              "expense_count": 1,
+              "paid_cents": 15000,
+              "receipt_count": 0
+            }
+          }
+        },
+        {
+          "name": "other_branch_revision_id",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v07-2"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-v07-2"
+            },
+            "expected_revision_id": "rev-alt-000",
+            "payload": {
+              "title": "手机消费",
+              "amount_cents": 4200,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_unprovable_ancestor",
+            "db_checks": {
+              "head_revision_id": "rev-001",
+              "expense_count": 1,
+              "paid_cents": 15000,
+              "receipt_count": 0
+            }
+          }
+        },
+        {
+          "name": "diverged_side_branch_revision",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v07-3"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-v07-3"
+            },
+            "expected_revision_id": "rev-side-001",
+            "payload": {
+              "title": "手机消费",
+              "amount_cents": 4200,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_unprovable_ancestor",
+            "db_checks": {
+              "head_revision_id": "rev-001",
+              "expense_count": 1,
+              "paid_cents": 15000,
+              "receipt_count": 0
+            }
+          }
+        },
+        {
+          "name": "break_parent_chain",
+          "action": "desktop_revision",
+          "new_revision_id": "rev-002-broken",
+          "trigger": "truncated_history",
+          "parent_override": "rev-missing-link",
+          "advance_head": true,
+          "expected": {}
+        },
+        {
+          "name": "broken_parent_chain_rejects_r0",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v07-4"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-v07-4"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "手机消费",
+              "amount_cents": 4200,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_unprovable_ancestor",
+            "db_checks": {
+              "head_revision_id": "rev-002-broken",
+              "expense_count": 1,
+              "paid_cents": 15000,
+              "receipt_count": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "V08_entity_collision_and_intervening_create_delete",
+      "description": "Existing entity at head returns entity_exists; entity created and deleted in intervening revisions (or deleted since base) returns entity_history_conflict with zero writes.",
+      "steps": [
+        {
+          "name": "desktop_creates_two_entities",
+          "action": "desktop_revision",
+          "new_revision_id": "rev-001",
+          "trigger": "desktop_expense_create",
+          "add_expenses": [
+            {
+              "id": "exp-dup-live",
+              "title": "仍在账面",
+              "amount_cents": 2200,
+              "currency": "CNY",
+              "category": "meal",
+              "notes": ""
+            },
+            {
+              "id": "exp-dup-gone",
+              "title": "随后将被删除",
+              "amount_cents": 3300,
+              "currency": "CNY",
+              "category": "meal",
+              "notes": ""
+            }
+          ],
+          "expected": {}
+        },
+        {
+          "name": "desktop_deletes_one_entity",
+          "action": "desktop_revision",
+          "new_revision_id": "rev-002",
+          "trigger": "desktop_expense_delete",
+          "delete_entity_ids": [
+            "exp-dup-gone"
+          ],
+          "expected": {}
+        },
+        {
+          "name": "collide_live_entity",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v08-1"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-dup-live"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "手机消费",
+              "amount_cents": 4200,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_entity_exists",
+            "db_checks": {
+              "head_revision_id": "rev-002",
+              "expense_count": 2,
+              "paid_cents": 17200,
+              "receipt_count": 0
+            }
+          }
+        },
+        {
+          "name": "collide_intervening_created_then_deleted",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v08-2"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-dup-gone"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "手机消费",
+              "amount_cents": 4200,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_entity_history_conflict",
+            "db_checks": {
+              "head_revision_id": "rev-002",
+              "expense_count": 2,
+              "paid_cents": 17200,
+              "receipt_count": 0
+            }
+          }
+        },
+        {
+          "name": "desktop_deletes_base_entity",
+          "action": "desktop_revision",
+          "new_revision_id": "rev-003",
+          "trigger": "desktop_expense_delete",
+          "delete_entity_ids": [
+            "exp-init-001"
+          ],
+          "expected": {}
+        },
+        {
+          "name": "collide_deleted_base_entity",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v08-3"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-init-001"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "手机消费",
+              "amount_cents": 4200,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_entity_history_conflict",
+            "db_checks": {
+              "head_revision_id": "rev-003",
+              "expense_count": 1,
+              "paid_cents": 2200,
+              "receipt_count": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "V09_expense_limit_2000_boundary_and_replay",
+      "description": "2000th expense succeeds via ancestor_append, 2001st fails with expense_limit_exceeded, and replay of 2000th still returns replayed_committed.",
+      "fill_expenses_to": 1998,
+      "steps": [
+        {
+          "name": "desktop_adds_1999th",
+          "action": "desktop_revision",
+          "new_revision_id": "rev-001",
+          "trigger": "desktop_expense_create",
+          "add_expenses": [
+            {
+              "id": "exp-desk-1999",
+              "title": "第1999笔",
+              "amount_cents": 100,
+              "currency": "CNY",
+              "category": "other",
+              "notes": ""
+            }
+          ],
+          "expected": {}
+        },
+        {
+          "name": "mobile_commits_2000th",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v09-2000"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-2000"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "第2000笔",
+              "amount_cents": 500,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "result_revision_id": "rev-002",
+          "expected": {
+            "business_outcome": "committed_ancestor_append",
+            "receipt_checks": {
+              "merge_mode": "ancestor_append",
+              "base_revision_id": "rev-000",
+              "applied_onto_revision_id": "rev-001",
+              "result_revision_id": "rev-002"
+            },
+            "db_checks": {
+              "head_revision_id": "rev-002",
+              "expense_count": 2000,
+              "paid_cents": 215300,
+              "receipt_count": 1
+            }
+          }
+        },
+        {
+          "name": "mobile_2001st_rejected",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v09-2001"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-2001"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "第2001笔",
+              "amount_cents": 600,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "result_revision_id": "rev-003",
+          "expected": {
+            "business_outcome": "rejected_expense_limit_exceeded",
+            "db_checks": {
+              "head_revision_id": "rev-002",
+              "expense_count": 2000,
+              "paid_cents": 215300,
+              "receipt_count": 1
+            }
+          }
+        },
+        {
+          "name": "replay_2000th_still_succeeds",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v09-2000"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-2000"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "第2000笔",
+              "amount_cents": 500,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "replayed_committed",
+            "receipt_checks": {
+              "merge_mode": "ancestor_append",
+              "result_revision_id": "rev-002"
+            },
+            "db_checks": {
+              "head_revision_id": "rev-002",
+              "expense_count": 2000,
+              "paid_cents": 215300,
+              "receipt_count": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "V10_out_of_slice_linked_fields_rejected",
+      "description": "Linked day/activity/budget/receipts or non-CNY payloads reject with unsupported_capability and zero writes.",
+      "steps": [
+        {
+          "name": "desktop_edit",
+          "action": "desktop_revision",
+          "new_revision_id": "rev-001",
+          "trigger": "desktop_itinerary_edit",
+          "itinerary_patch": {
+            "day1_title": "西湖"
+          },
+          "expected": {}
+        },
+        {
+          "name": "reject_linked_day",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v10-1"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-v10-1"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "手机消费",
+              "amount_cents": 4200,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": 1,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_unsupported_capability",
+            "db_checks": {
+              "head_revision_id": "rev-001",
+              "expense_count": 1,
+              "paid_cents": 15000,
+              "receipt_count": 0
+            }
+          }
+        },
+        {
+          "name": "reject_linked_activity",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v10-2"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-v10-2"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "手机消费",
+              "amount_cents": 4200,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": "act-001",
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_unsupported_capability",
+            "db_checks": {
+              "head_revision_id": "rev-001",
+              "expense_count": 1,
+              "receipt_count": 0
+            }
+          }
+        },
+        {
+          "name": "reject_linked_budget",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v10-3"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-v10-3"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "手机消费",
+              "amount_cents": 4200,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": "bud-001",
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_unsupported_capability",
+            "db_checks": {
+              "head_revision_id": "rev-001",
+              "expense_count": 1,
+              "receipt_count": 0
+            }
+          }
+        },
+        {
+          "name": "reject_receipt_ids",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v10-4"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-v10-4"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "手机消费",
+              "amount_cents": 4200,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [
+                "rcpt-01"
+              ],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_unsupported_capability",
+            "db_checks": {
+              "head_revision_id": "rev-001",
+              "expense_count": 1,
+              "receipt_count": 0
+            }
+          }
+        },
+        {
+          "name": "reject_non_cny",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v10-5"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-v10-5"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "手机消费",
+              "amount_cents": 4200,
+              "currency": "USD",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_unsupported_capability",
+            "db_checks": {
+              "head_revision_id": "rev-001",
+              "expense_count": 1,
+              "receipt_count": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "V11_version_selection_legacy_vs_candidate_vs_invalid",
+      "description": "Omitted or 0.1.0 header strictly retains frozen baseline_conflict; invalid/duplicate header fails closed with unsupported_contract_version; 0.2.0-candidate.1 succeeds with exact same command bytes.",
+      "steps": [
+        {
+          "name": "desktop_edit",
+          "action": "desktop_revision",
+          "new_revision_id": "rev-001",
+          "trigger": "desktop_itinerary_edit",
+          "itinerary_patch": {
+            "day1_title": "版本协商测试"
+          },
+          "expected": {}
+        },
+        {
+          "name": "omitted_header_stays_legacy_010",
+          "action": "create",
+          "version_headers": [],
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v11"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-011"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "版本协商消费",
+              "amount_cents": 4800,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_baseline_conflict_legacy",
+            "db_checks": {
+              "head_revision_id": "rev-001",
+              "expense_count": 1,
+              "paid_cents": 15000,
+              "receipt_count": 0
+            }
+          }
+        },
+        {
+          "name": "explicit_010_stays_legacy",
+          "action": "create",
+          "version_headers": [
+            "0.1.0"
+          ],
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v11"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-011"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "版本协商消费",
+              "amount_cents": 4800,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_baseline_conflict_legacy",
+            "db_checks": {
+              "head_revision_id": "rev-001",
+              "expense_count": 1,
+              "paid_cents": 15000,
+              "receipt_count": 0
+            }
+          }
+        },
+        {
+          "name": "unknown_version_rejected",
+          "action": "create",
+          "version_headers": [
+            "9.9.9"
+          ],
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v11"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-011"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "版本协商消费",
+              "amount_cents": 4800,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_unsupported_contract_version",
+            "db_checks": {
+              "head_revision_id": "rev-001",
+              "expense_count": 1,
+              "paid_cents": 15000,
+              "receipt_count": 0
+            }
+          }
+        },
+        {
+          "name": "duplicate_version_header_rejected",
+          "action": "create",
+          "version_headers": [
+            "0.1.0",
+            "0.2.0-candidate.1"
+          ],
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v11"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-011"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "版本协商消费",
+              "amount_cents": 4800,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_unsupported_contract_version",
+            "db_checks": {
+              "head_revision_id": "rev-001",
+              "expense_count": 1,
+              "paid_cents": 15000,
+              "receipt_count": 0
+            }
+          }
+        },
+        {
+          "name": "candidate_header_commits_ancestor_append",
+          "action": "create",
+          "version_headers": [
+            "0.2.0-candidate.1"
+          ],
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v11"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-011"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "版本协商消费",
+              "amount_cents": 4800,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "result_revision_id": "rev-002",
+          "expected": {
+            "business_outcome": "committed_ancestor_append",
+            "receipt_checks": {
+              "merge_mode": "ancestor_append",
+              "base_revision_id": "rev-000",
+              "applied_onto_revision_id": "rev-001",
+              "result_revision_id": "rev-002"
+            },
+            "db_checks": {
+              "head_revision_id": "rev-002",
+              "expense_count": 2,
+              "paid_cents": 19800,
+              "receipt_count": 1
+            }
+          }
+        },
+        {
+          "name": "lookup_invalid_version_rejected",
+          "action": "lookup",
+          "version_headers": [
+            "9.9.9"
+          ],
+          "input": {
+            "profile": "p1-host-query-1",
+            "kind": "receipt.lookup",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v11"
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_unsupported_contract_version"
+          }
+        },
+        {
+          "name": "lookup_candidate_returns_three_revisions",
+          "action": "lookup",
+          "version_headers": [
+            "0.2.0-candidate.1"
+          ],
+          "input": {
+            "profile": "p1-host-query-1",
+            "kind": "receipt.lookup",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v11"
+            }
+          },
+          "expected": {
+            "business_outcome": "lookup_committed",
+            "receipt_checks": {
+              "merge_mode": "ancestor_append",
+              "base_revision_id": "rev-000",
+              "applied_onto_revision_id": "rev-001",
+              "result_revision_id": "rev-002"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "V12_concurrent_duplicate_submission_single_commit",
+      "description": "Two concurrent threads submit identical original command against R0 after desktop moved to R1; exactly one commits and both receive identical 3-revision receipt.",
+      "steps": [
+        {
+          "name": "desktop_edit",
+          "action": "desktop_revision",
+          "new_revision_id": "rev-001",
+          "trigger": "desktop_itinerary_edit",
+          "itinerary_patch": {
+            "day1_title": "并发测试行程"
+          },
+          "expected": {}
+        },
+        {
+          "name": "concurrent_double_submit",
+          "action": "concurrent_create",
+          "version_headers": [
+            "0.2.0-candidate.1"
+          ],
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v12"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-012"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "并发唯一消费",
+              "amount_cents": 7700,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "result_revision_id": "rev-002",
+          "expected": {
+            "business_outcome": "committed_ancestor_append",
+            "receipt_checks": {
+              "merge_mode": "ancestor_append",
+              "base_revision_id": "rev-000",
+              "applied_onto_revision_id": "rev-001",
+              "entity_id": "exp-mob-012"
+            },
+            "db_checks": {
+              "day1_title": "并发测试行程",
+              "expense_count": 2,
+              "paid_cents": 22700,
+              "receipt_count": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "V13_cyclic_history_inside_cycle_zero_writes",
+      "description": "When branch history contains a rev-001 <-> rev-002 cycle, mobile baseline inside the cycle (rev-001 or rev-002) or disconnected root (rev-000) must all reject with unprovable_ancestor and zero writes.",
+      "steps": [
+        {
+          "name": "desktop_rev_001",
+          "action": "desktop_revision",
+          "new_revision_id": "rev-001",
+          "trigger": "desktop_itinerary_edit",
+          "itinerary_patch": {
+            "day1_title": "成环步骤1"
+          },
+          "expected": {}
+        },
+        {
+          "name": "desktop_rev_002",
+          "action": "desktop_revision",
+          "new_revision_id": "rev-002",
+          "trigger": "desktop_itinerary_edit",
+          "itinerary_patch": {
+            "day1_title": "成环步骤2"
+          },
+          "expected": {}
+        },
+        {
+          "name": "inject_rev001_rev002_cycle",
+          "action": "set_parent_revision",
+          "revision_id": "rev-001",
+          "parent_revision_id": "rev-002",
+          "expected": {}
+        },
+        {
+          "name": "reject_baseline_inside_cycle_rev001",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v13-in-cycle-1"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-v13-1"
+            },
+            "expected_revision_id": "rev-001",
+            "payload": {
+              "title": "环内基线消费1",
+              "amount_cents": 2500,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_unprovable_ancestor",
+            "db_checks": {
+              "head_revision_id": "rev-002",
+              "revision_count": 3,
+              "expense_count": 1,
+              "paid_cents": 15000,
+              "receipt_count": 0
+            }
+          }
+        },
+        {
+          "name": "reject_baseline_inside_cycle_rev002",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v13-in-cycle-2"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-v13-2"
+            },
+            "expected_revision_id": "rev-002",
+            "payload": {
+              "title": "环内基线消费2",
+              "amount_cents": 2600,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_unprovable_ancestor",
+            "db_checks": {
+              "head_revision_id": "rev-002",
+              "revision_count": 3,
+              "expense_count": 1,
+              "paid_cents": 15000,
+              "receipt_count": 0
+            }
+          }
+        },
+        {
+          "name": "reject_disconnected_root_rev000",
+          "action": "create",
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v13-root"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-v13-3"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "环外根基线消费",
+              "amount_cents": 2700,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_unprovable_ancestor",
+            "db_checks": {
+              "head_revision_id": "rev-002",
+              "revision_count": 3,
+              "expense_count": 1,
+              "paid_cents": 15000,
+              "receipt_count": 0
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "V14_lookup_under_write_lock_commit_and_rollback",
+      "description": "While another connection holds an active BEGIN IMMEDIATE write transaction, both 0.1.0 and 0.2.0-candidate.1 receipt lookups return unknown/storage_busy; after commit they return committed, and after rollback they return not_found_at_settled_read.",
+      "steps": [
+        {
+          "name": "desktop_edit_before_lock_tests",
+          "action": "desktop_revision",
+          "new_revision_id": "rev-001",
+          "trigger": "desktop_itinerary_edit",
+          "itinerary_patch": {
+            "day1_title": "并发写锁测试"
+          },
+          "expected": {}
+        },
+        {
+          "name": "lookup_busy_then_committed",
+          "action": "lookup_under_write_lock",
+          "version_headers": [
+            "0.2.0-candidate.1"
+          ],
+          "write_input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v14-commit"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-014-c"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "锁内提交消费",
+              "amount_cents": 3600,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "lookup_input": {
+            "profile": "p1-host-query-1",
+            "kind": "receipt.lookup",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v14-commit"
+            }
+          },
+          "result_revision_id": "rev-002",
+          "tx_resolution": "commit",
+          "expected": {
+            "business_outcome": "lookup_unknown_busy",
+            "after_outcome": "lookup_committed",
+            "after_receipt_checks": {
+              "merge_mode": "ancestor_append",
+              "base_revision_id": "rev-000",
+              "applied_onto_revision_id": "rev-001",
+              "result_revision_id": "rev-002",
+              "entity_id": "exp-mob-014-c"
+            },
+            "db_checks": {
+              "head_revision_id": "rev-002",
+              "revision_count": 3,
+              "expense_count": 2,
+              "paid_cents": 18600,
+              "receipt_count": 1
+            }
+          }
+        },
+        {
+          "name": "lookup_busy_then_rolled_back_not_found",
+          "action": "lookup_under_write_lock",
+          "version_headers": [
+            "0.2.0-candidate.1"
+          ],
+          "write_input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v14-rollback"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-014-r"
+            },
+            "expected_revision_id": "rev-000",
+            "payload": {
+              "title": "锁内回滚消费",
+              "amount_cents": 4400,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "lookup_input": {
+            "profile": "p1-host-query-1",
+            "kind": "receipt.lookup",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v14-rollback"
+            }
+          },
+          "result_revision_id": "rev-003-rolled-back",
+          "tx_resolution": "rollback",
+          "expected": {
+            "business_outcome": "lookup_unknown_busy",
+            "after_outcome": "lookup_not_found",
+            "db_checks": {
+              "head_revision_id": "rev-002",
+              "revision_count": 3,
+              "expense_count": 2,
+              "paid_cents": 18600,
+              "receipt_count": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "V15_legacy_valid_input_parity_long_revision_and_padded_raw",
+      "description": "Accepts formal 0.1.0 valid inputs: 129-char expected_revision_id and >65536-byte raw whitespace-padded payloads whose canonical form is <=65536 bytes; replays compact bytes across 0.1.0/0.2.0 as the exact same operation; rejects 257-char revision ID as identity.",
+      "steps": [
+        {
+          "name": "desktop_creates_129char_revision",
+          "action": "desktop_revision",
+          "new_revision_id": "rev-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "trigger": "desktop_itinerary_edit",
+          "itinerary_patch": {
+            "day1_title": "129字符基线"
+          },
+          "expected": {}
+        },
+        {
+          "name": "desktop_advances_after_129char_revision",
+          "action": "desktop_revision",
+          "new_revision_id": "rev-after-129",
+          "trigger": "desktop_itinerary_edit",
+          "itinerary_patch": {
+            "day1_title": "129字符后推进"
+          },
+          "expected": {}
+        },
+        {
+          "name": "commit_129char_rev_with_70kb_whitespace_padding",
+          "action": "create",
+          "version_headers": [
+            "0.2.0-candidate.1"
+          ],
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v15-long"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-015-long"
+            },
+            "expected_revision_id": "rev-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "payload": {
+              "title": "旧版合法输入",
+              "amount_cents": 5920,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "padding_spaces": 70000,
+          "result_revision_id": "rev-v15-01",
+          "expected": {
+            "business_outcome": "committed_ancestor_append",
+            "receipt_checks": {
+              "merge_mode": "ancestor_append",
+              "base_revision_id": "rev-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "applied_onto_revision_id": "rev-after-129",
+              "result_revision_id": "rev-v15-01",
+              "entity_id": "exp-mob-015-long"
+            },
+            "db_checks": {
+              "head_revision_id": "rev-v15-01",
+              "revision_count": 4,
+              "expense_count": 2,
+              "paid_cents": 20920,
+              "receipt_count": 1
+            }
+          }
+        },
+        {
+          "name": "replay_compact_via_010_recognized_as_same_operation",
+          "action": "create",
+          "version_headers": [
+            "0.1.0"
+          ],
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v15-long"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-mob-015-long"
+            },
+            "expected_revision_id": "rev-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "payload": {
+              "title": "旧版合法输入",
+              "amount_cents": 5920,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "replayed_committed",
+            "receipt_checks": {
+              "result_revision_id": "rev-v15-01",
+              "entity_id": "exp-mob-015-long"
+            },
+            "db_checks": {
+              "head_revision_id": "rev-v15-01",
+              "revision_count": 4,
+              "expense_count": 2,
+              "paid_cents": 20920,
+              "receipt_count": 1
+            }
+          }
+        },
+        {
+          "name": "lookup_with_70kb_whitespace_padding",
+          "action": "lookup",
+          "version_headers": [
+            "0.2.0-candidate.1"
+          ],
+          "input": {
+            "profile": "p1-host-query-1",
+            "kind": "receipt.lookup",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v15-long"
+            }
+          },
+          "padding_spaces": 70000,
+          "expected": {
+            "business_outcome": "lookup_committed",
+            "receipt_checks": {
+              "merge_mode": "ancestor_append",
+              "base_revision_id": "rev-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "applied_onto_revision_id": "rev-after-129",
+              "result_revision_id": "rev-v15-01"
+            }
+          }
+        },
+        {
+          "name": "reject_257char_revision_id_matches_formal_010_identity",
+          "action": "create",
+          "version_headers": [
+            "0.2.0-candidate.1"
+          ],
+          "input": {
+            "profile": "p1-host-control-1",
+            "kind": "expense.create",
+            "operation": {
+              "dataset_id": "ds-v020-cand-01",
+              "source_device_id": "dev-phone-01",
+              "operation_id": "op-v15-too-long"
+            },
+            "target": {
+              "travel_id": "trip-hangzhou-v020",
+              "branch_id": "branch-main",
+              "entity_id": "exp-v15-too-long"
+            },
+            "expected_revision_id": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+            "payload": {
+              "title": "手机消费",
+              "amount_cents": 4200,
+              "currency": "CNY",
+              "paid_on": null,
+              "category": "meal",
+              "day": null,
+              "activity_id": null,
+              "notes": "",
+              "receipt_ids": [],
+              "allow_shared_receipts": false,
+              "budget_item_id": null,
+              "settles_budget": false
+            }
+          },
+          "expected": {
+            "business_outcome": "rejected_invalid_input",
+            "error_code": "identity",
+            "db_checks": {
+              "head_revision_id": "rev-v15-01",
+              "revision_count": 4,
+              "expense_count": 2,
+              "paid_cents": 20920,
+              "receipt_count": 1
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
