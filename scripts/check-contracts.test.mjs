@@ -337,3 +337,20 @@ test("corrupting expense-create-v0.2.0-candidate.1 outcome mapping or digest is 
     assert.match(result.stderr, /Unmapped expense-create v0\.2\.0 outcome/);
   } finally { f.close(); }
 });
+
+test("corrupting expense-create-v0.2.0-candidate.1 lookup_unknown_busy semantics is rejected even if manifest updated", () => {
+  const f = fixture();
+  try {
+    const mapPath = path.join(f.folder, "contracts/expense-create-v0.2.0-candidate.1/result-mapping.json");
+    const manifestPath = path.join(f.folder, "contracts/expense-create-v0.2.0-candidate.1/manifest.json");
+    const mapping = JSON.parse(readFileSync(mapPath, "utf8"));
+    mapping.outcomes.lookup_unknown_busy.desktop.reason = "not_found";
+    writeFileSync(mapPath, JSON.stringify(mapping, null, 2) + "\n");
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+    manifest.files["result-mapping.json"] = createHash("sha256").update(readFileSync(mapPath)).digest("hex");
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    const result = spawnSync(process.execPath, ["scripts/check-contracts.mjs"], { cwd: f.folder, encoding: "utf8" });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /storage_busy/);
+  } finally { f.close(); }
+});

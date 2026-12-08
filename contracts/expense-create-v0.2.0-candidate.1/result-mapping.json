@@ -62,6 +62,15 @@
       },
       "mobile_review": "pending_mobile_review"
     },
+    "lookup_unknown_busy": {
+      "http_status": 200,
+      "desktop": {
+        "ok": true,
+        "state": "unknown",
+        "reason": "storage_busy"
+      },
+      "mobile_review": "pending_mobile_review"
+    },
     "rejected_baseline_conflict_legacy": {
       "http_status": 409,
       "desktop": {
@@ -132,6 +141,28 @@
       "desktop": {
         "ok": false,
         "error": "unauthorized"
+      },
+      "mobile_review": "pending_mobile_review"
+    },
+    "rejected_invalid_input": {
+      "http_status": 400,
+      "desktop": {
+        "ok": false,
+        "errors": [
+          "encoding",
+          "json",
+          "unicode",
+          "duplicate_key",
+          "resource_number",
+          "integer_range",
+          "type",
+          "shape",
+          "identity",
+          "unsupported_profile",
+          "unsupported_command",
+          "canonical_bytes",
+          "invalid_field"
+        ]
       },
       "mobile_review": "pending_mobile_review"
     }

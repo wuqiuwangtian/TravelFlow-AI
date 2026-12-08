@@ -713,17 +713,26 @@ for (const [folder, version] of [
     if (rel.relation === "same") assert.equal(unique.size, 1);
     else assert.equal(unique.size, rel.ids.length);
   }
+  assert.equal(createV2Mapping.outcomes.lookup_unknown_busy.http_status, 200);
+  assert.equal(createV2Mapping.outcomes.lookup_unknown_busy.desktop.state, "unknown");
+  assert.equal(createV2Mapping.outcomes.lookup_unknown_busy.desktop.reason, "storage_busy");
   assert.equal(createV2Mapping.outcomes.rejected_baseline_conflict_legacy.http_status, 409);
   assert.equal(createV2Mapping.outcomes.rejected_unprovable_ancestor.http_status, 409);
   assert.equal(createV2Mapping.outcomes.rejected_entity_history_conflict.http_status, 409);
   assert.equal(createV2Mapping.outcomes.rejected_unsupported_contract_version.http_status, 400);
-  assert(createV2Normative.scenarios.length >= 12);
+  assert(createV2Normative.scenarios.length >= 15);
   for (const sc of createV2Normative.scenarios) {
     for (const st of sc.steps) {
       if (st.expected && st.expected.business_outcome) {
         assert(
           st.expected.business_outcome in createV2Mapping.outcomes,
           `Unmapped expense-create v0.2.0 outcome: ${sc.id}/${st.name}`,
+        );
+      }
+      if (st.expected && st.expected.after_outcome) {
+        assert(
+          st.expected.after_outcome in createV2Mapping.outcomes,
+          `Unmapped expense-create v0.2.0 after_outcome: ${sc.id}/${st.name}`,
         );
       }
     }

@@ -34,12 +34,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from desktop.expense_patch_candidate import (
-    _check_ids,
-    _check_scalar,
-    _check_tree,
-    _read_canonical,
-    _TokenReader,
+from desktop.expense_executor import (
+    Rejected as FormalV010Rejected,
+)
+from desktop.expense_executor import (
+    _validate_expense_create_capabilities as formal_validate_v010_capabilities,
+)
+from desktop.expense_executor import (
+    canonicalize_intent as formal_canonicalize_v010,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -121,147 +123,33 @@ def resolve_requested_version(
     return None, "unsupported_contract_version"
 
 
-def _require(cond: bool, code: str) -> None:
-    if not cond:
-        raise CreateV020Rejected(code)
-
-
-def _utf16_sort(value: Any) -> Any:
-    if isinstance(value, list):
-        return [_utf16_sort(item) for item in value]
-    if isinstance(value, dict):
-        return {
-            key: _utf16_sort(value[key])
-            for key in sorted(value.keys(), key=lambda s: s.encode("utf-16-be"))
-        }
-    return value
-
-
 def canonicalize_create_intent(raw: bytes, channel: str) -> tuple[dict[str, Any], bytes, str]:
-    """Strictly parse and canonicalize a 0.1.0 / 0.2.0-candidate.1 command or lookup query."""
-    _require(isinstance(raw, (bytes, bytearray)), "json")
-    _require(len(raw) <= MAX_CANONICAL_BYTES, "canonical_size")
+    """Delegate strictly to formal 0.1.0 parser/canonicalizer for byte-for-byte parity."""
+    if not isinstance(raw, (bytes, bytearray)):
+        raise CreateV020Rejected("encoding")
     try:
-        text = bytes(raw).decode("utf-8", errors="strict")
-    except UnicodeDecodeError as exc:
-        raise CreateV020Rejected("json") from exc
-    _require("\x00" not in text, "json")
-
-    try:
-        reader = _TokenReader(text)
-        tree = reader.document()
-        _check_tree(tree)
-        data = _read_canonical(tree)
-    except Exception as exc:
-        code = getattr(exc, "code", None) or (exc.args[0] if exc.args else "json")
-        raise CreateV020Rejected(str(code)) from exc
-
-    _require(isinstance(data, dict), "type")
-    if channel == "control":
-        required = frozenset(
-            {"profile", "kind", "operation", "target", "expected_revision_id", "payload"}
-        )
-        _require(set(data.keys()) == required, "invalid_field")
-        _require(data["profile"] == CONTROL_PROFILE, "invalid_field")
-        _require(data["kind"] == "expense.create", "invalid_field")
-        try:
-            _check_ids(data["operation"], OPERATION_KEYS)
-            _check_ids(data["target"], TARGET_KEYS)
-            _check_scalar(data["expected_revision_id"])
-        except Exception as exc:
-            code = getattr(exc, "code", None) or "invalid_field"
-            raise CreateV020Rejected(str(code)) from exc
-        _require(
-            isinstance(data["expected_revision_id"], str)
-            and 1 <= len(data["expected_revision_id"]) <= 128
-            and data["expected_revision_id"] == data["expected_revision_id"].strip(),
-            "invalid_field",
-        )
-        _require(isinstance(data["payload"], dict), "type")
-        _require(set(data["payload"].keys()) == PAYLOAD_KEYS, "invalid_field")
-    elif channel == "receipt-query":
-        required = frozenset({"profile", "kind", "operation"})
-        _require(set(data.keys()) == required, "invalid_field")
-        _require(data["profile"] == QUERY_PROFILE, "invalid_field")
-        _require(data["kind"] == "receipt.lookup", "invalid_field")
-        try:
-            _check_ids(data["operation"], OPERATION_KEYS)
-        except Exception as exc:
-            code = getattr(exc, "code", None) or "invalid_field"
-            raise CreateV020Rejected(str(code)) from exc
-    else:
-        raise ValueError(f"Unknown channel: {channel}")
-
-    wrapped = {
-        "canonical_profile": CANONICAL_PROFILE,
-        "channel": channel,
-        "intent": _utf16_sort(data),
-    }
-    canonical_bytes = json.dumps(
-        wrapped, ensure_ascii=False, separators=(",", ":"), sort_keys=False
-    ).encode("utf-8")
-    _require(len(canonical_bytes) <= MAX_CANONICAL_BYTES, "canonical_size")
-    digest = hashlib.sha256(canonical_bytes).hexdigest()
-    return data, canonical_bytes, digest
+        return formal_canonicalize_v010(bytes(raw), channel)
+    except FormalV010Rejected as exc:
+        raise CreateV020Rejected(exc.code) from exc
 
 
 def _validate_unlinked_cny_payload(payload: dict[str, Any]) -> None:
-    """Validate 0.2.0-candidate.1 unlinked independent CNY expense payload constraints."""
-    title = payload["title"]
-    _require(isinstance(title, str), "type")
+    """Delegate strictly to formal 0.1.0 unlinked CNY expense payload validator."""
     try:
-        _check_scalar(title)
-    except Exception as exc:
-        raise CreateV020Rejected("invalid_field") from exc
-    _require(1 <= len(title) <= 100 and bool(title.strip()), "invalid_field")
-    _require(all(ord(ch) >= 0x20 and not 0x7F <= ord(ch) <= 0x9F for ch in title), "invalid_field")
+        formal_validate_v010_capabilities(payload)
+    except FormalV010Rejected as exc:
+        raise CreateV020Rejected(exc.code) from exc
 
-    amt = payload["amount_cents"]
-    _require(type(amt) is int, "type")
-    _require(1 <= amt <= 9_999_999_999, "integer_range")
 
-    currency = payload["currency"]
-    _require(isinstance(currency, str), "type")
-    _require(currency == "CNY", "unsupported_capability")
-
-    paid_on = payload["paid_on"]
-    _require(paid_on is None or isinstance(paid_on, str), "type")
-    _require(paid_on is None, "unsupported_capability")
-
-    category = payload["category"]
-    _require(isinstance(category, str), "type")
-    _require(category in ALLOWED_CATEGORIES, "invalid_field")
-
-    day = payload["day"]
-    _require(day is None or type(day) is int, "type")
-    _require(day is None, "unsupported_capability")
-
-    activity_id = payload["activity_id"]
-    _require(activity_id is None or isinstance(activity_id, str), "type")
-    _require(activity_id is None, "unsupported_capability")
-
-    notes = payload["notes"]
-    _require(isinstance(notes, str), "type")
-    _require(len(notes) <= 1000, "invalid_field")
-    _require(
-        all((ord(ch) >= 0x20 or ch in "\t\n\r") and not 0x7F <= ord(ch) <= 0x9F for ch in notes),
-        "invalid_field",
-    )
-
-    receipt_ids = payload["receipt_ids"]
-    _require(isinstance(receipt_ids, list), "type")
-    _require(len(receipt_ids) == 0, "unsupported_capability")
-
-    allow_shared = payload["allow_shared_receipts"]
-    _require(type(allow_shared) is bool, "type")
-
-    budget_item_id = payload["budget_item_id"]
-    _require(budget_item_id is None or isinstance(budget_item_id, str), "type")
-    _require(budget_item_id is None, "unsupported_capability")
-
-    settles_budget = payload["settles_budget"]
-    _require(type(settles_budget) is bool, "type")
-    _require(settles_budget is False, "invalid_field")
+def _reserve_store(db: sqlite3.Connection) -> bool:
+    """Attempt BEGIN IMMEDIATE; return False on SQLITE_BUSY / SQLITE_LOCKED."""
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        return True
+    except sqlite3.OperationalError as error:
+        if error.sqlite_errorcode & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            return False
+        raise
 
 
 REF_SCHEMA = """
@@ -332,6 +220,8 @@ def init_reference_source_db(
 ) -> None:
     """Create a standalone reference desktop source DB with explicit parent_revision_id links."""
     with closing(sqlite3.connect(db_path, isolation_level=None)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=FULL")
         db.executescript(REF_SCHEMA)
         db.execute("BEGIN IMMEDIATE")
         db.execute(
@@ -513,7 +403,12 @@ def _prove_ancestor_chain(
     head_revision_id: str,
     expected_revision_id: str,
 ) -> list[sqlite3.Row] | None:
-    """Return ordered list of revisions strictly AFTER expected_revision_id up to head, or None."""
+    """Prove head_revision_id has an acyclic lineage to root containing expected_revision_id.
+
+    Always walks the full parent chain back to root (parent_revision_id IS NULL) so cycles or
+    broken links anywhere behind head_revision_id—including cycles containing expected_revision_id—
+    fail closed as unprovable_ancestor.
+    """
     rows = db.execute(
         "SELECT revision_id, parent_revision_id, seq, expenses_json, touched_entities_json "
         "FROM revisions WHERE dataset_id = ? AND travel_id = ? AND branch_id = ?",
@@ -522,28 +417,29 @@ def _prove_ancestor_chain(
     by_id = {str(r["revision_id"]): r for r in rows}
     if head_revision_id not in by_id or expected_revision_id not in by_id:
         return None
-    if head_revision_id == expected_revision_id:
-        return []
-    intervening: list[sqlite3.Row] = []
+
+    lineage: list[sqlite3.Row] = []
     seen: set[str] = set()
+    expected_idx: int | None = None
     cursor: str | None = head_revision_id
     while cursor is not None:
         if cursor in seen:
-            return None  # Cycle -> unprovable history
+            return None  # Cycle anywhere in branch lineage -> unprovable history
         seen.add(cursor)
         row = by_id.get(cursor)
         if row is None:
             return None  # Missing intermediate link -> unprovable history
-        intervening.append(row)
+        if cursor == expected_revision_id:
+            expected_idx = len(lineage)
+        lineage.append(row)
         parent = row["parent_revision_id"]
-        if parent is None:
-            return None  # Reached root without encountering expected_revision_id
-        parent_str = str(parent)
-        if parent_str == expected_revision_id:
-            intervening.reverse()
-            return intervening
-        cursor = parent_str
-    return None
+        cursor = None if parent is None else str(parent)
+
+    if expected_idx is None:
+        return None  # Reached root without encountering expected_revision_id
+    intervening = lineage[:expected_idx]
+    intervening.reverse()
+    return intervening
 
 
 def receive_expense_create_v020(
@@ -744,9 +640,6 @@ def receive_expense_create_v020(
             next_seq = current_head_seq + 1
             now_utc = datetime.now(UTC).isoformat()
 
-            if before_commit_hook is not None:
-                before_commit_hook()
-
             db.execute(
                 "INSERT INTO revisions("
                 "dataset_id, travel_id, branch_id, revision_id, parent_revision_id, seq, trigger, "
@@ -799,6 +692,8 @@ def receive_expense_create_v020(
                 "WHERE dataset_id = ? AND source_device_id = ? AND operation_id = ?",
                 (op["dataset_id"], op["source_device_id"], op["operation_id"]),
             ).fetchone()
+            if before_commit_hook is not None:
+                before_commit_hook()
             db.execute("COMMIT")
             if drop_reply_after_commit:
                 raise ConnectionResetError("simulated_dropped_reply_after_commit")
@@ -824,8 +719,13 @@ def lookup_create_receipt_v020(
     *,
     scope: CreateV020Scope,
     version_headers: list[str] | None = None,
+    busy_timeout_ms: int = 0,
 ) -> dict[str, Any]:
-    """Reference receipt.lookup handler supporting 0.1.0 and 0.2.0-candidate.1."""
+    """Reference receipt.lookup handler supporting 0.1.0 and 0.2.0-candidate.1.
+
+    Acquires BEGIN IMMEDIATE before reporting not_found_at_settled_read so in-flight write
+    transactions return unknown / storage_busy instead of a premature negative answer.
+    """
     contract_version, ver_err = resolve_requested_version(version_headers)
     if ver_err is not None or contract_version is None:
         return {"ok": False, "error": ver_err or "unsupported_contract_version"}
@@ -839,44 +739,86 @@ def lookup_create_receipt_v020(
     except CreateV020Rejected as err:
         return {"ok": False, "error": err.code, "contract_version": contract_version}
 
-    with closing(sqlite3.connect(db_path, timeout=15.0)) as db:
+    timeout_s = max(0.0, busy_timeout_ms / 1000.0)
+    with closing(sqlite3.connect(db_path, timeout=timeout_s, isolation_level=None)) as db:
         db.row_factory = sqlite3.Row
-        row = db.execute(
-            "SELECT * FROM exchange_receipts "
-            "WHERE dataset_id = ? AND source_device_id = ? AND operation_id = ?",
-            (op["dataset_id"], op["source_device_id"], op["operation_id"]),
-        ).fetchone()
-        if row is None:
+        db.execute(f"PRAGMA busy_timeout={max(0, int(busy_timeout_ms))}")
+        if not _reserve_store(db):
             return {
                 "ok": True,
-                "state": "not_found_at_settled_read",
+                "state": "unknown",
+                "reason": "storage_busy",
                 "contract_version": contract_version,
             }
-        if (row["travel_id"], row["branch_id"]) not in scope.authorized_targets:
-            return {
-                "ok": False,
-                "error": "unauthorized",
-                "contract_version": contract_version,
-            }
+        try:
+            row = db.execute(
+                "SELECT * FROM exchange_receipts "
+                "WHERE dataset_id = ? AND source_device_id = ? AND operation_id = ?",
+                (op["dataset_id"], op["source_device_id"], op["operation_id"]),
+            ).fetchone()
+        finally:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+
+    if row is None:
         return {
             "ok": True,
-            "state": "committed",
+            "state": "not_found_at_settled_read",
+            "receipt": None,
             "contract_version": contract_version,
-            "receipt": _format_receipt(row, contract_version=contract_version),
         }
+    if (row["travel_id"], row["branch_id"]) not in scope.authorized_targets:
+        return {
+            "ok": False,
+            "error": "unauthorized",
+            "contract_version": contract_version,
+        }
+    return {
+        "ok": True,
+        "state": "committed",
+        "contract_version": contract_version,
+        "receipt": _format_receipt(row, contract_version=contract_version),
+    }
+
+
+INVALID_INPUT_ERRORS = frozenset(
+    {
+        "encoding",
+        "json",
+        "unicode",
+        "duplicate_key",
+        "resource_number",
+        "integer_range",
+        "type",
+        "shape",
+        "identity",
+        "unsupported_profile",
+        "unsupported_command",
+        "canonical_bytes",
+        "invalid_field",
+    }
+)
 
 
 def _classify_outcome(raw: dict[str, Any], action: str) -> str:
-    if action == "lookup":
+    if action in ("lookup", "lookup_under_write_lock"):
         if raw.get("ok") is True and raw.get("state") == "committed":
             return "lookup_committed"
         if raw.get("ok") is True and raw.get("state") == "not_found_at_settled_read":
             return "lookup_not_found"
+        if (
+            raw.get("ok") is True
+            and raw.get("state") == "unknown"
+            and raw.get("reason") == "storage_busy"
+        ):
+            return "lookup_unknown_busy"
         err = raw.get("error")
         if err == "unsupported_contract_version":
             return "rejected_unsupported_contract_version"
         if err == "unauthorized":
             return "rejected_unauthorized"
+        if err in INVALID_INPUT_ERRORS:
+            return "rejected_invalid_input"
         return f"unexpected:{raw}"
     if raw.get("ok") is True and raw.get("state") == "committed":
         if raw.get("replayed") is True:
@@ -899,6 +841,8 @@ def _classify_outcome(raw: dict[str, Any], action: str) -> str:
     }
     if err in mapping:
         return mapping[err]
+    if err in INVALID_INPUT_ERRORS:
+        return "rejected_invalid_input"
     return f"unexpected:{raw}"
 
 
@@ -933,6 +877,91 @@ def _run_concurrent_create(
     t1.join(timeout=15)
     t2.join(timeout=15)
     return results
+
+
+def _run_lookup_under_write_lock(
+    db_path: Path,
+    *,
+    write_cmd: bytes,
+    lookup_query: bytes,
+    scope: CreateV020Scope,
+    write_headers: list[str],
+    result_revision_id: str,
+    tx_resolution: str,
+) -> dict[str, Any]:
+    """Hold a real BEGIN IMMEDIATE write transaction open, query receipts, then commit/rollback."""
+    locked = threading.Event()
+    release = threading.Event()
+    writer_outcome: dict[str, Any] = {}
+
+    def _hook() -> None:
+        locked.set()
+        if not release.wait(timeout=15.0):
+            raise TimeoutError("write lock release timed out")
+        if tx_resolution == "rollback":
+            raise RuntimeError("simulated_rollback_before_commit")
+
+    def _writer() -> None:
+        try:
+            writer_outcome["res"] = receive_expense_create_v020(
+                db_path,
+                write_cmd,
+                scope=scope,
+                version_headers=write_headers,
+                result_revision_id=result_revision_id,
+                before_commit_hook=_hook,
+            )
+        except RuntimeError as exc:
+            writer_outcome["rolled_back"] = str(exc)
+        except Exception as exc:  # pragma: no cover - surfaced by caller assertion
+            writer_outcome["unexpected_error"] = repr(exc)
+
+    thread = threading.Thread(target=_writer)
+    thread.start()
+    if not locked.wait(timeout=15.0):
+        release.set()
+        thread.join(timeout=5.0)
+        raise AssertionError("Writer failed to acquire BEGIN IMMEDIATE write lock")
+
+    try:
+        during_omitted = lookup_create_receipt_v020(
+            db_path, lookup_query, scope=scope, version_headers=[]
+        )
+        during_v010 = lookup_create_receipt_v020(
+            db_path, lookup_query, scope=scope, version_headers=[LEGACY_CONTRACT_VERSION]
+        )
+        during_v020 = lookup_create_receipt_v020(
+            db_path, lookup_query, scope=scope, version_headers=[CONTRACT_VERSION]
+        )
+    finally:
+        release.set()
+        thread.join(timeout=15.0)
+
+    if "unexpected_error" in writer_outcome:
+        raise AssertionError(f"Unexpected writer failure: {writer_outcome['unexpected_error']}")
+
+    after_v010 = lookup_create_receipt_v020(
+        db_path, lookup_query, scope=scope, version_headers=[LEGACY_CONTRACT_VERSION]
+    )
+    after_v020 = lookup_create_receipt_v020(
+        db_path, lookup_query, scope=scope, version_headers=[CONTRACT_VERSION]
+    )
+    return {
+        "during_omitted": during_omitted,
+        "during_v010": during_v010,
+        "during_v020": during_v020,
+        "after_v010": after_v010,
+        "after_v020": after_v020,
+        "writer_outcome": writer_outcome,
+    }
+
+
+def _encode_step_input(step: dict[str, Any]) -> bytes:
+    raw = json.dumps(step["input"], ensure_ascii=False).encode("utf-8")
+    pad = int(step.get("padding_spaces", 0))
+    if pad > 0:
+        return (b" " * pad) + raw + (b"\n" * min(pad, 16))
+    return raw
 
 
 def verify_bundle(bundle_dir: Path = DEFAULT_BUNDLE_DIR) -> dict[str, Any]:
@@ -1027,7 +1056,68 @@ def verify_bundle(bundle_dir: Path = DEFAULT_BUNDLE_DIR) -> dict[str, Any]:
                     passed_steps += 1
                     continue
 
-                if action == "concurrent_create":
+                if action == "set_parent_revision":
+                    with closing(sqlite3.connect(db_path)) as conn:
+                        conn.execute(
+                            "UPDATE revisions SET parent_revision_id = ? "
+                            "WHERE dataset_id = ? AND travel_id = ? AND branch_id = ? "
+                            "AND revision_id = ?",
+                            (
+                                step["parent_revision_id"],
+                                defaults["dataset_id"],
+                                step.get("travel_id", defaults["travel_id"]),
+                                step.get("branch_id", defaults["branch_id"]),
+                                step["revision_id"],
+                            ),
+                        )
+                        conn.commit()
+                    passed_steps += 1
+                    continue
+
+                if action == "lookup_under_write_lock":
+                    lock_res = _run_lookup_under_write_lock(
+                        db_path,
+                        write_cmd=json.dumps(step["write_input"], ensure_ascii=False).encode(
+                            "utf-8"
+                        ),
+                        lookup_query=json.dumps(step["lookup_input"], ensure_ascii=False).encode(
+                            "utf-8"
+                        ),
+                        scope=scope,
+                        write_headers=step.get("version_headers", [CONTRACT_VERSION]),
+                        result_revision_id=step["result_revision_id"],
+                        tx_resolution=step["tx_resolution"],
+                    )
+                    exp = step["expected"]
+                    for label in ("during_omitted", "during_v010", "during_v020"):
+                        obs = _classify_outcome(lock_res[label], action)
+                        if obs != exp["business_outcome"]:
+                            raise AssertionError(
+                                f"{sc['id']}/{step['name']} ({label}): "
+                                f"expected {exp['business_outcome']}, got {obs} ({lock_res[label]})"
+                            )
+                    after_exp = exp["after_outcome"]
+                    for label in ("after_v010", "after_v020"):
+                        obs = _classify_outcome(lock_res[label], action)
+                        if obs != after_exp:
+                            raise AssertionError(
+                                f"{sc['id']}/{step['name']} ({label}): "
+                                f"expected {after_exp}, got {obs} ({lock_res[label]})"
+                            )
+                    if "after_receipt_checks" in exp:
+                        rcpt = lock_res["after_v020"].get("receipt") or {}
+                        for k, v in exp["after_receipt_checks"].items():
+                            if rcpt.get(k) != v:
+                                raise AssertionError(
+                                    f"{sc['id']}/{step['name']}: "
+                                    f"after receipt[{k}]={rcpt.get(k)} != {v}"
+                                )
+                        v1_rcpt = lock_res["after_v010"].get("receipt") or {}
+                        if "merge_mode" in v1_rcpt or "base_revision_id" in v1_rcpt:
+                            raise AssertionError(
+                                f"{sc['id']}/{step['name']}: 0.1.0 receipt leaked v0.2.0 fields"
+                            )
+                elif action == "concurrent_create":
                     raw_cmd = json.dumps(step["input"], ensure_ascii=False).encode("utf-8")
                     headers = step.get("version_headers", [CONTRACT_VERSION])
                     results = _run_concurrent_create(
@@ -1073,7 +1163,7 @@ def verify_bundle(bundle_dir: Path = DEFAULT_BUNDLE_DIR) -> dict[str, Any]:
                                     f"{sc['id']}/{step['name']}: receipt[{k}]={rcpt.get(k)} != {v}"
                                 )
                 else:
-                    raw_bytes = json.dumps(step["input"], ensure_ascii=False).encode("utf-8")
+                    raw_bytes = _encode_step_input(step)
                     headers = step.get("version_headers", [CONTRACT_VERSION])
                     if action == "create_drop_reply":
                         try:
@@ -1114,6 +1204,11 @@ def verify_bundle(bundle_dir: Path = DEFAULT_BUNDLE_DIR) -> dict[str, Any]:
                                 f"{sc['id']}/{step['name']}: expected {exp['business_outcome']}, "
                                 f"got {actual_outcome} ({res})"
                             )
+                        if "error_code" in exp and res.get("error") != exp["error_code"]:
+                            raise AssertionError(
+                                f"{sc['id']}/{step['name']}: "
+                                f"error={res.get('error')} != {exp['error_code']}"
+                            )
                         if "receipt_checks" in exp:
                             rcpt = res.get("receipt") or {}
                             for k, v in exp["receipt_checks"].items():
@@ -1150,10 +1245,20 @@ def verify_bundle(bundle_dir: Path = DEFAULT_BUNDLE_DIR) -> dict[str, Any]:
                             "SELECT COUNT(*) FROM exchange_receipts WHERE branch_id = ?",
                             (defaults["branch_id"],),
                         ).fetchone()[0]
+                        rev_cnt = conn.execute(
+                            "SELECT COUNT(*) FROM revisions "
+                            "WHERE dataset_id = ? AND travel_id = ? AND branch_id = ?",
+                            (defaults["dataset_id"], defaults["travel_id"], defaults["branch_id"]),
+                        ).fetchone()[0]
                     if "head_revision_id" in checks and (
                         str(br_row["head_revision_id"]) != checks["head_revision_id"]
                     ):
                         raise AssertionError(f"{sc['id']}/{step['name']}: head mismatch")
+                    if "revision_count" in checks and rev_cnt != checks["revision_count"]:
+                        raise AssertionError(
+                            f"{sc['id']}/{step['name']}: revision_count={rev_cnt} != "
+                            f"{checks['revision_count']}"
+                        )
                     if "expense_count" in checks and len(exps) != checks["expense_count"]:
                         raise AssertionError(
                             f"{sc['id']}/{step['name']}: expense_count={len(exps)} != "
