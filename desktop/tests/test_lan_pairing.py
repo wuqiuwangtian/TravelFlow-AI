@@ -524,6 +524,85 @@ class LanPairingPrototypeTests(unittest.TestCase):
             finally:
                 srv.stop()
 
+    def test_early_reject_json_bounds_drain_bytes_and_wait_time(self) -> None:
+        """_send_early_reject_json caps unread bytes drained and wall-clock linger wait."""
+        import io
+
+        from desktop.lan_pairing import (
+            OVERSIZE_REJECT_MAX_DRAIN_BYTES,
+            _send_early_reject_json,
+        )
+
+        class _FakeConn:
+            def __init__(self) -> None:
+                self.timeout: float | None = 5.0
+                self.shutdown_calls: list[int] = []
+
+            def gettimeout(self) -> float | None:
+                return self.timeout
+
+            def settimeout(self, value: float | None) -> None:
+                self.timeout = value
+
+            def shutdown(self, how: int) -> None:
+                self.shutdown_calls.append(how)
+
+        class _FakeHandler:
+            def __init__(self, content_length: int, rfile: object) -> None:
+                self.headers = {"Content-Length": str(content_length)}
+                self.rfile = rfile
+                self.wfile = io.BytesIO()
+                self.connection = _FakeConn()
+                self.close_connection = False
+                self.sent_status: int | None = None
+                self.sent_headers: list[tuple[str, str]] = []
+
+            def send_response(self, status: int) -> None:
+                self.sent_status = status
+
+            def send_header(self, key: str, value: str) -> None:
+                self.sent_headers.append((key, value))
+
+            def end_headers(self) -> None:
+                return
+
+        # Case 1: 1 MiB flood stream is strictly capped at OVERSIZE_REJECT_MAX_DRAIN_BYTES.
+        flood_size = 1024 * 1024
+        h_flood = _FakeHandler(flood_size, io.BufferedReader(io.BytesIO(b"x" * flood_size)))
+        drained = _send_early_reject_json(
+            h_flood,  # type: ignore[arg-type]
+            413,
+            {"ok": False, "error": "payload_too_large", "max_raw_body_bytes": 131072},
+            max_drain_bytes=OVERSIZE_REJECT_MAX_DRAIN_BYTES,
+            max_wait_seconds=0.5,
+        )
+        self.assertEqual(h_flood.sent_status, 413)
+        self.assertTrue(h_flood.close_connection)
+        self.assertIn(("Connection", "close"), h_flood.sent_headers)
+        self.assertEqual(drained, OVERSIZE_REJECT_MAX_DRAIN_BYTES)
+        self.assertEqual(h_flood.connection.timeout, 5.0)
+        self.assertEqual(len(h_flood.connection.shutdown_calls), 1)
+
+        # Case 2: Stalled reader (slowloris) returns within bounded wait time.
+        class _StalledRFile:
+            def read1(self, _n: int = -1) -> bytes:
+                time.sleep(0.03)
+                raise TimeoutError("timed out")
+
+        h_stall = _FakeHandler(10_000_000, _StalledRFile())
+        t0 = time.monotonic()
+        drained_stall = _send_early_reject_json(
+            h_stall,  # type: ignore[arg-type]
+            413,
+            {"ok": False, "error": "payload_too_large", "max_raw_body_bytes": 131072},
+            max_drain_bytes=OVERSIZE_REJECT_MAX_DRAIN_BYTES,
+            max_wait_seconds=0.12,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(drained_stall, 0)
+        self.assertLess(elapsed, 0.5)
+        self.assertEqual(h_stall.connection.timeout, 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

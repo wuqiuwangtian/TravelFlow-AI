@@ -341,18 +341,30 @@ class SessionStore:
         version_id: str | None = None,
     ) -> VersionInfo:
         cursor = await self._conn.execute(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM versions WHERE branch_id = ?", (branch_id,)
+            "SELECT id, seq FROM versions WHERE branch_id = ? ORDER BY seq DESC LIMIT 1",
+            (branch_id,),
         )
         row = await cursor.fetchone()
-        seq = int(row[0]) if row else 1
+        seq = int(row["seq"]) + 1 if row else 1
+        parent_version_id = str(row["id"]) if row else None
 
         vid = version_id or uuid.uuid4().hex[:12]
         now = _now()
         await self._conn.execute(
             """INSERT INTO versions(id, branch_id, seq, summary, detail_level,
-                                    trigger, checkpoint_id, created_at)
-               VALUES (?,?,?,?,?,?,?,?)""",
-            (vid, branch_id, seq, summary, detail_level, trigger, checkpoint_id, now),
+                                    trigger, checkpoint_id, parent_version_id, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (
+                vid,
+                branch_id,
+                seq,
+                summary,
+                detail_level,
+                trigger,
+                checkpoint_id,
+                parent_version_id,
+                now,
+            ),
         )
         await self._conn.commit()
         return VersionInfo(

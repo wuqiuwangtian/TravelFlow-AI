@@ -549,3 +549,9 @@ $env:TRAVELFLOW_SYNC_PYTHON = "$env:TEMP\travelflow-win-py313-venv\Scripts\pytho
 管理页按选中旅行分支汇总更正，最多展示 40 条明细，优先显示未确认记录。「授权有效可发」表示手机连接后有权领取或确认；手机是否正在联网由手机端核对。关闭写权限、改绑分支、撤销设备或旧记录无法确认归属时，账目与历史仍保留。
 
 本地控制端以 `GET /control/health` 核对服务存活，`GET /control/status` 返回汇总。读取明细使用 `GET /control/outbound-corrections?limit=40&offset=0`，单页最多 100 条，可用 `travel_id` 和 `branch_id` 筛选。业务授权需要服务已打开相应的业务库，以便检查旧记录的接收设备。
+
+## 9. 正常应用原库的祖先追加联验入口
+
+固定桌面 `426e5dfae8f29e67f7018c8d021a23bf14b299aa` 和[候选包](../../../contracts/expense-create-v0.2.0-candidate.2/SPEC.md)。在 Windows 原生的独立临时目录中用正常应用创建虚构旅行和非主分支，按[原库管理页](SYNC_SOURCE_ENTRY_ACCEPTANCE.md)预览、备份并启用同步。沿用[配对命令](#53-android-下一轮可直接使用的-windows-启动命令与配对信息获取方式)，将 `--trip-db` 指向已启用的临时原库，并同时传入 `--allow-source-sync --enable-expense-create-v020`。使用独立的配对状态目录。
+
+用范围查询协商能力，持久化每笔首次投递的版本和原命令，并用同一操作键恢复。首次回执确认该笔已经入账时，另外保存前序更正与自身追加之间的版本关系。重开后核对在两笔新增之后仍可应用前序更正，且更正后的金额、两笔新增与确认状态均能从手机和原库实读。服务关闭候选能力时，旧版回执投影用于核实原操作，候选追加版本仍须经可核对的证据恢复。

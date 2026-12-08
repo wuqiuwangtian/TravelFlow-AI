@@ -50,14 +50,15 @@ CREATE TABLE IF NOT EXISTS branches (
 
 -- 版本（分支上的快照，对应一个 LangGraph checkpoint）
 CREATE TABLE IF NOT EXISTS versions (
-    id              TEXT PRIMARY KEY,
-    branch_id       TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
-    seq             INTEGER NOT NULL,
-    summary         TEXT NOT NULL DEFAULT '',
-    detail_level    TEXT NOT NULL DEFAULT 'L2_standard',
-    trigger         TEXT NOT NULL DEFAULT 'user_message',
-    checkpoint_id   TEXT,
-    created_at      TEXT NOT NULL
+    id                TEXT PRIMARY KEY,
+    branch_id         TEXT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+    seq               INTEGER NOT NULL,
+    summary           TEXT NOT NULL DEFAULT '',
+    detail_level      TEXT NOT NULL DEFAULT 'L2_standard',
+    trigger           TEXT NOT NULL DEFAULT 'user_message',
+    checkpoint_id     TEXT,
+    parent_version_id TEXT,
+    created_at        TEXT NOT NULL
 );
 
 -- 路书产出
@@ -160,7 +161,7 @@ CREATE TABLE IF NOT EXISTS workflow_user_templates (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_user_templates_name
     ON workflow_user_templates(name_key) WHERE deleted=0;
 
--- 跨端契约 0.1.0 接收回执：与 versions/plans 同事务提交，记录 origin_direction 避免回送来源设备。
+-- 跨端契约 0.1.0/0.2.0 接收回执：与 versions/plans 同事务提交，记录 origin_direction。
 CREATE TABLE IF NOT EXISTS exchange_operation_receipts (
     dataset_id TEXT NOT NULL,
     source_device_id TEXT NOT NULL,
@@ -176,6 +177,9 @@ CREATE TABLE IF NOT EXISTS exchange_operation_receipts (
     entity_id TEXT NOT NULL,
     origin_direction TEXT NOT NULL DEFAULT 'received',
     committed_at TEXT NOT NULL,
+    merge_mode TEXT,
+    base_revision_id TEXT,
+    applied_onto_revision_id TEXT,
     PRIMARY KEY (dataset_id, source_device_id, operation_id)
 );
 
@@ -226,6 +230,10 @@ async def create_connection(db_path: str | Path) -> aiosqlite.Connection:
     await conn.execute("PRAGMA foreign_keys=ON")
     await conn.executescript(SCHEMA)
     # 轻量迁移：老库补齐后加的列（幂等）
+    await _ensure_column(conn, "versions", "parent_version_id", "TEXT")
+    await _ensure_column(conn, "exchange_operation_receipts", "merge_mode", "TEXT")
+    await _ensure_column(conn, "exchange_operation_receipts", "base_revision_id", "TEXT")
+    await _ensure_column(conn, "exchange_operation_receipts", "applied_onto_revision_id", "TEXT")
     await _ensure_column(conn, "plans", "todos", "TEXT NOT NULL DEFAULT '[]'")
     await _ensure_column(conn, "plans", "itinerary", "TEXT")
     await _ensure_column(conn, "plans", "requirements", "TEXT")

@@ -55,6 +55,12 @@ SCOPE_VERSION_V1 = "0.1.0-candidate.1"
 SCOPE_VERSION_V2 = "0.1.0-candidate.2"
 SUPPORTED_SCOPE_VERSIONS = frozenset({SCOPE_VERSION_V1, SCOPE_VERSION_V2})
 GRANT_VERSION_RE = re.compile(r"^gv-[0-9a-f]{12}-[1-9][0-9]*$")
+LEGACY_MAX_RAW_BODY_BYTES = 65536
+EXCHANGE_MAX_RAW_BODY_BYTES = 131072
+OVERSIZE_REJECT_MAX_DRAIN_BYTES = 262144
+OVERSIZE_REJECT_MAX_WAIT_SECONDS = 0.5
+OVERSIZE_REJECT_CHUNK_BYTES = 16384
+EXPENSE_CREATE_VERSION_V020 = "0.2.0-candidate.2"
 
 PAIRING_SCHEMA = """
 CREATE TABLE IF NOT EXISTS paired_devices (
@@ -863,6 +869,7 @@ class _TripExchangeBridge:
         trip_db: Path,
         *,
         allow_source_sync: bool = False,
+        enable_expense_create_v020: bool = False,
         op_timeout: float = 30.0,
         shutdown_drain_timeout: float = 5.0,
         cancel_wait_timeout: float = 10.0,
@@ -888,6 +895,7 @@ class _TripExchangeBridge:
         self.trip_db = self.db_identity.db_path
         self.dataset_id = self.db_identity.dataset_id
         self.database_kind = self.db_identity.kind
+        self.enable_expense_create_v020 = bool(enable_expense_create_v020)
         self.op_timeout = float(op_timeout)
         self.shutdown_drain_timeout = max(0.0, float(shutdown_drain_timeout))
         self.cancel_wait_timeout = max(0.05, float(cancel_wait_timeout))
@@ -1205,6 +1213,7 @@ class _TripExchangeBridge:
         raw_bytes: bytes,
         grant: dict[str, Any],
         *,
+        version_headers: list[str] | None = None,
         on_complete: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         from app.services.exchange_receive import (  # type: ignore[import-not-found]
@@ -1247,6 +1256,8 @@ class _TripExchangeBridge:
                 raw_bytes,
                 scope=scope,
                 graph=self._graph,
+                version_headers=version_headers,
+                allow_v020_candidate=self.enable_expense_create_v020,
                 on_before_commit=(
                     (lambda: self._invoke_before_commit_hook("expense_create"))
                     if self.before_commit_hook is not None
@@ -1273,6 +1284,7 @@ class _TripExchangeBridge:
         raw_bytes: bytes,
         grant: dict[str, Any],
         *,
+        version_headers: list[str] | None = None,
         on_complete: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         from app.services.exchange_receive import (  # type: ignore[import-not-found]
@@ -1291,7 +1303,13 @@ class _TripExchangeBridge:
         async def _op() -> dict[str, Any]:
             if self.before_commit_hook is not None:
                 await self._invoke_before_commit_hook("receipt_lookup")
-            return await lookup_exchange_receipt(self._store, raw_bytes, scope=scope)
+            return await lookup_exchange_receipt(
+                self._store,
+                raw_bytes,
+                scope=scope,
+                version_headers=version_headers,
+                allow_v020_candidate=self.enable_expense_create_v020,
+            )
 
         return self._run_with_lease(_op, kind="receipt_lookup", on_complete=on_complete)
 
@@ -1368,6 +1386,7 @@ class _TripExchangeBridge:
                 can_read_itinerary_snapshot=bool(grant.get("can_read_itinerary_snapshot")),
                 contract_version=contract_version,
                 grant_version=str(grant.get("grant_version") or ""),
+                enable_expense_create_v020=self.enable_expense_create_v020,
             )
 
         return self._run_with_lease(_op, kind="exchange_scope", on_complete=on_complete)
@@ -1876,29 +1895,139 @@ def _read_json_body(handler: BaseHTTPRequestHandler) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def _send_json(handler: BaseHTTPRequestHandler, status: int, payload: dict[str, Any]) -> None:
+def _send_json(
+    handler: BaseHTTPRequestHandler,
+    status: int,
+    payload: dict[str, Any],
+    *,
+    close_connection: bool = False,
+) -> None:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(data)))
+    if close_connection:
+        handler.send_header("Connection", "close")
     handler.end_headers()
     handler.wfile.write(data)
 
 
-def _read_raw_body(handler: BaseHTTPRequestHandler) -> bytes | None:
+def _send_early_reject_json(
+    handler: BaseHTTPRequestHandler,
+    status: int,
+    payload: dict[str, Any],
+    *,
+    max_drain_bytes: int = OVERSIZE_REJECT_MAX_DRAIN_BYTES,
+    max_wait_seconds: float = OVERSIZE_REJECT_MAX_WAIT_SECONDS,
+) -> int:
+    """Send an early JSON rejection with bounded RFC 7230 §6.6 drain/linger.
+
+    Flushing the response before draining allows clients that read early to receive the JSON
+    immediately; draining up to ``max_drain_bytes`` within ``max_wait_seconds`` allows blocking
+    clients (notably Windows Winsock + TLS) to finish writing moderate oversize bodies and read
+    the complete rejection JSON without TCP RST, while keeping reads and wait time strictly
+    bounded.
+    """
+    handler.close_connection = True
+    _send_json(handler, status, payload, close_connection=True)
+    with suppress(OSError, ValueError):
+        handler.wfile.flush()
+
+    length_hdr = handler.headers.get("Content-Length")
+    declared_body_bytes = 0
+    if length_hdr:
+        try:
+            declared_body_bytes = max(0, int(length_hdr))
+        except ValueError:
+            declared_body_bytes = 0
+
+    conn = getattr(handler, "connection", None)
+    if conn is None or declared_body_bytes <= 0:
+        return 0
+    try:
+        prev_timeout = conn.gettimeout()
+    except OSError:
+        return 0
+
+    deadline = time.monotonic() + max(0.0, max_wait_seconds)
+    drain_cap = max(0, max_drain_bytes)
+    drain_target = min(declared_body_bytes, drain_cap)
+    drained = 0
+    eof = False
+    try:
+        while drained < drain_target:
+            remaining_time = deadline - time.monotonic()
+            if remaining_time <= 0:
+                break
+            conn.settimeout(max(0.005, min(0.05, remaining_time)))
+            to_read = min(OVERSIZE_REJECT_CHUNK_BYTES, drain_target - drained)
+            try:
+                chunk = handler.rfile.read1(to_read)
+            except TimeoutError:
+                continue
+            except (OSError, ssl.SSLError, ValueError):
+                eof = True
+                break
+            if not chunk:
+                eof = True
+                break
+            drained += len(chunk)
+
+        with suppress(OSError):
+            conn.shutdown(socket.SHUT_WR)
+
+        truncated = declared_body_bytes > drain_cap
+        while not eof and not truncated:
+            remaining_time = deadline - time.monotonic()
+            if remaining_time <= 0:
+                break
+            conn.settimeout(max(0.005, min(0.05, remaining_time)))
+            try:
+                chunk = handler.rfile.read1(1)
+            except TimeoutError:
+                continue
+            except (OSError, ssl.SSLError, ValueError):
+                break
+            if not chunk:
+                break
+            # Unexpected trailing data after Connection: close; stop immediately.
+            break
+    finally:
+        with suppress(OSError):
+            conn.settimeout(prev_timeout)
+    return drained
+
+
+def _read_raw_body(
+    handler: BaseHTTPRequestHandler,
+    *,
+    max_bytes: int = LEGACY_MAX_RAW_BODY_BYTES,
+    oversize_as_413: bool = False,
+) -> tuple[bytes | None, tuple[int, dict[str, Any]] | None]:
     length_hdr = handler.headers.get("Content-Length")
     if not length_hdr:
-        return b""
+        return b"", None
     try:
         length = int(length_hdr)
     except ValueError:
-        return None
-    if length < 0 or length > 65536:
-        return None
-    return handler.rfile.read(length) if length > 0 else b""
+        return None, (400, {"ok": False, "error": "invalid_body"})
+    if length < 0:
+        return None, (400, {"ok": False, "error": "invalid_body"})
+    if length > max_bytes:
+        if oversize_as_413:
+            return None, (
+                413,
+                {
+                    "ok": False,
+                    "error": "payload_too_large",
+                    "max_raw_body_bytes": max_bytes,
+                },
+            )
+        return None, (400, {"ok": False, "error": "invalid_body"})
+    return (handler.rfile.read(length) if length > 0 else b""), None
 
 
-def _exchange_http_status(result: dict[str, Any]) -> int:
+def _exchange_http_status(result: dict[str, Any], *, is_v020_candidate: bool = False) -> int:
     if result.get("ok") is True:
         return 200
     err = str(result.get("error", ""))
@@ -1906,6 +2035,20 @@ def _exchange_http_status(result: dict[str, Any]) -> int:
         return 403
     if err == "target_not_found":
         return 404
+    if is_v020_candidate:
+        if err == "payload_too_large":
+            return 413
+        if err == "unsupported_capability":
+            return 422
+        if err == "storage_busy":
+            return 503
+        if err in (
+            "unprovable_ancestor",
+            "entity_history_conflict",
+            "expense_limit_exceeded",
+            "outbound_patch_order_conflict",
+        ):
+            return 409
     if err in (
         "intent_conflict",
         "baseline_conflict",
@@ -2159,9 +2302,26 @@ def _make_lan_handler(
                 if gv_err is not None:
                     _send_json(self, 400, {"ok": False, "error": gv_err})
                     return
-                raw_bytes = _read_raw_body(self)
-                if raw_bytes is None:
-                    _send_json(self, 400, {"ok": False, "error": "invalid_body"})
+                create_version_headers = self.headers.get_all("X-Exchange-Expense-Create-Version")
+                is_v020_candidate_path = (
+                    self.path in ("/exchange/expense-create", "/exchange/receipt-lookup")
+                    and exchange_bridge.enable_expense_create_v020
+                    and bool(create_version_headers)
+                    and len(create_version_headers) == 1
+                    and create_version_headers[0].strip() == EXPENSE_CREATE_VERSION_V020
+                )
+                raw_bytes, raw_err = _read_raw_body(
+                    self,
+                    max_bytes=(
+                        EXCHANGE_MAX_RAW_BODY_BYTES
+                        if is_v020_candidate_path
+                        else LEGACY_MAX_RAW_BODY_BYTES
+                    ),
+                    oversize_as_413=is_v020_candidate_path,
+                )
+                if raw_err is not None or raw_bytes is None:
+                    assert raw_err is not None
+                    _send_early_reject_json(self, raw_err[0], raw_err[1])
                     return
                 parsed_confirm: dict[str, Any] | None = None
                 if self.path == "/exchange/expense-patch/confirm":
@@ -2199,7 +2359,10 @@ def _make_lan_handler(
                     if self.path == "/exchange/expense-create":
                         lease_handed_off = True
                         result = exchange_bridge.receive_expense_create(
-                            raw_bytes, grant, on_complete=release_cb
+                            raw_bytes,
+                            grant,
+                            version_headers=create_version_headers,
+                            on_complete=release_cb,
                         )
                         if not result.get("ok") and result.get("error") == "unauthorized":
                             coordinator.record_observed_source_device(
@@ -2208,7 +2371,10 @@ def _make_lan_handler(
                     elif self.path == "/exchange/receipt-lookup":
                         lease_handed_off = True
                         result = exchange_bridge.lookup_receipt(
-                            raw_bytes, grant, on_complete=release_cb
+                            raw_bytes,
+                            grant,
+                            version_headers=create_version_headers,
+                            on_complete=release_cb,
                         )
                         if not result.get("ok") and result.get("error") == "unauthorized":
                             coordinator.record_observed_source_device(
@@ -2243,7 +2409,11 @@ def _make_lan_handler(
                 finally:
                     if not lease_handed_off:
                         coordinator.release_device_gate(device_id)
-                _send_json(self, _exchange_http_status(result), result)
+                _send_json(
+                    self,
+                    _exchange_http_status(result, is_v020_candidate=is_v020_candidate_path),
+                    result,
+                )
                 return
 
             body = _read_json_body(self)
@@ -2667,7 +2837,9 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         _, exc, _ = sys.exc_info()
-        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ssl.SSLError)):
+        if isinstance(
+            exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ssl.SSLError)
+        ):
             return
         super().handle_error(request, client_address)
 
@@ -2684,6 +2856,7 @@ class ForegroundPairingServer:
         san_ips: list[str] | None = None,
         trip_db: Path | None = None,
         allow_source_sync: bool = False,
+        enable_expense_create_v020: bool = False,
         op_timeout: float = 30.0,
         request_lock_timeout: float = 30.0,
         control_lock_timeout: float = 30.0,
@@ -2740,6 +2913,7 @@ class ForegroundPairingServer:
                 _TripExchangeBridge(
                     trip_db,
                     allow_source_sync=allow_source_sync,
+                    enable_expense_create_v020=enable_expense_create_v020,
                     op_timeout=op_timeout,
                     shutdown_drain_timeout=self.shutdown_drain_timeout,
                     cancel_wait_timeout=self.cancel_wait_timeout,
@@ -3105,6 +3279,15 @@ def main(argv: list[str] | None = None) -> int:
         default=False,
         help="Internal: allow explicitly sync-enabled normal-app SQLite databases.",
     )
+    serve_p.add_argument(
+        "--enable-expense-create-v020",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in: advertise and accept expense.create 0.2.0-candidate.2 ancestor-append "
+            "over paired HTTPS for joint testing."
+        ),
+    )
     serve_p.add_argument("--open-pairing", action="store_true")
     serve_p.add_argument("--op-timeout", type=float, default=None)
     serve_p.add_argument("--shutdown-drain-timeout", type=float, default=None)
@@ -3179,6 +3362,7 @@ def main(argv: list[str] | None = None) -> int:
                 san_ips=args.san_ip,
                 trip_db=args.trip_db,
                 allow_source_sync=bool(args.allow_source_sync),
+                enable_expense_create_v020=bool(args.enable_expense_create_v020),
                 op_timeout=op_timeout,
                 shutdown_drain_timeout=shutdown_drain_timeout,
                 before_commit_hook=env_pause_hook,

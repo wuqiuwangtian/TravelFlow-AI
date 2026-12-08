@@ -1,0 +1,122 @@
+{
+  "contract_id": "travelflow.expense-create-candidate",
+  "contract_version": "0.2.0-candidate.2",
+  "status": "candidate",
+  "shared_contract_version": null,
+  "canonical_profile": "p1-host-intent-c14n-1",
+  "scenarios": [
+    {
+      "id": "I01_scope_capabilities_opt_in_and_legacy_default",
+      "description": "Opt-in flag controls capability advertisement in GET /exchange/scope (0.1.0-candidate.2) without mutating scope_sha256; disabled server rejects 0.2.0-candidate.2 with 400 while legacy 0.1.0 stays intact.",
+      "expected": {
+        "disabled_v020_outcome": "rejected_unsupported_contract_version",
+        "disabled_scope_has_capabilities": false,
+        "enabled_scope_v1_has_capabilities": false,
+        "enabled_scope_v2_capabilities": {
+          "expense_create_versions": [
+            "0.1.0",
+            "0.2.0-candidate.2"
+          ],
+          "expense_create_version_header": "X-Exchange-Expense-Create-Version",
+          "max_raw_body_bytes": 131072,
+          "max_canonical_bytes": 65536
+        }
+      }
+    },
+    {
+      "id": "I02_legacy_source_db_upgrade_and_ancestor_append",
+      "description": "Pre-upgrade normal-app DB (NULL parent_version_id on legacy versions) upgrades cleanly, proves same-branch lineage across desktop itinerary edit, commits ancestor_append with snapshot permissions OFF, and keeps legacy 0.1.0 clients returning baseline_conflict.",
+      "expected": {
+        "legacy_client_outcome": "rejected_baseline_conflict_legacy",
+        "candidate_client_outcome": "committed_ancestor_append",
+        "receipt_format": "v0.2.0",
+        "merge_mode": "ancestor_append",
+        "snapshot_permissions_required": false
+      }
+    },
+    {
+      "id": "I03_desktop_other_expense_and_dropped_reply_original_bytes_retry",
+      "description": "Desktop adds another expense; mobile appends via ancestor_append, loses HTTPS reply after commit, server restarts, desktop advances again, mobile recovers via pinned 0.2.0-candidate.2 lookup and exact original bytes retry with single ledger commit.",
+      "expected": {
+        "lookup_outcome": "lookup_committed_v020",
+        "replay_outcome": "replayed_committed",
+        "receipt_format": "v0.2.0",
+        "merge_mode": "ancestor_append"
+      }
+    },
+    {
+      "id": "I04_historical_v010_receipt_no_fabrication_and_downgrade_recovery",
+      "description": "Legacy 0.1.0 committed receipt queried/replayed via 0.2.0-candidate.2 returns receipt_format=legacy_0.1.0 with explicit null merge_mode/base/applied_onto (never fabricated); when v0.2.0 capability is later disabled, read-only 0.1.0 lookup recovers already-committed operation without rewriting pending bytes.",
+      "expected": {
+        "legacy_receipt_lookup_outcome": "lookup_committed_legacy_010",
+        "legacy_receipt_format": "legacy_0.1.0",
+        "legacy_receipt_merge_mode": null,
+        "legacy_receipt_base_revision_id": null,
+        "legacy_receipt_applied_onto_revision_id": null,
+        "downgraded_v020_lookup_outcome": "rejected_unsupported_contract_version",
+        "downgraded_v010_fallback_lookup_outcome": "lookup_committed_v020"
+      }
+    },
+    {
+      "id": "I05_forked_branch_and_incomplete_history_zero_writes",
+      "description": "Forked branch fork_version_id (belonging to parent branch), seq gap, duplicate seq, missing plans row, and cyclic/broken parent_version_id (including baseline inside cycle) all reject with unprovable_ancestor and zero writes.",
+      "expected": {
+        "business_outcome": "rejected_unprovable_ancestor",
+        "zero_writes": true
+      }
+    },
+    {
+      "id": "I06_entity_collision_and_intervening_create_delete_zero_writes",
+      "description": "Existing entity at head returns entity_exists; entity created and deleted between expected_revision_id and head returns entity_history_conflict with zero writes.",
+      "expected": {
+        "live_collision_outcome": "rejected_entity_exists",
+        "intervening_create_delete_outcome": "rejected_entity_history_conflict",
+        "zero_writes": true
+      }
+    },
+    {
+      "id": "I07_https_raw_body_and_canonical_size_boundaries",
+      "description": "Candidate 0.2.0-candidate.2 path accepts 70KiB whitespace-padded valid JSON (<=128KiB raw, <=64KiB canonical) with 129-char rev ID, rejects >128KiB with 413 payload_too_large, >64KiB canonical with 400 canonical_bytes, and non-CNY with 422 unsupported_capability; legacy 0.1.0 and existing /exchange/expense-patch/* endpoints strictly retain 64KiB raw limit (400 invalid_body) and 400 unsupported_capability.",
+      "expected": {
+        "padded_70kb_outcome": "committed_ancestor_append",
+        "compact_v010_replay_outcome": "replayed_committed",
+        "over_128kb_raw_outcome": "rejected_payload_too_large",
+        "over_64kb_canonical_outcome": "rejected_invalid_input",
+        "candidate_non_cny_outcome": "rejected_unsupported_capability",
+        "legacy_64kb_and_400_preserved": true
+      }
+    },
+    {
+      "id": "I08_desktop_patch_first_then_mobile_append_patch_still_deliverable",
+      "description": "Desktop first corrects previously confirmed mobile expense E1 (R0->R1, enqueuing unconfirmed outbound patch P1(expected=R0, source=R1)); mobile then submits two consecutive offline creates E2(R0)->R2 and E3(R0)->R3 (with dropped reply, reopen, and original-bytes retry) via 0.2.0-candidate.2 -> each commits once keeping P1 deliverable; mobile confirms E2 & E3 without advancing synced_desktop_revision_id past R0, pulls/applies/confirms P1(R0->R1), walks bridges R1->R2->R3, and confirms a follow-up patch P2(R3->R4).",
+      "expected": {
+        "append_outcome": "committed_ancestor_append",
+        "second_append_outcome": "committed_ancestor_append",
+        "second_replay_outcome": "replayed_committed",
+        "patch_delivered_in_order": true,
+        "patch_confirmed": true,
+        "followup_patch_confirmed": true,
+        "snapshot_permissions_required": false
+      }
+    },
+    {
+      "id": "I09_unorderable_outbound_patch_defers_merge_and_preserves_both_pending",
+      "description": "When an unconfirmed outbound patch for this device is separated by a non-patch desktop revision (R0->R1 itinerary -> R2 patch, R0->R1 patch -> R2 itinerary, OR R0->R1 patch -> R2 mobile E2 -> R3 itinerary before mobile E3), desktop explicitly defers merge with 409 outbound_patch_order_conflict, zero writes, preserving both desktop pending patch and mobile pending create.",
+      "expected": {
+        "business_outcome": "rejected_outbound_patch_order_conflict",
+        "zero_writes": true,
+        "preserves_desktop_outbound": true,
+        "preserves_mobile_pending": true
+      }
+    },
+    {
+      "id": "I10_write_lock_busy_lookup_and_reopen_recovery",
+      "description": "While another connection holds BEGIN IMMEDIATE write lock, both 0.1.0 and 0.2.0-candidate.2 receipt lookups over HTTPS return 200 unknown/storage_busy; after commit they return committed, after rollback not_found_at_settled_read.",
+      "expected": {
+        "during_lock_outcome": "lookup_unknown_busy",
+        "after_commit_outcome": "lookup_committed_v020",
+        "after_rollback_outcome": "lookup_not_found"
+      }
+    }
+  ]
+}
