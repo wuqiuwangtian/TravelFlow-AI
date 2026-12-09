@@ -38,6 +38,7 @@ from desktop.sync_database import (
 
 DEFAULT_PAIRING_TTL_SECONDS = 120
 FICTIONAL_TRIP_TITLE = "北京三日游"
+EXPENSE_CREATE_V020_VERSION = "0.2.0-candidate.2"
 _PAIRING_ERROR_MESSAGES = {
     "sas_mismatch": "核对短码不匹配，请重新确认手机屏幕上的 6 位短码。",
     "request_not_found": "未找到该待审配对请求，可能已过期或服务已重启。",
@@ -834,8 +835,10 @@ class LanSyncManager:
             "san_ips": [],
             "source_mode": "isolated",
             "source_database": None,
+            "source_dataset_id": None,
             "selected_travel_id": None,
             "selected_branch_id": None,
+            "enable_expense_create_v020": False,
         }
         if not self.config_path.is_file():
             return default
@@ -847,6 +850,7 @@ class LanSyncManager:
             sel_bid = saved.get("selected_branch_id")
             raw_source_mode = saved.get("source_mode", "isolated")
             raw_source_db = saved.get("source_database")
+            raw_source_ds = saved.get("source_dataset_id")
             if (
                 raw_source_mode == "runtime_source"
                 and isinstance(raw_source_db, str)
@@ -854,9 +858,17 @@ class LanSyncManager:
             ):
                 source_mode = "runtime_source"
                 source_db: str | None = raw_source_db.strip()
+                source_ds: str | None = (
+                    raw_source_ds.strip()
+                    if isinstance(raw_source_ds, str) and raw_source_ds.strip()
+                    else None
+                )
+                enable_v020 = saved.get("enable_expense_create_v020") is True
             else:
                 source_mode = "isolated"
                 source_db = None
+                source_ds = None
+                enable_v020 = False
             return {
                 "bind_host": _validate_ipv4(
                     saved.get("bind_host", default_host), field_name="监听地址"
@@ -865,29 +877,50 @@ class LanSyncManager:
                 "san_ips": _parse_san_ips(saved.get("san_ips", [])),
                 "source_mode": source_mode,
                 "source_database": source_db,
+                "source_dataset_id": source_ds,
                 "selected_travel_id": (
                     sel_tid.strip() if isinstance(sel_tid, str) and sel_tid.strip() else None
                 ),
                 "selected_branch_id": (
                     sel_bid.strip() if isinstance(sel_bid, str) and sel_bid.strip() else None
                 ),
+                "enable_expense_create_v020": enable_v020,
             }
         except (OSError, ValueError, TypeError):
             return default
 
     def _save_config(self, cfg: dict[str, Any]) -> None:
+        source_mode = cfg.get("source_mode") or "isolated"
+        is_runtime = source_mode == "runtime_source" and bool(cfg.get("source_database"))
         write_json(
             self.config_path,
             {
                 "bind_host": cfg["bind_host"],
                 "port": cfg["port"],
                 "san_ips": cfg["san_ips"],
-                "source_mode": cfg.get("source_mode") or "isolated",
-                "source_database": cfg.get("source_database"),
+                "source_mode": "runtime_source" if is_runtime else "isolated",
+                "source_database": cfg.get("source_database") if is_runtime else None,
+                "source_dataset_id": cfg.get("source_dataset_id") if is_runtime else None,
                 "selected_travel_id": cfg.get("selected_travel_id"),
                 "selected_branch_id": cfg.get("selected_branch_id"),
+                "enable_expense_create_v020": bool(
+                    is_runtime and cfg.get("enable_expense_create_v020") is True
+                ),
             },
         )
+
+    @staticmethod
+    def _effective_v020_configured(cfg: dict[str, Any], active_src: dict[str, Any]) -> bool:
+        """Return True iff v0.2.0-candidate.2 is explicitly enabled for this runtime source."""
+        if (
+            active_src.get("mode") != "runtime_source"
+            or not active_src.get("ready")
+            or not active_src.get("dataset_id")
+            or cfg.get("enable_expense_create_v020") is not True
+        ):
+            return False
+        saved_ds = cfg.get("source_dataset_id")
+        return not (saved_ds and str(saved_ds) != str(active_src["dataset_id"]))
 
     def _resolve_active_source(self, cfg: dict[str, Any]) -> dict[str, Any]:
         """Resolve the currently configured sync source DB (isolated handoff or runtime source)."""
@@ -1047,12 +1080,24 @@ class LanSyncManager:
 
         cfg = self._load_config()
         active_before = self._resolve_active_source(cfg)
-        will_switch_source = not (
-            cfg.get("source_mode") == "runtime_source"
-            and _same_path(cfg.get("source_database"), resolved_db)
+        preview_dataset_id = db_info.get("dataset_id")
+        same_path_source = cfg.get("source_mode") == "runtime_source" and _same_path(
+            cfg.get("source_database"), resolved_db
+        )
+        same_dataset = bool(
+            same_path_source
+            and status == "enabled"
+            and preview_dataset_id
+            and (
+                not cfg.get("source_dataset_id")
+                or str(cfg.get("source_dataset_id")) == str(preview_dataset_id)
+            )
+        )
+        will_switch_source = not same_dataset
+        will_reset_v020_candidate = bool(
+            will_switch_source and cfg.get("enable_expense_create_v020") is True
         )
         _, persisted_grants = _read_persisted_pairing_db(self.pairing_dir / "pairing.sqlite")
-        preview_dataset_id = db_info.get("dataset_id")
         other_source_grant_count = sum(
             1
             for g in persisted_grants
@@ -1083,6 +1128,7 @@ class LanSyncManager:
             "existing_backup": existing_backup,
             "needs_restored_copy_confirm": needs_restored_copy_confirm,
             "will_switch_source": will_switch_source,
+            "will_reset_v020_candidate": will_reset_v020_candidate,
             "previous_source_mode": active_before["mode"],
             "previous_source_database": str(active_before["db_path"]),
             "other_source_grant_count": other_source_grant_count,
@@ -1169,17 +1215,27 @@ class LanSyncManager:
             raise ValueError(_translate_sync_db_error(str(exc))) from None
 
         cfg = self._load_config()
+        new_dataset_id = str(enabled["dataset_id"])
+        prev_dataset_id = cfg.get("source_dataset_id")
+        same_source = (
+            cfg.get("source_mode") == "runtime_source"
+            and _same_path(cfg.get("source_database"), resolved_db)
+            and (not prev_dataset_id or str(prev_dataset_id) == new_dataset_id)
+        )
         cfg["source_mode"] = "runtime_source"
         cfg["source_database"] = str(resolved_db)
+        cfg["source_dataset_id"] = new_dataset_id
         cfg["selected_travel_id"] = tid
         cfg["selected_branch_id"] = bid
+        if not same_source:
+            cfg["enable_expense_create_v020"] = False
         self._save_config(cfg)
         with self._lock:
             self._source_preview = None
             self._latest_pairing = None
         return {
             "database": str(resolved_db),
-            "dataset_id": str(enabled["dataset_id"]),
+            "dataset_id": new_dataset_id,
             "kind": str(enabled["kind"]),
             "travel_id": tid,
             "travel_title": public_preview["travel_title"],
@@ -1188,6 +1244,7 @@ class LanSyncManager:
             "pre_enable_backup": enabled.get("pre_enable_backup"),
             "created": bool(enabled.get("created")),
             "reused": bool(enabled.get("reused")),
+            "enable_expense_create_v020": bool(cfg["enable_expense_create_v020"]),
         }
 
     def switch_source_mode(self, *, source_mode: Any) -> dict[str, Any]:
@@ -1198,13 +1255,51 @@ class LanSyncManager:
         cfg = self._load_config()
         cfg["source_mode"] = "isolated"
         cfg["source_database"] = None
+        cfg["source_dataset_id"] = None
         cfg["selected_travel_id"] = None
         cfg["selected_branch_id"] = None
+        cfg["enable_expense_create_v020"] = False
         self._save_config(cfg)
         with self._lock:
             self._source_preview = None
             self._latest_pairing = None
-        return {"source_mode": "isolated", "database": str(self.trip_db)}
+        return {
+            "source_mode": "isolated",
+            "database": str(self.trip_db),
+            "enable_expense_create_v020": False,
+        }
+
+    def set_expense_create_v020(self, *, enabled: Any) -> dict[str, Any]:
+        """Explicitly toggle 0.2.0-candidate.2 ancestor-append on the active source DB."""
+        if type(enabled) is not bool:
+            raise ValueError("离线新增祖先追加候选开关参数必须是布尔值。")
+        self._ensure_sync_service_stopped("开启或关闭离线新增祖先追加候选能力")
+        cfg = self._load_config()
+        active_src = self._resolve_active_source(cfg)
+        if enabled:
+            if cfg.get("source_mode") != "runtime_source":
+                raise ValueError(
+                    "仅支持在已显式启用的旅行助手原库数据源上开启离线新增祖先追加候选能力；"
+                    "隔离测试旅行入口固定使用 0.1.0。"
+                )
+            if not active_src["ready"] or not active_src["dataset_id"]:
+                raise ValueError(
+                    active_src["error"]
+                    or "当前配置的同步原库不可用，无法开启离线新增祖先追加候选能力。"
+                )
+            cfg["enable_expense_create_v020"] = True
+            cfg["source_dataset_id"] = str(active_src["dataset_id"])
+        else:
+            cfg["enable_expense_create_v020"] = False
+            if cfg.get("source_mode") == "runtime_source" and active_src.get("dataset_id"):
+                cfg["source_dataset_id"] = str(active_src["dataset_id"])
+        self._save_config(cfg)
+        return {
+            "enable_expense_create_v020": bool(cfg["enable_expense_create_v020"]),
+            "source_mode": cfg["source_mode"],
+            "source_database": cfg.get("source_database"),
+            "version": EXPENSE_CREATE_V020_VERSION,
+        }
 
     def _load_context(self) -> dict[str, Any] | None:
         if not self.context_path.is_file():
@@ -1370,10 +1465,14 @@ class LanSyncManager:
                 raise RuntimeError(_translate_sync_db_error(str(exc))) from None
             ctx: dict[str, Any] = active_src["context"]
             allow_source_sync = True
+            enable_v020 = self._effective_v020_configured(saved_cfg, active_src)
+            active_dataset_id: str | None = str(active_src["dataset_id"])
         else:
             ctx = self._ensure_isolated_trip(backend_py)
             active_db = self.trip_db
             allow_source_sync = False
+            enable_v020 = False
+            active_dataset_id = None
 
         available_trips = _read_available_trips(active_db)
         target_state = _resolve_target_state(active_db, available_trips, saved_cfg, ctx)
@@ -1396,6 +1495,8 @@ class LanSyncManager:
         ]
         if allow_source_sync:
             cmd.append("--allow-source-sync")
+        if enable_v020:
+            cmd.append("--enable-expense-create-v020")
         if can_open_pairing:
             cmd.append("--open-pairing")
         for ip in extra_sans:
@@ -1471,6 +1572,8 @@ class LanSyncManager:
             "bind_host": host,
             "port": actual_port,
             "san_ips": extra_sans,
+            "source_dataset_id": active_dataset_id,
+            "enable_expense_create_v020": enable_v020,
         }
         self._save_config(new_cfg)
         available_trips = _read_available_trips(active_db)
@@ -1494,7 +1597,11 @@ class LanSyncManager:
         with self._lock:
             self._proc = proc
             self._latest_pairing = bundle
-        return {"lan_host": str(info["lan_host"]), "lan_port": actual_port}
+        return {
+            "lan_host": str(info["lan_host"]),
+            "lan_port": actual_port,
+            "expense_create_v020_enabled": bool(info.get("expense_create_v020_enabled")),
+        }
 
     def stop(self, *, timeout: float | None = None) -> None:
         wait_seconds = self.stop_timeout if timeout is None else max(0.05, float(timeout))
@@ -1911,6 +2018,9 @@ class LanSyncManager:
         bounded_hist = list(dedup_hist.values())[-50:]
         enriched_grant_history = _enrich_grants(bounded_hist)
 
+        v020_supported = bool(active_src["mode"] == "runtime_source" and active_src["ready"])
+        v020_configured = self._effective_v020_configured(cfg, active_src)
+        effective_cfg = {**cfg, "enable_expense_create_v020": v020_configured}
         common_source_fields = {
             "source_mode": active_src["mode"],
             "source_database": str(active_db),
@@ -1926,6 +2036,9 @@ class LanSyncManager:
             "trip_db": str(active_db),
             "trip_db_exists": bool(active_src["ready"]),
             "trip": trip_info,
+            "expense_create_v020_supported": v020_supported,
+            "expense_create_v020_configured": v020_configured,
+            "expense_create_v020_version": EXPENSE_CREATE_V020_VERSION,
         }
 
         if is_live:
@@ -1950,6 +2063,11 @@ class LanSyncManager:
                 live_status.get("exchange_enabled")
                 if live_status is not None
                 else health.get("exchange_enabled")
+            )
+            live_v020_enabled = bool(
+                live_status.get("expense_create_v020_enabled")
+                if (live_status is not None and "expense_create_v020_enabled" in live_status)
+                else health.get("expense_create_v020_enabled", False)
             )
             with self._lock:
                 bundle = observed_pairing if self._latest_pairing is observed_pairing else None
@@ -1999,11 +2117,12 @@ class LanSyncManager:
                 "backend_python_ready": backend_py is not None,
                 "state_dir": str(self.pairing_dir),
                 "bind_candidates": candidates,
-                "config": cfg,
+                "config": effective_cfg,
                 "lan_host": lan_host,
                 "lan_port": lan_port,
                 "cert_sha256": cert_sha,
                 "exchange_enabled": exchange_enabled,
+                "expense_create_v020_enabled": live_v020_enabled,
                 "pairing": bundle,
                 "pairing_json": json.dumps(bundle, ensure_ascii=False, indent=2)
                 if bundle
@@ -2035,11 +2154,12 @@ class LanSyncManager:
             "backend_python_ready": backend_py is not None,
             "state_dir": str(self.pairing_dir),
             "bind_candidates": candidates,
-            "config": cfg,
+            "config": effective_cfg,
             "lan_host": None,
             "lan_port": None,
             "cert_sha256": _read_cert_sha256(self.pairing_dir / "server.crt"),
             "exchange_enabled": False,
+            "expense_create_v020_enabled": False,
             "pairing": None,
             "pairing_json": None,
             "pending_requests": [],

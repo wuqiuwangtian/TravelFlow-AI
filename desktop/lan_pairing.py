@@ -2479,6 +2479,10 @@ def _make_control_handler(
                         "database_kind": (
                             exchange_bridge.database_kind if exchange_bridge is not None else None
                         ),
+                        "expense_create_v020_enabled": bool(
+                            exchange_bridge is not None
+                            and exchange_bridge.enable_expense_create_v020
+                        ),
                     },
                 )
                 return
@@ -2511,6 +2515,10 @@ def _make_control_handler(
                         ),
                         "database_kind": (
                             exchange_bridge.database_kind if exchange_bridge is not None else None
+                        ),
+                        "expense_create_v020_enabled": bool(
+                            exchange_bridge is not None
+                            and exchange_bridge.enable_expense_create_v020
                         ),
                         "pending_requests": coordinator.list_pending_requests(),
                         "devices": devices,
@@ -2990,6 +2998,9 @@ class ForegroundPairingServer:
             "lan_port": self.lan_port,
             "control_port": self.control_port,
             "cert_sha256": self.cert_sha256,
+            "expense_create_v020_enabled": bool(
+                self.exchange_bridge is not None and self.exchange_bridge.enable_expense_create_v020
+            ),
         }
 
     def _merge_drain_result(self, res: dict[str, Any]) -> None:
