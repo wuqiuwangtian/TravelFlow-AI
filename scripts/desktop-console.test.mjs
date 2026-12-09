@@ -1574,3 +1574,207 @@ test('management UI routes kind=handoff directly to isolated entry and disables 
   assert.equal(node('sync-enable-submit').disabled, false);
   assert.equal(node('sync-switch-isolated').disabled, false);
 });
+
+test('v0.2.0-candidate.2 toggle reflects live server status, old-config default off, and source-switch reset', async () => {
+  const nodes = new Map();
+  const makeEl = (tag) => {
+    const obj = {
+      tagName: tag.toUpperCase(),
+      value: '',
+      checked: false,
+      hidden: false,
+      disabled: false,
+      textContent: '',
+      className: '',
+      dataset: {},
+      children: [],
+      listeners: new Map(),
+      appendChild(child) { this.children.push(child); return child; },
+      addEventListener(name, fn) { this.listeners.set(name, fn); },
+      trigger(name) { this.listeners.get(name)?.(); },
+    };
+    return obj;
+  };
+  const node = (id) => {
+    if (!nodes.has(id)) nodes.set(id, makeEl('div'));
+    return nodes.get(id);
+  };
+
+  let running = false;
+  let lockHeld = false;
+  let sourceMode = 'isolated';
+  let configured = false;
+  let liveEnabled = false;
+  let previewReset = false;
+  const posts = [];
+
+  const makeFixture = () => ({
+    mode: 'windows-native',
+    preferences: {},
+    runtime: null,
+    sync: {
+      running,
+      service_lock_held: lockHeld,
+      service_stop_unverified: !running && lockHeld,
+      windows_native: true,
+      backend_python_ready: true,
+      bind_candidates: ['127.0.0.1'],
+      config: {
+        bind_host: '127.0.0.1',
+        port: 18443,
+        san_ips: [],
+        source_mode: sourceMode,
+        source_database: sourceMode === 'runtime_source' ? '/tmp/src-a/travel.sqlite' : null,
+        enable_expense_create_v020: configured,
+      },
+      source_mode: sourceMode,
+      source_database: sourceMode === 'runtime_source' ? '/tmp/src-a/travel.sqlite' : null,
+      source_db_status: sourceMode === 'runtime_source' ? 'enabled' : 'handoff',
+      source_db_error: null,
+      pre_enable_backup: null,
+      trip_db: sourceMode === 'runtime_source' ? '/tmp/src-a/travel.sqlite' : '/state/lan-sync/trip/travel.sqlite',
+      trip_db_exists: true,
+      trip: {
+        title: '虚构原库旅行',
+        dataset_id: sourceMode === 'runtime_source' ? 'ds-src-a' : 'ds-iso',
+        travel_id: 't-1',
+        branch_id: 'b-1',
+        branch_title: '备选分支',
+        head_revision_id: 'v1',
+        expense_count: 1,
+        paid_cents: 1723,
+        pending_outbound_count: 0,
+        confirmed_outbound_count: 0,
+      },
+      source_dataset_id: sourceMode === 'runtime_source' ? 'ds-src-a' : null,
+      expense_create_v020_supported: sourceMode === 'runtime_source',
+      expense_create_v020_configured: configured,
+      expense_create_v020_enabled: running && liveEnabled,
+      expense_create_v020_version: '0.2.0-candidate.2',
+      available_trips: [],
+      devices: [],
+      exchange_grants: [],
+      exchange_grant_history: [],
+      pending_requests: [],
+      outbound_corrections: {
+        summary: { total: 0, deliverable: 0, undeliverable_revoked: 0, undeliverable_ungranted: 0, unknown_origin: 0, confirmed: 0 },
+        items: [],
+      },
+      runtime_source: {
+        available: true,
+        database: '/tmp/src-b/travel.sqlite',
+        kind: 'source',
+        status: 'unenabled',
+        is_handoff: false,
+        can_enable: true,
+        reason: null,
+        trips: [{ travel_id: 't-b', title: '第二原库旅行', branches: [{ branch_id: 'b-b', title: '主分支', is_primary: true, expense_count: 1 }] }],
+        matches_active_sync_source: false,
+      },
+      source_preview: previewReset
+        ? {
+            confirmation: 'tok-reset-1',
+            database: '/tmp/src-b/travel.sqlite',
+            db_status: 'unenabled',
+            travel_id: 't-b',
+            travel_title: '第二原库旅行',
+            branch_id: 'b-b',
+            branch_title: '主分支',
+            expense_count: 1,
+            paid_cents: 4200,
+            backup_mode: 'default_root',
+            backup_location: '/tmp/src-b-backups',
+            needs_restored_copy_confirm: false,
+            will_switch_source: true,
+            will_reset_v020_candidate: true,
+            other_source_grant_count: 1,
+          }
+        : null,
+    },
+  });
+
+  const context = vm.createContext({
+    document: {
+      getElementById: node,
+      querySelectorAll: () => [],
+      createElement: makeEl,
+      createTextNode: (text) => ({ nodeType: 3, textContent: text, children: [] }),
+      documentElement: { dataset: {} },
+      visibilityState: 'visible',
+      addEventListener() {},
+    },
+    window: { confirm: () => true, addEventListener() {} },
+    location: { hash: '#fixture' },
+    history: { replaceState() {} },
+    sessionStorage: { setItem() {} },
+    fetch: (path, options) => {
+      if (options?.method === 'POST') {
+        posts.push({ path, body: JSON.parse(options.body || '{}') });
+        return Promise.resolve(response({ accepted: true }));
+      }
+      return Promise.resolve(response(makeFixture()));
+    },
+    AbortController,
+    setInterval() {},
+    setTimeout: () => Symbol(),
+    clearTimeout() {},
+  });
+  vm.runInContext(source, context);
+  await tick();
+  await vm.runInContext('refresh()', context);
+
+  // 1. Isolated mode: candidate cannot be enabled, status clarifies fixed 0.1.0.
+  assert.equal(node('sync-v020-enable').hidden, false);
+  assert.equal(node('sync-v020-enable').disabled, true);
+  assert.equal(node('sync-v020-disable').hidden, true);
+  assert.match(node('sync-v020-status').textContent, /隔离测试旅行固定使用 0\.1\.0/);
+
+  // 2. Runtime source stopped & default OFF: enable button becomes clickable and posts enabled:true.
+  sourceMode = 'runtime_source';
+  await vm.runInContext('refresh()', context);
+  assert.equal(node('sync-v020-enable').hidden, false);
+  assert.equal(node('sync-v020-enable').disabled, false);
+  assert.match(node('sync-v020-configured').textContent, /已关闭/);
+  node('sync-v020-enable').trigger('click');
+  await tick();
+  await tick();
+  assert.deepEqual(posts[0], { path: '/api/sync-v020-candidate', body: { enabled: true, source_dataset_id: 'ds-src-a' } });
+
+  // 3. Running with live server reporting enabled=true: shows live status and locks toggle while running.
+  configured = true;
+  running = true;
+  liveEnabled = true;
+  await vm.runInContext('refresh()', context);
+  assert.match(node('sync-v020-status').textContent, /运行中已生效（0\.2\.0-candidate\.2）/);
+  assert.match(node('sync-v020-live').textContent, /服务实报：已生效（0\.2\.0-candidate\.2）/);
+  assert.equal(node('sync-v020-enable').hidden, true);
+  assert.equal(node('sync-v020-disable').hidden, false);
+  assert.equal(node('sync-v020-disable').disabled, true);
+
+  // 4. Previewing a switch to another source warns that v0.2.0 candidate toggle resets to OFF.
+  previewReset = true;
+  await vm.runInContext('refresh()', context);
+  assert.match(node('sync-prev-switch-warn').textContent, /自动重置为关闭/);
+
+  // 5. Running server live state differs from saved config: explicit mismatch warning shown.
+  liveEnabled = false;
+  await vm.runInContext('refresh()', context);
+  assert.match(node('sync-v020-status').textContent, /与已保存配置不同/);
+  assert.match(node('sync-v020-live').textContent, /服务实报：未生效/);
+
+  // 6. Stop unverified (lock held): disable button stays locked.
+  running = false;
+  lockHeld = true;
+  await vm.runInContext('refresh()', context);
+  assert.equal(node('sync-v020-disable').disabled, true);
+  assert.match(node('sync-v020-live').textContent, /无法确认旧同步服务已完全停止/);
+
+  // 7. Cleanly stopped while configured ON: disable button is clickable and posts enabled:false.
+  lockHeld = false;
+  await vm.runInContext('refresh()', context);
+  assert.equal(node('sync-v020-disable').disabled, false);
+  node('sync-v020-disable').trigger('click');
+  await tick();
+  await tick();
+  assert.deepEqual(posts[1], { path: '/api/sync-v020-candidate', body: { enabled: false, source_dataset_id: 'ds-src-a' } });
+});

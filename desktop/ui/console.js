@@ -31,7 +31,7 @@ let lastSyncSourceConfirmation = null;
 const syncSourceDrafts = new Map();
 const syncSnapshotDrafts = new Map();
 const syncItineraryDrafts = new Map();
-const labels = { backup: "正在备份并校验数据库…", restore: "正在校验并恢复副本…", recover: "正在核对实例归属与运行锁…", pick: "正在等待系统文件选择器…", inspect: "正在核对配置和数据…", prepare: "正在准备环境与构建，请等待完成…", start: "正在启动旅行助手…", stop: "正在安全停止旅行助手…", exit: "正在停止并退出管理器…", "sync-start": "正在启动手机同步服务…", "sync-stop": "正在停止同步服务…", "sync-open-pairing": "正在生成新的配对资料…", "sync-select-target": "正在切换目标旅行与分支（不转移已有授权）…", "sync-preview-source": "正在预览运行中旅行助手数据库、目标与备份位置…", "sync-enable-source": "正在创建并校验启用前 D1 备份并启用原库同步…", "sync-switch-source": "正在切换同步数据源（不转移已有授权）…", "sync-approve": "正在批准配对请求…", "sync-reject": "正在拒绝配对请求…", "sync-authorize": "正在授权该设备访问选中的旅行与分支…", "sync-snapshot-permission": "正在更新整分支只读消费快照权限…", "sync-itinerary-snapshot-permission": "正在更新按天只读行程快照权限…", "sync-revoke": "正在撤销设备并移除旅行授权…" };
+const labels = { backup: "正在备份并校验数据库…", restore: "正在校验并恢复副本…", recover: "正在核对实例归属与运行锁…", pick: "正在等待系统文件选择器…", inspect: "正在核对配置和数据…", prepare: "正在准备环境与构建，请等待完成…", start: "正在启动旅行助手…", stop: "正在安全停止旅行助手…", exit: "正在停止并退出管理器…", "sync-start": "正在启动手机同步服务…", "sync-stop": "正在停止同步服务…", "sync-open-pairing": "正在生成新的配对资料…", "sync-select-target": "正在切换目标旅行与分支（不转移已有授权）…", "sync-preview-source": "正在预览运行中旅行助手数据库、目标与备份位置…", "sync-enable-source": "正在创建并校验启用前 D1 备份并启用原库同步…", "sync-switch-source": "正在切换同步数据源（不转移已有授权）…", "sync-v020-candidate": "正在更新离线新增祖先追加候选开关…", "sync-approve": "正在批准配对请求…", "sync-reject": "正在拒绝配对请求…", "sync-authorize": "正在授权该设备访问选中的旅行与分支…", "sync-snapshot-permission": "正在更新整分支只读消费快照权限…", "sync-itinerary-snapshot-permission": "正在更新按天只读行程快照权限…", "sync-revoke": "正在撤销设备并移除旅行授权…" };
 const modes = { "windows-native": "Windows 原生", wsl: "WSL Linux", linux: "Linux" };
 async function api(path, payload) {
   const controller = new AbortController();
@@ -194,6 +194,102 @@ function renderSync(busy) {
       `${trip.expense_count} 笔消费 · 共 ${formatYuan(trip.paid_cents)} · 分支头 ${trip.head_revision_id} · ${queueText}`;
   } else {
     byId("sync-ledger").textContent = "尚未初始化";
+  }
+
+  const v020Version = sync.expense_create_v020_version || "0.2.0-candidate.2";
+  const v020Supported = Boolean(
+    sync.expense_create_v020_supported !== undefined
+      ? sync.expense_create_v020_supported
+      : (isRuntimeSource && !sourceDbBroken && sync.trip_db_exists)
+  );
+  const v020Configured = Boolean(
+    sync.expense_create_v020_configured !== undefined
+      ? sync.expense_create_v020_configured
+      : (v020Supported && sync.config?.enable_expense_create_v020 === true)
+  );
+  const v020Live = Boolean(sync.running && sync.expense_create_v020_enabled === true);
+  const v020Mismatch = Boolean(sync.running && v020Live !== v020Configured);
+  const v020StatusEl = byId("sync-v020-status");
+  if (v020StatusEl) {
+    if (!isRuntimeSource) {
+      v020StatusEl.textContent = "未启用（隔离测试旅行固定使用 0.1.0）";
+    } else if (sourceDbBroken) {
+      v020StatusEl.textContent = "未启用（当前原库不可用）";
+    } else if (sync.running) {
+      if (v020Mismatch) {
+        v020StatusEl.textContent = v020Live
+          ? `运行中已生效（${v020Version}，与已保存配置不同，重启后按配置关闭）`
+          : "运行中未生效（0.1.0，与已保存配置不同，重启后按配置开启）";
+      } else {
+        v020StatusEl.textContent = v020Live
+          ? `运行中已生效（${v020Version}）`
+          : "运行中未生效（默认 0.1.0）";
+      }
+    } else {
+      v020StatusEl.textContent = v020Configured
+        ? `已开启（${v020Version}，待启动同步服务生效）`
+        : "已关闭（默认 0.1.0）";
+    }
+  }
+  const v020CfgEl = byId("sync-v020-configured");
+  if (v020CfgEl) {
+    if (!isRuntimeSource) {
+      v020CfgEl.textContent = "已关闭（仅支持已显式启用的原库数据源）";
+    } else if (sourceDbBroken) {
+      v020CfgEl.textContent = "已关闭（当前原库不可用）";
+    } else {
+      v020CfgEl.textContent = v020Configured
+        ? `已开启（${v020Version}）`
+        : "已关闭（默认 0.1.0）";
+    }
+  }
+  const v020LiveEl = byId("sync-v020-live");
+  if (v020LiveEl) {
+    if (!connected) {
+      v020LiveEl.textContent = "管理连接未确认，请等待重新核对";
+    } else if (sync.running) {
+      v020LiveEl.textContent = v020Live
+        ? `服务实报：已生效（${v020Version}）`
+        : "服务实报：未生效（使用 0.1.0）";
+    } else if (stopUnverified) {
+      v020LiveEl.textContent = "无法确认旧同步服务已完全停止，暂不能核对或调整开关";
+    } else {
+      v020LiveEl.textContent = "同步服务未启动（下次启动将按上方配置生效）";
+    }
+  }
+  const v020HintEl = byId("sync-v020-hint");
+  if (v020HintEl) {
+    if (!isRuntimeSource) {
+      v020HintEl.textContent =
+        "隔离测试旅行固定使用 0.1.0；如需开启离线新增祖先追加候选，请先从下方启用并切换至旅行助手原库数据源。切换数据源不会沿用上一个来源的启用状态。";
+    } else if (sourceDbBroken) {
+      v020HintEl.textContent = "当前配置的原库不可用，暂不能开启候选能力；请先核对原库状态。";
+    } else if (sync.running) {
+      v020HintEl.textContent = v020Mismatch
+        ? "提示：当前运行中的同步服务实际生效状态与已保存配置不同；请先停止并重新启动同步服务，再核对服务实际生效状态。"
+        : "同步服务正在运行；如需开启或关闭候选能力，请先点击上方「停止同步服务」，调整后再重启并核对服务实际生效状态。关闭后手机端沿用 0.1.0 回执查询恢复历史入账。";
+    } else if (stopUnverified) {
+      v020HintEl.textContent =
+        "无法确认旧同步服务已完全停止（同步状态目录锁仍被占用）；请先点击「停止同步服务」确认停服后再调整候选开关。";
+    } else if (v020Configured) {
+      v020HintEl.textContent =
+        "已为当前原库开启离线新增祖先追加候选（不改变已有设备授权与快照权限）；启动同步服务后可核对实际生效状态。切换数据源或切回隔离入口时会自动关闭。";
+    } else {
+      v020HintEl.textContent =
+        "旧配置默认关闭（0.1.0）；可在当前原库显式开启离线新增祖先追加候选，关闭后手机端沿用 0.1.0 回执查询核实历史操作。";
+    }
+  }
+  const v020EnableBtn = byId("sync-v020-enable");
+  const v020DisableBtn = byId("sync-v020-disable");
+  const canToggleV020 = connected && !busy && !serviceActiveOrLocked && v020Supported
+    && Boolean(sync.source_dataset_id);
+  if (v020EnableBtn) {
+    v020EnableBtn.hidden = v020Configured;
+    v020EnableBtn.disabled = !canToggleV020;
+  }
+  if (v020DisableBtn) {
+    v020DisableBtn.hidden = !v020Configured;
+    v020DisableBtn.disabled = !canToggleV020;
   }
 
   const useTripDbBtn = byId("sync-use-trip-db");
@@ -445,6 +541,9 @@ function renderSync(busy) {
         const warnParts = [];
         if (srcPreview.will_switch_source) {
           warnParts.push("确认后将把同步数据源切换至此数据库；切换数据源不会自动转移其他数据源的旧授权。");
+        }
+        if (srcPreview.will_reset_v020_candidate) {
+          warnParts.push("切换数据源后，离线新增祖先追加候选开关将自动重置为关闭，不会沿用上一个来源的启用状态。");
         }
         if (srcPreview.other_source_grant_count > 0) {
           warnParts.push(`当前已有 ${srcPreview.other_source_grant_count} 台设备授权在其他数据源，不会自动转移。`);
@@ -1421,6 +1520,14 @@ for (const id of ["sync-switch-isolated", "sync-switch-isolated-alt"]) {
     syncTargetDraft = null;
     lastTripsSig = null;
     syncAction("sync-switch-source", { source_mode: "isolated" });
+  });
+}
+for (const [id, enabled] of [["sync-v020-enable", true], ["sync-v020-disable", false]]) {
+  byId(id)?.addEventListener("click", () => {
+    const sourceDatasetId = state?.sync?.source_dataset_id;
+    if (sourceDatasetId) {
+      syncAction("sync-v020-candidate", { enabled, source_dataset_id: sourceDatasetId });
+    }
   });
 }
 byId("sync-goto-isolated-entry")?.addEventListener("click", () => {

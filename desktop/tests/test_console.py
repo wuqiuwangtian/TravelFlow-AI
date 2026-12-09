@@ -4270,6 +4270,617 @@ class ConsoleTests(unittest.TestCase):
             self.assertIsNone(snap_sw_ok["error"])
             self.assertEqual(snap_sw_ok["sync"]["source_mode"], "isolated")
 
+    def test_console_source_v020_candidate_toggle_reopen_switch_and_receipt_recovery(self):
+        """Item 17: v0.2.0-candidate.2 toggle on source DB, reopen, switch & 0.1.0 recovery."""
+        import gzip
+        import shutil
+
+        from desktop.lan_sync import sync_backend_python
+        from desktop.runtime import mode as runtime_mode
+
+        backend_py = sync_backend_python()
+        if backend_py is None:
+            self.skipTest("backend Python 3.13+ venv not available")
+
+        fixture_dir = Path(__file__).resolve().parent / "fixtures" / "d1"
+        expected = json.loads((fixture_dir / "expected.json").read_text(encoding="utf-8"))
+        repo_root = Path(__file__).resolve().parents[2]
+
+        def seed_normal_source_db(dest: Path) -> None:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with (
+                gzip.open(fixture_dir / "fictional-trip.sqlite.gz", "rb") as src,
+                dest.open("wb") as dst,
+            ):
+                shutil.copyfileobj(src, dst)
+            with closing(sqlite3.connect(dest)) as db:
+                db.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS exchange_operation_receipts (
+                        dataset_id TEXT NOT NULL,
+                        source_device_id TEXT NOT NULL,
+                        operation_id TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        canonical_profile TEXT NOT NULL,
+                        intent_sha256 TEXT NOT NULL,
+                        canonical_intent_json TEXT NOT NULL,
+                        effect TEXT NOT NULL,
+                        result_version_id TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        branch_id TEXT NOT NULL,
+                        entity_id TEXT NOT NULL,
+                        origin_direction TEXT NOT NULL DEFAULT 'received',
+                        committed_at TEXT NOT NULL,
+                        PRIMARY KEY (dataset_id, source_device_id, operation_id)
+                    );
+                    CREATE TABLE IF NOT EXISTS exchange_outbound_operations (
+                        dataset_id TEXT NOT NULL,
+                        source_device_id TEXT NOT NULL,
+                        operation_id TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        canonical_profile TEXT NOT NULL,
+                        intent_sha256 TEXT NOT NULL,
+                        canonical_intent_json TEXT NOT NULL,
+                        raw_command_json TEXT NOT NULL,
+                        expected_revision_id TEXT NOT NULL,
+                        source_revision_id TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        branch_id TEXT NOT NULL,
+                        entity_id TEXT NOT NULL,
+                        origin_dataset_id TEXT,
+                        origin_source_device_id TEXT,
+                        origin_operation_id TEXT,
+                        delivery_state TEXT NOT NULL DEFAULT 'unsent',
+                        confirmed_mobile_revision_id TEXT,
+                        confirmed_effect TEXT,
+                        last_error TEXT,
+                        last_raw_response_json TEXT,
+                        confirmed_at TEXT,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (dataset_id, source_device_id, operation_id)
+                    );
+                    """
+                )
+                db.commit()
+
+        source_db_a = self.folder / "v020-src-a" / "travel.sqlite"
+        source_db_b = self.folder / "v020-src-b" / "travel.sqlite"
+        seed_normal_source_db(source_db_a)
+        seed_normal_source_db(source_db_b)
+        dummy_env = self.folder / "v020.env"
+        dummy_env.write_text(
+            "LLM_PROVIDER=ollama\nSEARCH_PROVIDER=tavily\nSEARCH_API_KEY=test-only\n",
+            encoding="utf-8",
+        )
+
+        def make_runtime(db_path: Path) -> dict:
+            return {
+                "ready": True,
+                "checked_at": 1000,
+                "selection": {
+                    "profile": "application",
+                    "mode": runtime_mode(),
+                    "database": str(db_path.resolve()),
+                    "env_file": str(dummy_env.resolve()),
+                },
+                "services": [
+                    {
+                        "role": "backend",
+                        "port": 18920,
+                        "database": str(db_path.resolve()),
+                        "healthy": True,
+                    },
+                    {"role": "frontend", "port": 18921, "healthy": True},
+                ],
+            }
+
+        def wait_idle(c: Console, timeout: float = 30.0) -> dict:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                snap = c.snapshot()
+                if not snap.get("busy"):
+                    return snap
+                time.sleep(0.05)
+            self.fail("console stayed busy")
+
+        def run_desktop_itinerary_advance(db_path: Path, version_id: str) -> str:
+            """Advance branch head via normal FastAPI itinerary activity edit (R0 -> R1)."""
+            script = "\n".join(
+                [
+                    "import json, os, sqlite3, sys",
+                    "from pathlib import Path",
+                    "db_path, backend_dir, vid, env_path = sys.argv[1:5]",
+                    "os.environ['SESSION_DB_PATH'] = db_path",
+                    "os.environ['APP_ENV_FILE'] = env_path",
+                    "os.environ['LLM_PROVIDER'] = 'ollama'",
+                    "os.environ['SEARCH_PROVIDER'] = 'tavily'",
+                    "os.environ['SEARCH_API_KEY'] = 'test-only'",
+                    "sys.path.insert(0, str(Path(backend_dir).resolve()))",
+                    "from fastapi.testclient import TestClient",
+                    "from app.main import app",
+                    "con = sqlite3.connect(db_path)",
+                    "row = con.execute(",
+                    "    'SELECT itinerary FROM plans WHERE version_id=?', (vid,)",
+                    ").fetchone()",
+                    "itin = json.loads(row[0])",
+                    "con.close()",
+                    "day = itin['days'][0]",
+                    "act = dict(day['activities'][0])",
+                    "act['title'] = '桌面新增行程调整'",
+                    "dn, aid = day['day'], act['id']",
+                    "url = f'/api/versions/{vid}/days/{dn}/activities/{aid}'",
+                    "with TestClient(app) as cli:",
+                    "    r = cli.put(url, json={'activity': act})",
+                    "    assert r.status_code == 200, (r.status_code, r.text)",
+                    "    body = r.json()",
+                    "    print('NEW_VER=' + str(body.get('version_id') or body['version']['id']))",
+                ]
+            )
+            res = subprocess.run(
+                [
+                    str(backend_py),
+                    "-c",
+                    script,
+                    str(db_path.resolve()),
+                    str(repo_root / "backend"),
+                    version_id,
+                    str(dummy_env.resolve()),
+                ],
+                cwd=str(self.folder),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+            for line in reversed(res.stdout.splitlines()):
+                if line.startswith("NEW_VER="):
+                    return line.split("=", 1)[1].strip()
+            self.fail(f"missing NEW_VER in stdout: {res.stdout!r}")
+
+        console = Console(self.folder)
+        console.active = self.folder / "instances" / "v020-app"
+
+        # 1. Isolated mode rejects enabling candidate switch & keeps it OFF.
+        console.submit("sync-v020-candidate", {"enabled": True})
+        snap_iso_rej = wait_idle(console)
+        self.assertIn("仅支持在已显式启用的旅行助手原库", snap_iso_rej["error"] or "")
+        self.assertFalse(snap_iso_rej["sync"]["expense_create_v020_configured"])
+        self.assertFalse(snap_iso_rej["sync"]["expense_create_v020_supported"])
+
+        # 2. Preview & enable source_db_a (non-primary fork branch), then simulate an OLD config
+        #    file without enable_expense_create_v020 / source_dataset_id -> MUST default to OFF!
+        with patch("desktop.console.current", return_value=make_runtime(source_db_a)):
+            console.submit(
+                "sync-preview-source",
+                {"travel_id": expected["session"], "branch_id": expected["fork_branch"]},
+            )
+            snap_p = wait_idle(console)
+            self.assertIsNone(snap_p["error"])
+            tok_a = snap_p["sync"]["source_preview"]["confirmation"]
+
+            console.submit(
+                "sync-enable-source", {"confirmation": tok_a, "allow_restored_copy": False}
+            )
+            snap_en = wait_idle(console)
+            self.assertIsNone(snap_en["error"])
+            self.assertEqual(snap_en["sync"]["source_mode"], "runtime_source")
+            self.assertFalse(snap_en["sync"]["expense_create_v020_configured"])
+            ds_a = snap_en["sync"]["trip"]["dataset_id"]
+            r0_head = snap_en["sync"]["trip"]["head_revision_id"]
+
+        # Strip v0.2.0 keys to simulate a pre-Item-17 sync-config.json (old config defaults OFF).
+        cfg_file = console.sync.config_path
+        old_cfg_data = json.loads(cfg_file.read_text(encoding="utf-8"))
+        old_cfg_data.pop("enable_expense_create_v020", None)
+        old_cfg_data.pop("source_dataset_id", None)
+        cfg_file.write_text(json.dumps(old_cfg_data, indent=2), encoding="utf-8")
+
+        reopened_old = Console(self.folder)
+        snap_old = reopened_old.snapshot()
+        self.assertFalse(snap_old["sync"]["expense_create_v020_configured"])
+        self.assertFalse(snap_old["sync"]["expense_create_v020_enabled"])
+        self.assertTrue(snap_old["sync"]["expense_create_v020_supported"])
+
+        # Start sync service from old config -> live server reports OFF, pair + authorize device.
+        reopened_old.submit("sync-start", {"bind_host": "127.0.0.1", "port": 0})
+        snap_run_off = wait_idle(reopened_old)
+        self.assertIsNone(snap_run_off["error"])
+        self.assertTrue(snap_run_off["sync"]["running"])
+        self.assertFalse(snap_run_off["sync"]["expense_create_v020_enabled"])
+        host = snap_run_off["sync"]["lan_host"]
+        port = int(snap_run_off["sync"]["lan_port"])
+        pin = snap_run_off["sync"]["cert_sha256"]
+        bundle = snap_run_off["sync"]["pairing"]
+        try:
+            # Toggling while running MUST be rejected.
+            reopened_old.submit(
+                "sync-v020-candidate", {"enabled": True, "source_dataset_id": ds_a}
+            )
+            snap_busy_rej = wait_idle(reopened_old)
+            self.assertIn("同步服务正在运行", snap_busy_rej["error"] or "")
+            self.assertFalse(snap_busy_rej["sync"]["expense_create_v020_configured"])
+            self.assertFalse(snap_busy_rej["sync"]["expense_create_v020_enabled"])
+
+            # Pair & authorize mobile device (with both snapshot permissions OFF!).
+            st_r, r_body = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/pair/request",
+                expected_cert_sha256=pin,
+                body={
+                    "pairing_session_id": bundle["pairing_session_id"],
+                    "pairing_code": bundle["pairing_code"],
+                    "device_id": "mobile-v020-ui",
+                    "device_name": "Pixel Item17",
+                    "client_nonce": "nonce-item17-1",
+                },
+            )
+            self.assertEqual(st_r, 200)
+            sas = compute_sas_code(
+                pairing_session_id=bundle["pairing_session_id"],
+                pairing_code=bundle["pairing_code"],
+                cert_sha256=pin,
+                device_id="mobile-v020-ui",
+                client_nonce="nonce-item17-1",
+                server_nonce=r_body["server_nonce"],
+            )
+            reopened_old.submit(
+                "sync-approve", {"request_id": r_body["request_id"], "sas_code": sas}
+            )
+            wait_idle(reopened_old)
+            st_c, c_body = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/pair/complete",
+                expected_cert_sha256=pin,
+                body={
+                    "request_id": r_body["request_id"],
+                    "device_id": "mobile-v020-ui",
+                    "client_nonce": "nonce-item17-1",
+                    "sas_code": sas,
+                },
+            )
+            self.assertEqual(st_c, 200)
+            auth_hdr = {
+                "Authorization": f"Bearer {c_body['device_token']}",
+                "X-Device-Id": "mobile-v020-ui",
+            }
+            reopened_old.submit(
+                "sync-authorize",
+                {
+                    "device_id": "mobile-v020-ui",
+                    "source_device_id": "biz-mobile-v020-1",
+                    "travel_id": expected["session"],
+                    "branch_id": expected["fork_branch"],
+                    "can_read_expense_snapshot": False,
+                    "can_read_itinerary_snapshot": False,
+                },
+            )
+            snap_auth = wait_idle(reopened_old)
+            self.assertIsNone(snap_auth["error"])
+
+            # Verify scope omits capabilities when OFF; record grant_version.
+            st_sc0, sc0 = pinned_https_request(
+                host,
+                port,
+                "GET",
+                "/exchange/scope",
+                expected_cert_sha256=pin,
+                headers={**auth_hdr, "X-Exchange-Scope-Version": "0.1.0-candidate.2"},
+            )
+            self.assertEqual(st_sc0, 200)
+            self.assertNotIn("capabilities", sc0)
+            self.assertFalse(sc0["scope"]["permissions"]["can_read_expense_snapshot"])
+            self.assertFalse(sc0["scope"]["permissions"]["can_read_itinerary_snapshot"])
+            grant_ver = sc0["scope"]["grant_version"]
+        finally:
+            reopened_old.submit("sync-stop", {})
+            wait_idle(reopened_old)
+
+        # 3. Explicitly enable v0.2.0-candidate.2, start sync, verify live status, reopen console,
+        #    and commit an ancestor_append expense after desktop advances branch head R0 -> R1!
+        reopened_old.submit(
+            "sync-v020-candidate", {"enabled": True, "source_dataset_id": ds_a}
+        )
+        snap_en_v2 = wait_idle(reopened_old)
+        self.assertIsNone(snap_en_v2["error"])
+        self.assertTrue(snap_en_v2["sync"]["expense_create_v020_configured"])
+        self.assertFalse(snap_en_v2["sync"]["expense_create_v020_enabled"])
+
+        r1_head = run_desktop_itinerary_advance(source_db_a, r0_head)
+        self.assertNotEqual(r1_head, r0_head)
+
+        reopened_old.submit("sync-start", {})
+        snap_run_on = wait_idle(reopened_old)
+        self.assertIsNone(snap_run_on["error"])
+        self.assertTrue(snap_run_on["sync"]["running"])
+        self.assertTrue(snap_run_on["sync"]["expense_create_v020_configured"])
+        self.assertTrue(snap_run_on["sync"]["expense_create_v020_enabled"])
+
+        # Reopen a brand-new Console while service is running -> verifies LIVE server status!
+        reopened_live = Console(self.folder)
+        snap_live = reopened_live.snapshot()
+        self.assertTrue(snap_live["sync"]["running"])
+        self.assertTrue(snap_live["sync"]["expense_create_v020_configured"])
+        self.assertTrue(snap_live["sync"]["expense_create_v020_enabled"])
+        self.assertEqual(int(snap_live["sync"]["lan_port"]), port)
+
+        raw_v2_cmd = json.dumps(
+            {
+                "profile": "p1-host-control-1",
+                "kind": "expense.create",
+                "operation": {
+                    "dataset_id": ds_a,
+                    "source_device_id": "biz-mobile-v020-1",
+                    "operation_id": "op-item17-ancestor-1",
+                },
+                "target": {
+                    "travel_id": expected["session"],
+                    "branch_id": expected["fork_branch"],
+                    "entity_id": "exp-item17-ancestor-1",
+                },
+                "expected_revision_id": r0_head,
+                "payload": {
+                    "title": "祖先追加地铁票",
+                    "amount_cents": 1950,
+                    "currency": "CNY",
+                    "paid_on": None,
+                    "category": "transport",
+                    "day": None,
+                    "activity_id": None,
+                    "notes": "item17",
+                    "receipt_ids": [],
+                    "allow_shared_receipts": False,
+                    "budget_item_id": None,
+                    "settles_budget": False,
+                },
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+        try:
+            # Scope advertises 0.2.0-candidate.2 while keeping grant_version & snapshots OFF.
+            st_sc1, sc1 = pinned_https_request(
+                host,
+                port,
+                "GET",
+                "/exchange/scope",
+                expected_cert_sha256=pin,
+                headers={**auth_hdr, "X-Exchange-Scope-Version": "0.1.0-candidate.2"},
+            )
+            self.assertEqual(st_sc1, 200)
+            self.assertEqual(sc1["scope"]["grant_version"], grant_ver)
+            self.assertEqual(
+                sc1["capabilities"]["expense_create_versions"],
+                ["0.1.0", "0.2.0-candidate.2"],
+            )
+            self.assertFalse(sc1["scope"]["permissions"]["can_read_expense_snapshot"])
+            self.assertFalse(sc1["scope"]["permissions"]["can_read_itinerary_snapshot"])
+
+            # Submit offline expense from stale ancestor R0 -> ancestor_append onto R1 -> R2!
+            st_add, add_body = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-create",
+                expected_cert_sha256=pin,
+                raw_body=raw_v2_cmd,
+                headers={
+                    **auth_hdr,
+                    "X-Exchange-Grant-Version": grant_ver,
+                    "X-Exchange-Expense-Create-Version": "0.2.0-candidate.2",
+                },
+            )
+            self.assertEqual(st_add, 200, add_body)
+            self.assertEqual(add_body["receipt"]["merge_mode"], "ancestor_append")
+            self.assertEqual(add_body["receipt"]["base_revision_id"], r0_head)
+            self.assertEqual(add_body["receipt"]["applied_onto_revision_id"], r1_head)
+            r2_head = add_body["receipt"]["result_revision_id"]
+            committed_sha = add_body["receipt"]["intent_sha256"]
+        finally:
+            reopened_live.submit("sync-stop", {})
+            wait_idle(reopened_live)
+
+        # 4. Reopen Console after stop, explicitly DISABLE candidate, restart & verify live OFF
+        #    and Item 16 receipt recovery via 0.1.0 lookup + replay!
+        reopened_after_stop = Console(self.folder)
+        snap_stopped = reopened_after_stop.snapshot()
+        self.assertFalse(snap_stopped["sync"]["running"])
+        self.assertTrue(snap_stopped["sync"]["expense_create_v020_configured"])
+        self.assertFalse(snap_stopped["sync"]["expense_create_v020_enabled"])
+
+        reopened_after_stop.submit(
+            "sync-v020-candidate", {"enabled": False, "source_dataset_id": ds_a}
+        )
+        snap_dis = wait_idle(reopened_after_stop)
+        self.assertIsNone(snap_dis["error"])
+        self.assertFalse(snap_dis["sync"]["expense_create_v020_configured"])
+
+        reopened_after_stop.submit("sync-start", {})
+        snap_run_dis = wait_idle(reopened_after_stop)
+        self.assertIsNone(snap_run_dis["error"])
+        self.assertTrue(snap_run_dis["sync"]["running"])
+        self.assertFalse(snap_run_dis["sync"]["expense_create_v020_enabled"])
+
+        # Reopen again while running with OFF -> verifies live server really disabled it!
+        reopened_dis_live = Console(self.folder)
+        snap_dis_live = reopened_dis_live.snapshot()
+        self.assertTrue(snap_dis_live["sync"]["running"])
+        self.assertFalse(snap_dis_live["sync"]["expense_create_v020_configured"])
+        self.assertFalse(snap_dis_live["sync"]["expense_create_v020_enabled"])
+
+        raw_lookup = json.dumps(
+            {
+                "profile": "p1-host-query-1",
+                "kind": "receipt.lookup",
+                "operation": {
+                    "dataset_id": ds_a,
+                    "source_device_id": "biz-mobile-v020-1",
+                    "operation_id": "op-item17-ancestor-1",
+                },
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        try:
+            st_sc2, sc2 = pinned_https_request(
+                host,
+                port,
+                "GET",
+                "/exchange/scope",
+                expected_cert_sha256=pin,
+                headers={**auth_hdr, "X-Exchange-Scope-Version": "0.1.0-candidate.2"},
+            )
+            self.assertEqual(st_sc2, 200)
+            self.assertEqual(sc2["scope"]["grant_version"], grant_ver)
+            self.assertNotIn("capabilities", sc2)
+
+            # Candidate lookup rejected with 400 unsupported_contract_version once disabled.
+            st_l2, body_l2 = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/receipt-lookup",
+                expected_cert_sha256=pin,
+                raw_body=raw_lookup,
+                headers={
+                    **auth_hdr,
+                    "X-Exchange-Grant-Version": grant_ver,
+                    "X-Exchange-Expense-Create-Version": "0.2.0-candidate.2",
+                },
+            )
+            self.assertEqual(st_l2, 400)
+            self.assertEqual(body_l2["error"], "unsupported_contract_version")
+
+            # Fallback 0.1.0 receipt lookup recovers committed receipt (Item 16 path)!
+            st_l1, body_l1 = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/receipt-lookup",
+                expected_cert_sha256=pin,
+                raw_body=raw_lookup,
+                headers={**auth_hdr, "X-Exchange-Grant-Version": grant_ver},
+            )
+            self.assertEqual(st_l1, 200)
+            self.assertEqual(body_l1["state"], "committed")
+            self.assertEqual(body_l1["receipt"]["intent_sha256"], committed_sha)
+            self.assertEqual(body_l1["receipt"]["result_revision_id"], r2_head)
+            self.assertNotIn("merge_mode", body_l1["receipt"])
+
+            # Exact original bytes replay under 0.1.0 succeeds idempotently (zero duplicates).
+            st_rp, body_rp = pinned_https_request(
+                host,
+                port,
+                "POST",
+                "/exchange/expense-create",
+                expected_cert_sha256=pin,
+                raw_body=raw_v2_cmd,
+                headers={**auth_hdr, "X-Exchange-Grant-Version": grant_ver},
+            )
+            self.assertEqual(st_rp, 200)
+            self.assertTrue(body_rp["replayed"])
+            self.assertEqual(body_rp["receipt"]["result_revision_id"], r2_head)
+        finally:
+            reopened_dis_live.submit("sync-stop", {})
+            wait_idle(reopened_dis_live)
+
+        # 5. Source switching NEVER carries over enabled state:
+        #    (a) Enable on source_db_a -> switch to source_db_b -> reset to OFF!
+        reopened_dis_live.submit(
+            "sync-v020-candidate", {"enabled": True, "source_dataset_id": ds_a}
+        )
+        snap_re_on = wait_idle(reopened_dis_live)
+        self.assertTrue(snap_re_on["sync"]["expense_create_v020_configured"])
+
+        reopened_dis_live.active = self.folder / "instances" / "v020-app"
+        with patch("desktop.console.current", return_value=make_runtime(source_db_b)):
+            reopened_dis_live.submit(
+                "sync-preview-source",
+                {"travel_id": expected["session"], "branch_id": expected["fork_branch"]},
+            )
+            snap_pb = wait_idle(reopened_dis_live)
+            self.assertIsNone(snap_pb["error"])
+            self.assertTrue(snap_pb["sync"]["source_preview"]["will_switch_source"])
+            self.assertTrue(snap_pb["sync"]["source_preview"]["will_reset_v020_candidate"])
+            tok_b = snap_pb["sync"]["source_preview"]["confirmation"]
+
+            reopened_dis_live.submit(
+                "sync-enable-source", {"confirmation": tok_b, "allow_restored_copy": False}
+            )
+            snap_enb = wait_idle(reopened_dis_live)
+            self.assertIsNone(snap_enb["error"])
+            self.assertEqual(snap_enb["sync"]["source_database"], str(source_db_b.resolve()))
+            self.assertFalse(snap_enb["sync"]["expense_create_v020_configured"])
+
+        # A delayed request from a tab displaying source A must leave source B off.
+        reopened_dis_live.submit(
+            "sync-v020-candidate", {"enabled": True, "source_dataset_id": ds_a}
+        )
+        stale = wait_idle(reopened_dis_live)
+        self.assertIn("与页面上次确认的原库不一致", stale["error"] or "")
+        self.assertFalse(stale["sync"]["expense_create_v020_configured"])
+
+        reopened_dis_live.submit("sync-start", {})
+        snap_run_b = wait_idle(reopened_dis_live)
+        self.assertTrue(snap_run_b["sync"]["running"])
+        self.assertFalse(snap_run_b["sync"]["expense_create_v020_enabled"])
+        try:
+            st_b_rej, body_b_rej = pinned_https_request(
+                host,
+                port,
+                "GET",
+                "/exchange/scope",
+                expected_cert_sha256=pin,
+                headers=auth_hdr,
+            )
+            self.assertEqual(st_b_rej, 403)
+            self.assertEqual(body_b_rej["error"], "exchange_not_authorized")
+        finally:
+            reopened_dis_live.submit("sync-stop", {})
+            wait_idle(reopened_dis_live)
+
+        #    (b) Enable on source_db_b -> switch back to isolated -> reset to OFF!
+        reopened_dis_live.submit(
+            "sync-v020-candidate",
+            {"enabled": True, "source_dataset_id": snap_run_b["sync"]["source_dataset_id"]},
+        )
+        self.assertTrue(wait_idle(reopened_dis_live)["sync"]["expense_create_v020_configured"])
+
+        reopened_dis_live.submit("sync-switch-source", {"source_mode": "isolated"})
+        snap_sw_iso = wait_idle(reopened_dis_live)
+        self.assertIsNone(snap_sw_iso["error"])
+        self.assertEqual(snap_sw_iso["sync"]["source_mode"], "isolated")
+        self.assertFalse(snap_sw_iso["sync"]["expense_create_v020_configured"])
+        self.assertFalse(snap_sw_iso["sync"]["expense_create_v020_supported"])
+
+        reopened_dis_live.submit("sync-start", {})
+        snap_iso_run = wait_idle(reopened_dis_live)
+        self.assertTrue(snap_iso_run["sync"]["running"])
+        self.assertFalse(snap_iso_run["sync"]["expense_create_v020_enabled"])
+        reopened_dis_live.submit("sync-stop", {})
+        wait_idle(reopened_dis_live)
+
+        #    (c) Switch from isolated back to source_db_a -> still stays OFF (not resurrected)!
+        with patch("desktop.console.current", return_value=make_runtime(source_db_a)):
+            reopened_dis_live.submit(
+                "sync-preview-source",
+                {"travel_id": expected["session"], "branch_id": expected["fork_branch"]},
+            )
+            snap_pa2 = wait_idle(reopened_dis_live)
+            tok_a2 = snap_pa2["sync"]["source_preview"]["confirmation"]
+            reopened_dis_live.submit(
+                "sync-enable-source", {"confirmation": tok_a2, "allow_restored_copy": False}
+            )
+            snap_ena2 = wait_idle(reopened_dis_live)
+            self.assertIsNone(snap_ena2["error"])
+            self.assertEqual(snap_ena2["sync"]["source_database"], str(source_db_a.resolve()))
+            self.assertFalse(snap_ena2["sync"]["expense_create_v020_configured"])
+
 
 if __name__ == "__main__":
     unittest.main()

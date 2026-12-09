@@ -40,7 +40,7 @@ from desktop.runtime import (
     recover as recover_runtime,
 )
 
-CONSOLE_VERSION = 15
+CONSOLE_VERSION = 16
 ASSETS = Path(__file__).with_name("ui")
 _LAUNCHED = []
 
@@ -396,6 +396,7 @@ class Console:
             "sync-preview-source",
             "sync-enable-source",
             "sync-switch-source",
+            "sync-v020-candidate",
             "sync-approve",
             "sync-reject",
             "sync-authorize",
@@ -491,6 +492,11 @@ class Console:
                         )
                 elif action == "sync-switch-source":
                     self.sync.switch_source_mode(source_mode=payload.get("source_mode"))
+                elif action == "sync-v020-candidate":
+                    self.sync.set_expense_create_v020(
+                        enabled=payload.get("enabled"),
+                        source_dataset_id=payload.get("source_dataset_id"),
+                    )
                 elif action == "sync-approve":
                     self.sync.approve(
                         request_id=payload.get("request_id"),
