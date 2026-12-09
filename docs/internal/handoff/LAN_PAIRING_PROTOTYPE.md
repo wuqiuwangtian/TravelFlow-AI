@@ -555,3 +555,5 @@ $env:TRAVELFLOW_SYNC_PYTHON = "$env:TEMP\travelflow-win-py313-venv\Scripts\pytho
 固定桌面 `426e5dfae8f29e67f7018c8d021a23bf14b299aa` 和[候选包](../../../contracts/expense-create-v0.2.0-candidate.2/SPEC.md)。在 Windows 原生的独立临时目录中用正常应用创建虚构旅行和非主分支，按[原库管理页](SYNC_SOURCE_ENTRY_ACCEPTANCE.md)预览、备份并启用同步。沿用[配对命令](#53-android-下一轮可直接使用的-windows-启动命令与配对信息获取方式)，将 `--trip-db` 指向已启用的临时原库，并同时传入 `--allow-source-sync --enable-expense-create-v020`。使用独立的配对状态目录。
 
 用范围查询协商能力，持久化每笔首次投递的版本和原命令，并用同一操作键恢复。首次回执确认该笔已经入账时，另外保存前序更正与自身追加之间的版本关系。重开后核对在两笔新增之后仍可应用前序更正，且更正后的金额、两笔新增与确认状态均能从手机和原库实读。服务关闭候选能力时，旧版回执投影用于核实原操作，候选追加版本仍须经可核对的证据恢复。
+
+2026-12-09 核对桌面 `be650a4` 与移动 `0b792fb` 的三组实跑输出及 APK 摘要 `7a9226c88936554a9100f8898f7fc83f57b7ae07c3d621e2a7e19546db9ec225`。Windows 原生与 API 35 模拟器覆盖按序确认、候选关闭后的 0.1.0 只读回执恢复，以及 409 保序冲突后留存待发。前两组最终桌面原库 4 笔、75.00 元，手机 3 笔、33.00 元，差额为该手机未授权读取的 42.00 元基线消费。两组均有 3 条桌面新增回执，其中联验新增两条，且双方待发为零。冲突组桌面维持 65.50 元及一条未发更正，手机维持 27.23 元及两条待发。复跑脚本与证据索引见[移动记录](https://github.com/wuqiuwangtian/TravelFlow-Mobile/blob/0b792fbfe69836012146bdc96f1b54f865d2f5ad/docs/internal/PROJECT_STATUS.md#新增消费候选二的版本持久化与保序往返)。
